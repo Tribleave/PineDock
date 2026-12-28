@@ -22,7 +22,7 @@ tree=$stage/app
 mkdir -m 700 -- "$tree"
 shopt -s nullglob
 payload=(pinedock-linux bin/pinedock-desktop bin/pinedock-tui bin/pinedock-fuse*.so
-         assets packaging LICENSE* sproto/LICENSE* NOTICE* THIRD_PARTY* THIRD-PARTY* README*)
+         assets packaging LICENSE* sproto/LICENSE* NOTICE* THIRD_PARTY* THIRD-PARTY* README* CHANGELOG*)
 for dir in notices licenses docs; do
     if [[ -d $dir ]]; then payload+=("$dir"); fi
 done
@@ -39,7 +39,7 @@ while IFS= read -r line; do
 done < "$tree/packaging/pinedock.desktop" > "$tree/pinedock.desktop"
 (
     cd -- "$tree"
-    printf 'PineDock-0.2\0%s\0' "$data"
+    printf 'PineDock-0.3\0%s\0' "$data"
     find . -type f -print0 | xargs -0 -r sha256sum --zero --
 ) > "$stage/manifest"
 mv -- "$stage/manifest" "$tree/.pinedock-files"

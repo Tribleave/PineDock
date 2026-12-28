@@ -47,13 +47,52 @@ pub struct Job {
     pub path: String,
     pub view: View,
     pub refresh: bool,
+    target: Option<Target>,
+}
+
+// Only one job is outstanding. Remember just the selected row, not a copy
+// of the directory, and validate its identity before skipping a full listing.
+struct Target {
+    index: usize,
+    path: String,
+    rev: String,
+    name: String,
+    stale: bool,
+    epoch: Option<u64>,
+    mounted: bool,
+}
+
+impl Target {
+    fn matches(&self, action: &str, result: &Value) -> bool {
+        let item = &result["item"];
+        if result.get("refresh").is_some_and(|v| v != false)
+            || result["evictionEpoch"].as_u64() != self.epoch
+            || item["path"] != self.path
+            || item["rev"] != self.rev
+        {
+            return false;
+        }
+        if yes(&item["removed"]) {
+            return action == "evict" && self.stale;
+        }
+        item["name"] == self.name
+            && !yes(&item["dir"])
+            && yes(&item["stale"]) == self.stale
+            && item["cached"].is_boolean()
+            && item["pinned"].is_boolean()
+    }
+}
+
+enum Listing {
+    Rows(Vec<Value>),
+    Patch(usize),
 }
 
 pub struct Reply {
     action: &'static str,
     result: Value,
-    state: Value,
-    listing: Result<Vec<Value>, String>,
+    state: Option<Value>,
+    listing: Result<Listing, String>,
     path: String,
     view: View,
 }
@@ -92,6 +131,31 @@ impl Job {
                 fields.insert("path".into(), Value::String(path));
             }
         }
+        if !self.refresh
+            && let Some(target) = self.target
+            && target.matches(self.action, &result)
+        {
+            // Activity is read afresh when opened. A mounted filesystem can
+            // change independently, including another eviction after the action.
+            let state = if target.mounted || !result["stats"].is_object() {
+                Some(call("state", json!({}))?)
+            } else {
+                None
+            };
+            if state
+                .as_ref()
+                .is_none_or(|s| s["evictionEpoch"].as_u64() == target.epoch)
+            {
+                return Ok(Reply {
+                    action: self.action,
+                    result,
+                    state,
+                    listing: Ok(Listing::Patch(target.index)),
+                    path: self.path,
+                    view: self.view,
+                });
+            }
+        }
         let listing = if self.view == View::Files {
             call("list", json!({"path":self.path,"refresh":self.refresh}))
         } else {
@@ -105,10 +169,10 @@ impl Job {
             if self.view == View::Pins {
                 entries.retain(|e| yes(&e["pinned"]));
             }
-            entries
+            Listing::Rows(entries)
         });
         // Listing refresh can retire pinned revisions and remove stale cache rows.
-        let state = call("state", json!({}))?;
+        let state = Some(call("state", json!({}))?);
         Ok(Reply {
             action: self.action,
             result,
@@ -242,6 +306,7 @@ pub enum Dialog {
 pub struct Browser {
     pub state: Value,
     pub entries: Vec<Value>,
+    listing_current: bool,
     pub visible: Vec<usize>,
     pub view: View,
     pub path: String,
@@ -262,6 +327,7 @@ impl Default for Browser {
         Self {
             state: Value::Null,
             entries: vec![],
+            listing_current: false,
             visible: vec![],
             view: View::Files,
             path: "/".into(),
@@ -298,9 +364,38 @@ impl Browser {
         self.selected = self.selected.min(self.visible.len().saturating_sub(1));
     }
 
+    fn target(&self, action: &str, kw: &Value) -> Option<Target> {
+        if !self.listing_current
+            || !matches!(action, "preview" | "export" | "pin" | "unpin" | "evict")
+        {
+            return None;
+        }
+        let row = self.current()?;
+        let path = row["path"].as_str()?;
+        let rev = row["rev"].as_str()?;
+        if path.is_empty()
+            || rev.is_empty()
+            || kw["path"] != path
+            || kw["rev"] != rev
+            || yes(&row["dir"])
+        {
+            return None;
+        }
+        Some(Target {
+            index: self.visible[self.selected],
+            path: path.to_owned(),
+            rev: rev.to_owned(),
+            name: row["name"].as_str()?.to_owned(),
+            stale: yes(&row["stale"]),
+            epoch: self.state["evictionEpoch"].as_u64(),
+            mounted: yes(&self.state["mounted"]),
+        })
+    }
+
     pub fn job(&self, action: &'static str, kw: Value) -> Job {
         Job {
             action,
+            target: self.target(action, &kw),
             kw,
             view: self.view,
             path: self.path.clone(),
@@ -341,7 +436,7 @@ impl Browser {
         self.busy = None;
         self.message.clear();
         self.error = false;
-        let r = match reply {
+        let mut r = match reply {
             Ok(r) => r,
             Err(e) => {
                 self.fail(e);
@@ -350,11 +445,43 @@ impl Browser {
         };
         let reset = matches!(r.action, "connect" | "demo" | "space" | "offline");
         let moved = reset || self.path != r.path || self.view != r.view;
-        self.state = r.state;
+        if let Some(state) = r.state {
+            self.state = state;
+        } else {
+            self.state["stats"] = r.result["stats"].take();
+        }
         let mut warn = None;
         let incoming = match r.listing {
-            Ok(items) => Some(items),
+            Ok(Listing::Rows(items)) => {
+                self.listing_current = true;
+                Some(items)
+            }
+            Ok(Listing::Patch(index)) => {
+                let item = r.result["item"].take();
+                if moved
+                    || !self
+                        .entries
+                        .get(index)
+                        .is_some_and(|e| e["path"] == item["path"] && e["rev"] == item["rev"])
+                {
+                    self.listing_current = false;
+                    warn = Some("文件列表已变化，请按 r 刷新。".to_owned());
+                } else if yes(&item["removed"])
+                    || (self.view != View::Files && !yes(&item["cached"]))
+                    || (self.view == View::Pins && !yes(&item["pinned"]))
+                {
+                    self.entries.remove(index);
+                    self.filter();
+                } else {
+                    // The target's name is unchanged, so the search and cursor stay valid.
+                    self.entries[index] = item;
+                }
+                None
+            }
             Err(e) => {
+                // State may include a newer eviction epoch than the old rows.
+                // A later successful operation must retry the full refresh.
+                self.listing_current = false;
                 warn = Some(e);
                 if reset { Some(vec![]) } else { None }
             }

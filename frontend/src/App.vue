@@ -343,6 +343,10 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
             <Database />{{ state.stats.count }} 个文件，占用 {{ bytes(state.stats.used) }}。已固定
             {{ bytes(state.stats.pinned) }}，清理缓存时会保留。
           </div>
+          <div class="info" v-if="tab === 'cache' && state.stats.untracked">
+            <Info />所有空间另有
+            {{ bytes(state.stats.untracked) }} 未登记文件，未计入限额。清理时会保留这些文件。
+          </div>
           <template v-if="tab === 'activity'">
             <div v-for="(log, i) in logs" :key="i" class="event">
               <Clock3 /><time>{{ log.time }}</time
@@ -641,7 +645,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                   <component :is="night ? Moon : Sun" />{{ night ? '深色' : '浅色' }}
                 </button>
               </div>
-              <p>PineDock 0.2.0 · Linux 只读预览版</p>
+              <p>PineDock 0.3.0 · Linux 只读预览版</p>
               <div class="actions">
                 <button type="button" class="btn" @click="dialog()">关闭</button
                 ><button class="btn primary">保存设置</button>

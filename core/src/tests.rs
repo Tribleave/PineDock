@@ -73,7 +73,7 @@ fn demo_and_previews_use_the_public_contract() {
 fn release_and_low_quota_keep_pins_and_open_handles() {
     let (_tmp, mut app) = fixture();
     let script = find(&mut app, SCRIPT);
-    let mut handle = app.lock().unwrap().open("/照片索引.py").unwrap();
+    let mut handle = app.shared.open_file("/照片索引.py").unwrap();
     assert_eq!(find(&mut app, SCRIPT)["cached"], true);
     assert!(
         app.call("release", json!({})).unwrap()["bytes"]
@@ -280,7 +280,14 @@ fn directory_replacement_invalidates_descendants_and_duplicate_listing_is_atomic
     let mut engine = app.lock().unwrap();
     let mut rows = Source::Demo.listing("home", "/").unwrap();
     let scope = engine.scope();
-    engine.listing("/旅行影像", false).unwrap();
+    engine
+        .cache
+        .remember(
+            &scope,
+            "/旅行影像",
+            Source::Demo.listing("home", "/旅行影像").unwrap(),
+        )
+        .unwrap();
     let mut duplicates = rows.clone();
     duplicates.push(rows[0].clone());
     assert!(engine.cache.remember(&scope, "/", duplicates).is_err());
@@ -396,7 +403,9 @@ fn four_refreshes_of_a_large_folder_keep_the_same_single_download() {
         } else {
             let old_count = engine.activity.len();
             let e = engine.entry(&kw(row)).unwrap();
-            let _ = engine.acquire(&e, false).unwrap();
+            drop(engine);
+            let _ = app.shared.acquire(&e, false).unwrap();
+            let engine = app.lock().unwrap();
             assert_eq!(engine.activity.len(), old_count + usize::from(pass == 4));
         }
     }
@@ -409,4 +418,27 @@ fn four_refreshes_of_a_large_folder_keep_the_same_single_download() {
             .count(),
         1
     );
+}
+
+#[test]
+fn file_replies_reflect_actual_cache_and_announce_other_evictions() {
+    let (_tmp, mut app) = fixture();
+    let selected = find(&mut app, SCRIPT);
+    let before = app.call("state", json!({})).unwrap();
+    let pinned = before["stats"]["pinned"].as_i64().unwrap();
+    app.call("limit", json!({"limit":pinned})).unwrap();
+    let cold = app.call("preview", kw(&selected)).unwrap();
+    assert_eq!(cold["kind"], "text");
+    assert_eq!(cold["item"], selected);
+    assert_eq!(cold["item"]["cached"], false);
+    assert_eq!(cold["stats"]["used"], pinned);
+    let pin = app.call("pin", kw(&selected)).unwrap();
+    assert_eq!(pin["item"]["pinned"], true);
+    assert_eq!(pin["item"]["cached"], true);
+    assert_eq!(pin["stats"], app.call("state", json!({})).unwrap()["stats"]);
+    let unpin = app.call("unpin", kw(&selected)).unwrap();
+    assert_eq!(unpin["refresh"], true);
+    assert_ne!(unpin["evictionEpoch"], pin["evictionEpoch"]);
+    assert_eq!(unpin["item"]["cached"], false);
+    assert_eq!(unpin["stats"]["used"], pinned);
 }

@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/paths.sh"
 [[ ! -L $app && -f $manifest && ! -L $manifest ]] || die "找不到有效的用户安装清单，未删除文件。"
 exec 3< "$manifest"
-IFS= read -r -d '' signature <&3 && [[ $signature == PineDock-0.2 ]] || die "安装清单无效。"
+IFS= read -r -d '' signature <&3 && [[ $signature == PineDock-0.[23] ]] || die "安装清单无效。"
 IFS= read -r -d '' original <&3 && [[ $original == "$data" ]] || die "请使用与安装时相同的 XDG_DATA_HOME。"
 candidates=()
 digests=()

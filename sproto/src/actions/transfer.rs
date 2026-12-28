@@ -107,9 +107,10 @@ fn check_content(
             ));
         }
     }
-    if got.file_id != expected.file_id
-        || got.version != expected.version
-        || got.size != expected.size
+    if got.file_id != expected.file_id || got.version != expected.version {
+        return Err(Error::StaleFile);
+    }
+    if got.size != expected.size
         || got.hash != expected.hash
         || got.hash != md4
         || count != expected.size

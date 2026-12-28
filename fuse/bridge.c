@@ -17,6 +17,7 @@ struct callbacks {
     void (*ready)(const void *);
     int (*lookup)(const void *, const char *, struct metadata *);
     int (*list)(const void *, const char *, void *);
+    int (*open)(const void *, uint64_t);
     int (*read)(const void *, const char *, uint64_t, void *, size_t, int64_t);
     int (*release)(const void *, uint64_t);
 };
@@ -66,6 +67,8 @@ static int open_file(const char *path, struct fuse_file_info *fi) {
     if ((fi->flags & O_ACCMODE) != O_RDONLY ||
         (fi->flags & (O_TRUNC | O_CREAT | O_APPEND))) return -EROFS;
     fi->fh = ++serial;
+    int rc = client()->open(client(), fi->fh);
+    if (rc) return rc;
     fi->keep_cache = 0;
     return 0;
 }
@@ -82,7 +85,7 @@ static const struct fuse_operations ops = {
     .init = init, .getattr = attributes, .readdir = entries,
     .open = open_file, .read = read_file, .release = release_file
 };
-struct fuse *pd_mount_v2(const char *path, const struct callbacks *cb) {
+struct fuse *pd_mount_v3(const char *path, const struct callbacks *cb) {
     char *argv[] = {"PineDock", "-o",
         "ro,nodev,nosuid,noexec,default_permissions,fsname=PineDock", NULL};
     struct fuse_args args = FUSE_ARGS_INIT(3, argv);

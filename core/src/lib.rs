@@ -2,7 +2,9 @@
 //! Shared synchronous command surface for desktop, terminal and FUSE.
 mod cache;
 mod mount;
+mod shared;
 mod source;
+use shared::Shared;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cache::{Cache, Entry};
@@ -12,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use source::{Drive, Profile, Source, Space};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -104,6 +106,8 @@ pub(crate) struct Engine {
     source: Source,
     settings: Settings,
     fresh: HashMap<String, Instant>,
+    pending: HashSet<String>,
+    generation: u64,
     activity: VecDeque<Value>,
 }
 
@@ -142,22 +146,37 @@ impl Engine {
             self.settings.scope()
         }
     }
+    fn reset_session(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending.clear();
+        self.fresh.clear();
+    }
+
     fn select(&mut self, source: Source) -> Result<()> {
         if matches!(source, Source::Offline) && self.settings.last.is_none() {
             return Err("还没有保存的 NAS 连接。".into());
         }
         self.source = source;
         self.activity.clear();
-        self.fresh.clear();
+        self.reset_session();
         match self.source {
             Source::Demo => {
                 self.log("已打开本地演示空间");
                 if !self.settings.sample_v1 {
-                    self.listing("/", true)?;
+                    let scope = self.scope();
+                    self.cache
+                        .remember(&scope, "/", Source::Demo.listing("home", "/")?)?;
+                    self.fresh.insert("/".into(), Instant::now());
                     for path in ["/山径徒步计划.md", "/拍摄器材清单.csv", "/林间声音笔记.txt"]
                     {
                         let e = self.cache.lookup(&self.scope(), path, None)?;
-                        self.acquire(&e, !path.ends_with(".txt"))?;
+                        self.cache.acquire(
+                            &e,
+                            !path.ends_with(".txt"),
+                            &Source::Demo,
+                            "home",
+                            self.settings.limit,
+                        )?;
                     }
                     self.save(Settings {
                         sample_v1: true,
@@ -206,91 +225,15 @@ impl Engine {
             spaces,
             ..self.settings.clone()
         };
-        let source = Source::Drive(Box::new(drive));
+        let source = Source::Drive(Arc::new(drive));
         let nodes = source.listing(&pending.space, "/")?;
         self.cache.remember(&pending.scope(), "/", nodes)?;
         self.save(pending)?;
         self.select(source)
     }
-    fn ensure_index(&mut self, path: &str, refresh: bool) -> Result<()> {
-        check_path(path)?;
-        let scope = self.scope();
-        let indexed = self.cache.indexed(&scope, path)?;
-        if matches!(self.source, Source::Offline) {
-            return if indexed {
-                Ok(())
-            } else {
-                Err("这个目录还没有本地索引，请先连接 NAS。".into())
-            };
-        }
-        if refresh || !indexed || !self.fresh.get(path).is_some_and(|t| t.elapsed() < TTL) {
-            let nodes = self.source.listing(self.space(), path)?;
-            self.cache.remember(&scope, path, nodes)?;
-            self.fresh.retain(|_, t| t.elapsed() < TTL);
-            self.fresh.insert(path.into(), Instant::now());
-        }
-        Ok(())
-    }
-    pub fn listing(&mut self, path: &str, refresh: bool) -> Result<Vec<Value>> {
-        self.ensure_index(path, refresh)?;
-        self.cache.entries(&self.scope(), Some(path))
-    }
-    fn acquire(&mut self, e: &Entry, pin: bool) -> Result<File> {
-        let space = self.space().to_owned();
-        let (file, downloaded) =
-            self.cache
-                .acquire(e, pin, &self.source, &space, self.settings.limit)?;
-        if downloaded {
-            self.log(&format!("已读取 {}", e.node.name))
-        }
-        Ok(file)
-    }
-    pub fn open(&mut self, path: &str) -> Result<File> {
-        check_path(path)?;
-        let (parent, _) = path.rsplit_once('/').ok_or("文件路径无效。")?;
-        self.ensure_index(if parent.is_empty() { "/" } else { parent }, false)?;
-        let e = self.cache.lookup(&self.scope(), path, None)?;
-        self.acquire(&e, false)
-    }
     fn entry(&self, kw: &Value) -> Result<Entry> {
         self.cache
             .lookup(&self.scope(), field(kw, "path")?, Some(field(kw, "rev")?))
-    }
-    fn preview(&mut self, e: &Entry) -> Result<Value> {
-        let ext = Path::new(&e.path)
-            .extension()
-            .and_then(|v| v.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let binary = json!({"kind":"binary","truncated":false});
-        if e.node.size > 16 * MIB {
-            return Ok(binary);
-        }
-        let image = match ext.as_str() {
-            "png" | "webp" | "gif" => Some(ext.as_str()),
-            "jpg" | "jpeg" => Some("jpeg"),
-            "" | "txt" | "md" | "csv" | "tsv" | "json" | "toml" | "xml" | "log" | "c" | "py"
-            | "cpp" | "sh" | "rs" | "html" | "js" | "go" | "css" | "yaml" | "yml" | "conf"
-            | "ini" | "svg" | "tex" | "java" | "h" => None,
-            _ => return Ok(binary),
-        };
-        let file = self.acquire(e, false)?;
-        let mut bytes = Vec::new();
-        if let Some(kind) = image {
-            local(file.take(16 * MIB as u64).read_to_end(&mut bytes))?;
-            let url = format!("data:image/{kind};base64,{}", STANDARD.encode(bytes));
-            return Ok(json!({"kind":"image","url":url,"truncated":false}));
-        }
-        const LIMIT: usize = 128 * 1024;
-        local(file.take(LIMIT as u64 + 1).read_to_end(&mut bytes))?;
-        if bytes.contains(&0) {
-            return Ok(binary);
-        }
-        let truncated = bytes.len() > LIMIT;
-        bytes.truncate(LIMIT);
-        let text =
-            String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes));
-        Ok(json!({"kind":"text","text":text,"truncated":truncated}))
     }
     fn state(&self) -> Result<Value> {
         let last = self.settings.last.clone().unwrap_or_else(|| Profile {
@@ -308,38 +251,14 @@ impl Engine {
             "profile":if self.demo(){"演示空间"}else{last.host.as_str()},
             "demo":self.demo(),"online":!matches!(self.source,Source::Offline),
             "spaces":spaces,"space":self.space(),"stats":self.cache.stats(&self.scope(),self.settings.limit)?,
-            "activity":self.activity,"last":last,"hasSaved":self.settings.last.is_some(),"nativeReady":true
+            "evictionEpoch":self.cache.eviction_epoch(),"activity":self.activity,"last":last,"hasSaved":self.settings.last.is_some(),"nativeReady":true
         }))
     }
 
     fn command(&mut self, action: &str, mut kw: Value) -> Result<Value> {
         match action {
             "state" => return self.state(),
-            "list" => {
-                return Ok(
-                    json!({"entries":self.listing(field(&kw,"path")?,kw["refresh"].as_bool().unwrap_or(false))?}),
-                );
-            }
             "cached" => return Ok(json!({"entries":self.cache.entries(&self.scope(),None)?})),
-            "preview" => return self.preview(&self.entry(&kw)?),
-            "pin" | "unpin" | "evict" => {
-                let e = self.entry(&kw)?;
-                let message = match action {
-                    "pin" => {
-                        self.acquire(&e, true)?;
-                        "已固定"
-                    }
-                    "unpin" => {
-                        self.cache.unpin(&e, self.settings.limit)?;
-                        "已取消固定"
-                    }
-                    _ => {
-                        self.cache.evict(&e)?;
-                        "已从本机移除"
-                    }
-                };
-                self.log(&format!("{message} {}", e.node.name));
-            }
             "demo" => self.select(Source::Demo)?,
             "offline" => self.select(Source::Offline)?,
             "connect" => self.connect(&mut kw)?,
@@ -358,7 +277,7 @@ impl Engine {
                         ..self.settings.clone()
                     })?;
                 }
-                self.fresh.clear();
+                self.reset_session();
             }
             "limit" => {
                 let limit = number(&kw["limit"])?;
@@ -409,6 +328,7 @@ fn location(path: &Path) -> Result<PathBuf> {
 pub struct App {
     mount: Mount,
     engine: Arc<Mutex<Engine>>,
+    shared: Arc<Shared>,
     mountpoint: PathBuf,
     root: PathBuf,
 }
@@ -437,12 +357,16 @@ impl App {
             source: Source::Offline,
             settings,
             fresh: HashMap::new(),
+            pending: HashSet::new(),
+            generation: 0,
             activity: VecDeque::new(),
         };
         engine.select(source)?;
+        let engine = Arc::new(Mutex::new(engine));
         Ok(Self {
             mount: Mount::new(),
-            engine: Arc::new(Mutex::new(engine)),
+            shared: Arc::new(Shared::new(engine.clone())),
+            engine,
             mountpoint,
             root,
         })
@@ -455,7 +379,7 @@ impl App {
 
     // Resolve user paths and copy outside the lock used by FUSE callbacks.
     // An alias to the active mount must not deadlock the calling thread.
-    fn export(&self, kw: &Value) -> Result<Value> {
+    fn export(&self, kw: &Value, e: &Entry) -> Result<Value> {
         let dest = field(kw, "dest")?;
         let path = if let Some(tail) = dest.strip_prefix("~/") {
             PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户目录。")?).join(tail)
@@ -475,11 +399,7 @@ impl App {
             return Err(exists.into());
         }
         let mut tmp = local(NamedTempFile::new_in(&parent))?;
-        let (mut file, e) = {
-            let mut engine = self.lock()?;
-            let e = engine.entry(kw)?;
-            (engine.acquire(&e, false)?, e)
-        };
+        let mut file = self.shared.acquire(e, false)?;
         let copied = local(io::copy(&mut file, &mut tmp))?;
         if copied != e.node.size as u64 {
             return Err("文件大小已变化，未导出。".into());
@@ -494,6 +414,90 @@ impl App {
         Ok(json!({}))
     }
 
+    fn preview(&mut self, e: &Entry) -> Result<Value> {
+        let ext = Path::new(&e.path)
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let binary = json!({"kind":"binary","truncated":false});
+        if e.node.size > 16 * MIB {
+            return Ok(binary);
+        }
+        let image = match ext.as_str() {
+            "png" | "webp" | "gif" => Some(ext.as_str()),
+            "jpg" | "jpeg" => Some("jpeg"),
+            "" | "txt" | "md" | "csv" | "tsv" | "json" | "toml" | "xml" | "log" | "c" | "py"
+            | "cpp" | "sh" | "rs" | "html" | "js" | "go" | "css" | "yaml" | "yml" | "conf"
+            | "ini" | "svg" | "tex" | "java" | "h" => None,
+            _ => return Ok(binary),
+        };
+        let file = self.shared.acquire(e, false)?;
+        let mut bytes = Vec::new();
+        if let Some(kind) = image {
+            local(file.take(16 * MIB as u64).read_to_end(&mut bytes))?;
+            let url = format!("data:image/{kind};base64,{}", STANDARD.encode(bytes));
+            return Ok(json!({"kind":"image","url":url,"truncated":false}));
+        }
+        const LIMIT: usize = 128 * 1024;
+        local(file.take(LIMIT as u64 + 1).read_to_end(&mut bytes))?;
+        if bytes.contains(&0) {
+            return Ok(binary);
+        }
+        let truncated = bytes.len() > LIMIT;
+        bytes.truncate(LIMIT);
+        let text =
+            String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes));
+        Ok(json!({"kind":"text","text":text,"truncated":truncated}))
+    }
+
+    // Return the authoritative new state for just this row. Both UIs can
+    // update in place unless a budget eviction may have changed other rows.
+    fn file_action(&mut self, action: &str, kw: &Value) -> Result<Value> {
+        let (e, before) = {
+            let engine = self.lock()?;
+            (engine.entry(kw)?, engine.cache.eviction_epoch())
+        };
+        let mut result = match action {
+            "preview" => self.preview(&e)?,
+            "export" => self.export(kw, &e)?,
+            "pin" => {
+                self.shared.acquire(&e, true)?;
+                self.lock()?.log(&format!("已固定 {}", e.node.name));
+                json!({})
+            }
+            "unpin" | "evict" => {
+                let mut engine = self.lock()?;
+                let current = engine.entry(kw)?;
+                let label = if action == "unpin" {
+                    let limit = engine.settings.limit;
+                    engine.cache.unpin(&current, limit)?;
+                    "已取消固定"
+                } else {
+                    engine.cache.evict(&current)?;
+                    "已从本机移除"
+                };
+                engine.log(&format!("{label} {}", current.node.name));
+                json!({})
+            }
+            _ => return Err("不支持此操作。".into()),
+        };
+        let engine = self.lock()?;
+        if let Ok(row) = engine.entry(kw) {
+            result["item"] = json!(row);
+        } else if action == "evict" && e.stale {
+            result["item"] = json!({"path":e.path,"rev":e.rev,"removed":true});
+        } else {
+            result["refresh"] = json!(true);
+        }
+        if before != engine.cache.eviction_epoch() {
+            result["refresh"] = json!(true);
+        }
+        result["evictionEpoch"] = json!(engine.cache.eviction_epoch());
+        result["stats"] = engine.cache.stats(&engine.scope(), engine.settings.limit)?;
+        Ok(result)
+    }
+
     pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
         if matches!(action, "connect" | "demo" | "offline" | "space") && self.mount.running() {
             return Err("请先卸载当前空间，再切换连接。".into());
@@ -506,10 +510,17 @@ impl App {
                 value["mountpoint"] = json!(self.mountpoint.to_string_lossy());
                 Ok(value)
             }
-            "export" => self.export(&kw),
+            "list" => {
+                let entries = self.shared.listing(
+                    field(&kw, "path")?,
+                    kw["refresh"].as_bool().unwrap_or(false),
+                )?;
+                Ok(json!({"entries":entries}))
+            }
+            "export" | "preview" | "pin" | "unpin" | "evict" => self.file_action(action, &kw),
             "mount" => {
-                self.lock()?.ensure_index("/", false)?;
-                self.mount.start(&self.mountpoint, self.engine.clone())?;
+                self.shared.ensure_index("/", false)?;
+                self.mount.start(&self.mountpoint, self.shared.clone())?;
                 self.lock()?
                     .log(&format!("已挂载到 {}", self.mountpoint.display()));
                 Ok(json!({}))

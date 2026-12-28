@@ -12,11 +12,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Serialize)]
@@ -62,11 +64,33 @@ fn sql<T>(r: rusqlite::Result<T>) -> Result<T> {
     r.map_err(|_| "无法读取或更新本地索引，请检查缓存目录与可用空间。".to_string())
 }
 
+mod transfer;
+pub(crate) use transfer::{Downloaded, Prepared, Transfer};
+
+const VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
+const TOUCH_INTERVAL: Duration = Duration::from_secs(30);
+
+struct Summary {
+    scope: String,
+    generation: u64,
+    checked: Instant,
+    used: i64,
+    pinned: i64,
+    count: usize,
+}
+
 pub(crate) struct Cache {
     db: Connection,
     objects: PathBuf,
     // A repeated open of the same unchanged inode avoids a second full hash.
     verified: HashMap<String, (u64, i64, i64)>,
+    recent: HashMap<String, i64>,
+    last_flush: Instant,
+    summary: RefCell<Option<Summary>>,
+    untracked: u64,
+    eviction_epoch: u64,
+    #[cfg(test)]
+    summary_scans: std::cell::Cell<usize>,
     _owner: File,
 }
 
@@ -80,6 +104,44 @@ fn private(path: &Path) -> Result<()> {
         return Err("请选择当前用户拥有的专用缓存目录。".into());
     }
     local(fs::set_permissions(path, fs::Permissions::from_mode(0o700)))
+}
+
+/// Count regular files missing from the index, including objects left after an
+/// index loss. They are never LRU candidates. Do not follow symlinks.
+fn inventory(db: &Connection, objects: &Path, startup: bool) -> Result<u64> {
+    let mut query = sql(db.prepare("SELECT obj FROM entries WHERE obj IS NOT NULL"))?;
+    let known =
+        sql(sql(query.query_map([], |row| row.get(0)))?
+            .collect::<rusqlite::Result<HashSet<String>>>())?;
+    let mut bytes = 0u64;
+    for child in local(fs::read_dir(objects))? {
+        let child = local(child)?;
+        let name = child.file_name();
+        if name.to_str().is_some_and(|s| known.contains(s)) {
+            continue;
+        }
+        let ty = local(child.file_type())?;
+        if ty.is_file() {
+            bytes = bytes.saturating_add(local(child.metadata())?.len());
+        } else if startup
+            && ty.is_dir()
+            && let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix("part-"))
+            && suffix.len() == 24
+            && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+        {
+            // Only remove the known staging file and an empty directory.
+            let dir = child.path();
+            let _ = fs::remove_file(dir.join("complete"));
+            let _ = fs::remove_dir(dir);
+        }
+    }
+    Ok(bytes)
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        let _ = self.flush_recent();
+    }
 }
 
 impl Cache {
@@ -112,32 +174,31 @@ impl Cache {
             PRIMARY KEY(scope,path,rev));
           CREATE UNIQUE INDEX IF NOT EXISTS live ON entries(scope,path) WHERE stale=0;
           CREATE INDEX IF NOT EXISTS children ON entries(scope,parent,stale);
+          CREATE INDEX IF NOT EXISTS payloads ON entries(scope,obj,size,pinned) WHERE obj IS NOT NULL;
           CREATE INDEX IF NOT EXISTS lru ON entries(touched) WHERE obj IS NOT NULL;
         ",
         ))?;
         if !sql(db.column_exists(None, "entries", "digest"))? {
             return Err("检测到不兼容的旧版缓存，请为此版本使用独立的数据目录。".into());
         }
-        // Never discard published objects after a missing or rebuilt index.
-        // Only private, unfinished transfer directories use this exact prefix.
-        for child in local(fs::read_dir(&objects))?.flatten() {
-            let name = child.file_name();
-            let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix("part-")) else {
-                continue;
-            };
-            if suffix.len() == 24
-                && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
-                && child.file_type().is_ok_and(|t| t.is_dir())
-            {
-                let _ = fs::remove_dir_all(child.path());
-            }
-        }
+        let untracked = inventory(&db, &objects, true)?;
         Ok(Self {
             db,
             objects,
             verified: HashMap::new(),
+            recent: HashMap::new(),
+            last_flush: Instant::now(),
+            summary: RefCell::new(None),
+            untracked,
+            eviction_epoch: 0,
+            #[cfg(test)]
+            summary_scans: std::cell::Cell::new(0),
             _owner: owner,
         })
+    }
+
+    pub fn eviction_epoch(&self) -> u64 {
+        self.eviction_epoch
     }
 
     fn object(&self, name: &str) -> Option<PathBuf> {
@@ -155,14 +216,20 @@ impl Cache {
     }
 
     fn remove(&mut self, objects: Vec<String>) -> Result<()> {
+        let mut failed = false;
         for name in objects {
+            self.recent.remove(&name);
             self.verified.remove(&name);
             if let Some(path) = self.object(&name)
                 && let Err(err) = fs::remove_file(path)
                 && err.kind() != std::io::ErrorKind::NotFound
             {
-                return Err("无法移除本地缓存文件。".into());
+                failed = true;
             }
+        }
+        if failed {
+            self.untracked = inventory(&self.db, &self.objects, false)?;
+            return Err("无法移除本地缓存文件。".into());
         }
         Ok(())
     }
@@ -175,8 +242,16 @@ impl Cache {
         ))
     }
 
-    pub fn remember(&mut self, scope: &str, parent: &str, nodes: Vec<Node>) -> Result<()> {
+    // Return the roots whose directory identity has changed. A caller can
+    // discard only affected in-flight listings after this transaction.
+    pub fn remember(
+        &mut self,
+        scope: &str,
+        parent: &str,
+        nodes: Vec<Node>,
+    ) -> Result<HashSet<String>> {
         check_path(parent)?;
+        let mut replaced = HashSet::new();
         let mut next = HashMap::with_capacity(nodes.len());
         let mut ids = HashSet::with_capacity(nodes.len());
         for n in nodes {
@@ -228,6 +303,7 @@ impl Cache {
                         "DELETE FROM listings WHERE scope=? AND (path=? OR (path>=? AND path<?))",
                         params![scope, e.path, lo, hi],
                     ))?;
+                    replaced.insert(e.path);
                 }
             }
         }
@@ -252,7 +328,8 @@ impl Cache {
             }
         }
         sql(tx.commit())?;
-        self.remove(garbage)
+        self.remove(garbage)?;
+        Ok(replaced)
     }
 
     pub fn entries(&self, scope: &str, parent: Option<&str>) -> Result<Vec<Value>> {
@@ -295,21 +372,64 @@ impl Cache {
     }
 
     pub fn stats(&self, scope: &str, limit: i64) -> Result<Value> {
-        let mut st = sql(self
-            .db
-            .prepare("SELECT * FROM entries WHERE scope=? AND obj IS NOT NULL"))?;
-        let (mut used, mut pinned, mut count) = (0i64, 0i64, 0usize);
-        for item in sql(st.query_map([scope], row))? {
-            let e = sql(item)?;
-            if self.valid(&e) {
-                used += e.node.size;
-                if e.pinned {
-                    pinned += e.node.size
+        let generation = self.db.total_changes();
+        let mut memo = self.summary.borrow_mut();
+        if !memo.as_ref().is_some_and(|m| {
+            m.scope == scope
+                && m.generation == generation
+                && m.checked.elapsed() < VALIDATION_INTERVAL
+        }) {
+            #[cfg(test)]
+            self.summary_scans.set(self.summary_scans.get() + 1);
+            let mut st=sql(self.db.prepare_cached("SELECT obj,size,pinned FROM entries INDEXED BY payloads WHERE scope=? AND obj IS NOT NULL"))?;
+            let mut rows = sql(st.query([scope]))?;
+            let mut m = Summary {
+                scope: scope.into(),
+                generation,
+                checked: Instant::now(),
+                used: 0,
+                pinned: 0,
+                count: 0,
+            };
+            while let Some(r) = sql(rows.next())? {
+                let name: String = sql(r.get(0))?;
+                let size: i64 = sql(r.get(1))?;
+                if self
+                    .object(&name)
+                    .and_then(|p| p.symlink_metadata().ok())
+                    .is_some_and(|meta| meta.is_file() && meta.len() == size as u64)
+                {
+                    m.used += size;
+                    if sql(r.get::<_, bool>(2))? {
+                        m.pinned += size;
+                    }
+                    m.count += 1;
                 }
-                count += 1;
             }
+            *memo = Some(m);
         }
-        Ok(json!({"used":used,"pinned":pinned,"count":count,"limit":limit}))
+        let m = memo.as_ref().expect("summary initialized");
+        Ok(
+            json!({"used":m.used,"pinned":m.pinned,"count":m.count,"limit":limit,"untracked":self.untracked}),
+        )
+    }
+
+    /// Batch hints. Persist each object's latest timestamp before pressure
+    /// eviction so coalescing does not compromise LRU ordering.
+    fn flush_recent(&mut self) -> Result<()> {
+        self.last_flush = Instant::now();
+        if !self.recent.is_empty() {
+            let tx = sql(self.db.transaction())?;
+            {
+                let mut update = sql(tx.prepare("UPDATE entries SET touched=? WHERE obj=?"))?;
+                for (name, touched) in &self.recent {
+                    sql(update.execute(params![touched, name]))?;
+                }
+            }
+            sql(tx.commit())?;
+            self.recent.clear();
+        }
+        Ok(())
     }
 
     /// None means automatic quota enforcement. Explicit release is scoped to
@@ -322,6 +442,9 @@ impl Cache {
         ))?;
         if scope.is_none() && remaining <= limit {
             return Ok(0);
+        }
+        if scope.is_none() {
+            self.flush_recent()?;
         }
         let mut freed = 0;
         let mut garbage = Vec::new();
@@ -345,10 +468,16 @@ impl Cache {
             }
         }
         let tx = sql(self.db.transaction())?;
-        for obj in &garbage {
-            sql(tx.execute("UPDATE entries SET obj=NULL,digest=NULL WHERE obj=?", [obj]))?;
+        {
+            let mut clear = sql(tx.prepare("UPDATE entries SET obj=NULL,digest=NULL WHERE obj=?"))?;
+            for obj in &garbage {
+                sql(clear.execute([obj]))?;
+            }
         }
         sql(tx.commit())?;
+        if !garbage.is_empty() {
+            self.eviction_epoch = self.eviction_epoch.wrapping_add(1);
+        }
         self.remove(garbage)?;
         Ok(freed)
     }
@@ -369,6 +498,9 @@ impl Cache {
         if !e.stale && e.pinned {
             return Err("请先取消此文件的离线保留。".into());
         }
+        if !e.stale && !e.cached {
+            return Err("此文件没有可释放的本地缓存。".into());
+        }
         let statement = if e.stale {
             "DELETE FROM entries WHERE scope=? AND path=? AND rev=?"
         } else {
@@ -382,6 +514,7 @@ impl Cache {
         let Some(name) = &e.obj else { return Ok(None) };
         let path = self.object(name).ok_or("缓存对象无效。")?;
         if !self.valid(e) {
+            self.summary.get_mut().take();
             return Ok(None);
         }
         let mut file = local(
@@ -414,85 +547,7 @@ impl Cache {
         }
         Ok(Some(file))
     }
-
-    /// Returns an open descriptor and whether this read fetched new content.
-    pub fn acquire(
-        &mut self,
-        e: &Entry,
-        pin: bool,
-        source: &Source,
-        space: &str,
-        limit: i64,
-    ) -> Result<(File, bool)> {
-        if e.stale && pin {
-            return Err("旧版本只能读取、导出或移除。".into());
-        }
-        let touched = chrono::Utc::now().timestamp_micros();
-        if let Some(file) = self.open_cached(e)? {
-            sql(self.db.execute("UPDATE entries SET touched=?,pinned=MAX(pinned,?) WHERE scope=? AND path=? AND rev=?",
-                params![touched,pin,e.scope,e.path,e.rev]))?;
-            return Ok((file, false));
-        }
-        if e.stale {
-            return Err("旧版本的本地副本已丢失或损坏。".into());
-        }
-        if matches!(source, Source::Offline) {
-            return Err("离线期间只能读取已经完整缓存的文件。".into());
-        }
-        if local(fs2::available_space(&self.objects))? < e.node.size as u64 + 16 * 1024 * 1024 {
-            return Err("可用磁盘空间不足，无法下载文件。".into());
-        }
-        let staging = local(
-            tempfile::Builder::new()
-                .prefix("part-")
-                .rand_bytes(24)
-                .tempdir_in(&self.objects),
-        )?;
-        let path = staging.path().join("complete");
-        let digest = source.download(space, &e.path, &e.node, &path)?;
-        let file = local(
-            File::options()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path),
-        )?;
-        let m = local(file.metadata())?;
-        if !m.is_file() || m.len() != e.node.size as u64 {
-            return Err("下载文件的类型或大小不符，未写入缓存。".into());
-        }
-        local(file.set_permissions(fs::Permissions::from_mode(0o600)))?;
-        if !(pin || e.pinned) {
-            let reserved: i64 = sql(self.db.query_row(
-                "SELECT COALESCE(SUM(size),0) FROM entries WHERE pinned=1 AND obj IS NOT NULL",
-                [],
-                |r| r.get(0),
-            ))?;
-            // Oversized transient reads keep only the open descriptor.
-            if e.node.size > limit - reserved {
-                return Ok((file, true));
-            }
-        }
-        let suffix = staging
-            .path()
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.strip_prefix("part-"))
-            .ok_or("暂存目录无效。")?;
-        let name = format!("data-{suffix}");
-        let dest = self.object(&name).ok_or("缓存对象无效。")?;
-        local(fs::hard_link(&path, &dest))?;
-        local(File::open(&self.objects).and_then(|d| d.sync_all()))?;
-        sql(self.db.execute(
-            "UPDATE entries SET obj=?,digest=?,pinned=MAX(pinned,?),touched=?
-            WHERE scope=? AND path=? AND rev=? AND stale=0",
-            params![name, digest, pin, touched, e.scope, e.path, e.rev],
-        ))?;
-        drop(staging);
-        let m = local(file.metadata())?;
-        self.verified
-            .insert(name, (m.ino(), m.ctime(), m.ctime_nsec()));
-        self.remove(e.obj.clone().into_iter().collect())?;
-        self.trim(limit, None)?;
-        Ok((file, true))
-    }
 }
+
+#[cfg(test)]
+mod tests;

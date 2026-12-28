@@ -6,7 +6,7 @@
   <a href="https://github.com/Tribleave/PineDock/actions/workflows/ci.yml"><img alt="Linux CI" src="https://github.com/Tribleave/PineDock/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-6659df"></a>
   <img alt="Read-only preview" src="https://img.shields.io/badge/status-read--only_preview-007e76">
-  <p><a href="docs/README.en.md">English</a> · <a href="#快速开始">快速开始</a> · <a href="docs/LINUX.md">发行版依赖</a> · <a href="CONTRIBUTING.md">参与开发</a></p>
+  <p><a href="docs/README.en.md">English</a> · <a href="#快速开始">快速开始</a> · <a href="docs/LINUX.md">发行版依赖</a> · <a href="CHANGELOG.md">更新记录</a> · <a href="CONTRIBUTING.md">参与开发</a></p>
 </div>
 
 <picture>
@@ -15,11 +15,13 @@
 </picture>
 
 > [!IMPORTANT]
-> **0.2.0 是只读开发预览版。** 本地演示无需账号。真实 NAS 登录和内核挂载仍待实机验证。首次连接建议使用权限受限的测试账号。项目独立于 Synology，不提供上传、远端改名或删除。
+> **0.3.0 是只读开发预览版。** 本地演示无需账号。真实 NAS 登录和内核挂载仍待实机验证。首次连接建议使用权限受限的测试账号。项目独立于 Synology，不提供上传、远端改名或删除。
 
 ## 工作方式
 
 打开有几千个文件的代码目录时，PineDock 先读取目录信息。点击预览某个源文件时才下载它。下次打开同一版本，直接读取经过校验的缓存。
+
+0.3 在短时间内复用同一目录的文件信息。在 2,785 项的模拟目录里，列出目录后读取三个不同文件，分页请求从 12 次减少到 3 次。每份下载仍会核对文件标识、版本、大小和内容校验值。[查看测试条件与结果](CHANGELOG.md#回归测试)。
 
 | 文件状态 | 本机内容 | 清理缓存后 |
 | --- | --- | --- |
@@ -89,7 +91,8 @@ make desktop
 
 - **下载粒度**为整个文件。文件管理器的缩略图或索引服务也可能触发读取。目录索引默认复用 30 秒，可手动刷新。
 - **缓存限额**默认 2 GiB，所有账号共同使用。界面中的用量为当前空间。优先回收较久未使用的普通副本，固定文件可以超过上限。大文件仍需足够的临时磁盘空间。
-- **保存位置**为 `$XDG_DATA_HOME/pinedock-v2`，通常是 `~/.local/share/pinedock-v2`。0.2 不改动 0.1 的缓存。文件内容没有额外加密。连接信息、用户名、目录索引和本地副本会留在本机，密码和验证码不写入配置。
+- **保存位置**为 `$XDG_DATA_HOME/pinedock-v2`，通常是 `~/.local/share/pinedock-v2`。0.3 沿用 0.2 的缓存目录。文件内容没有额外加密。连接信息、用户名、目录索引和本地副本会留在本机，密码和验证码不写入配置。
+- **未登记文件**指启动时在缓存对象目录中发现、没有索引记录的普通文件。界面单独显示所有空间合计的字节数，清理时保留，且不计入限额。若原索引丢失，建议先备份数据目录。
 - **预览与导出**支持常见图片与 UTF-8 文本，超过 16 MiB 的文件请导出或通过挂载读取。文本预览最多展示前 128 KiB。导出拒绝覆盖已有文件，修改副本不会写回 NAS。
 
 ## 开发与验证

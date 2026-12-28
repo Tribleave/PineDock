@@ -26,11 +26,19 @@ type State = {
   last: Profile;
   spaces: { id: string; name: string }[];
   space: string;
-  stats: { count: number; used: number; pinned: number; limit: number };
+  stats: { count: number; used: number; pinned: number; limit: number; untracked?: number };
+  evictionEpoch?: number;
   activity: { time: string; message: string }[];
 };
 type Place = { section: Section; path: string };
 type Preview = { kind: string; text?: string; url?: string; truncated: boolean };
+type FileReply = Preview & {
+  cancelled?: boolean;
+  item?: FileItem & { removed?: boolean };
+  stats?: State['stats'];
+  refresh?: boolean;
+  evictionEpoch?: number;
+};
 const start: Place = { section: 'all', path: '/' };
 const command = <T = unknown>(action: string, kw: object = {}) => invoke<T>('perform', { action, kw });
 export function bytes(size: number) {
@@ -118,12 +126,17 @@ export function useDrive() {
     document.querySelector('main')?.scrollTo(0, 0);
   }
   async function initial() {
-    await update();
     entries.value = [];
     history.value = [start];
     index.value = 0;
     resetView();
-    await load();
+    try {
+      await load();
+    } catch (e) {
+      // A saved offline profile can exist before the first successful listing.
+      await update();
+      throw e;
+    }
   }
   function navigate(where: Place, target?: number) {
     return run('正在读取目录', async () => {
@@ -180,7 +193,7 @@ export function useDrive() {
         evict: '正在释放空间',
       }[action],
       async () => {
-        const res = await command<Preview & { cancelled?: boolean }>(action, {
+        const res = await command<FileReply>(action, {
           path: file.path,
           rev: file.rev,
         });
@@ -196,12 +209,34 @@ export function useDrive() {
             ],
           );
         }
-        active.value = {
-          ...file,
-          cached: true,
-          pinned: action === 'pin' ? true : action === 'unpin' ? false : file.pinned,
-        };
-        await load();
+        const item = res.item;
+        const matches = (row: FileItem) => row.path === file.path && row.rev === file.rev;
+        active.value = item && matches(item) && !item.removed ? item : file;
+        if (
+          !item ||
+          !matches(item) ||
+          !state.value ||
+          !res.stats ||
+          res.refresh ||
+          res.evictionEpoch !== state.value.evictionEpoch
+        ) {
+          await load();
+          return;
+        }
+        state.value.stats = res.stats;
+        const section = place.value.section;
+        if (
+          item.removed ||
+          (section === 'pins' && !item.pinned) ||
+          (section === 'cache' && !item.cached)
+        ) {
+          entries.value = entries.value.filter((row) => !matches(row));
+        } else {
+          // A preview can outlive the row it came from after a quota eviction.
+          const row = entries.value.find(matches);
+          if (row) Object.assign(row, item);
+          else if (section !== 'all') await load();
+        }
       },
     );
   }

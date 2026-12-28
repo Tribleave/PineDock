@@ -41,12 +41,18 @@ jobs:
       - name: Install Linux libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libfuse3-dev desktop-file-utils pkg-config
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libfuse3-dev desktop-file-utils pkg-config python3-gi gir1.2-webkit2-4.1 xvfb xauth
           rustup default stable
       - name: Build the interface and FUSE bridge
         run: |
           make frontend fuse
           desktop-file-validate packaging/pinedock.desktop
+      - name: Verify file actions in WebKitGTK
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+          GDK_BACKEND: x11
+        run: xvfb-run -a dbus-run-session -- /usr/bin/python3 scripts/check-ui.py
       - name: Compile and verify both executables
         run: |
           cargo build --locked -p pinedock-desktop -p pinedock-tui

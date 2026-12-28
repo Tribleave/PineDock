@@ -2509,7 +2509,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinedock-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "pinedock-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pinedock-core",
  "rfd",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "pinedock-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

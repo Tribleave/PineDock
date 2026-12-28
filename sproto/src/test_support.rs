@@ -35,7 +35,7 @@ pub(crate) struct ServerStats {
 
 type Directories = Arc<Mutex<HashMap<String, Vec<PObject>>>>;
 type PullResponses = Arc<Mutex<Vec<PObject>>>;
-type Downloads = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+type Downloads = Arc<Mutex<HashMap<String, (Vec<u8>, u64)>>>;
 
 pub(crate) struct Fixture {
     pub(crate) port: u16,
@@ -79,10 +79,14 @@ impl Fixture {
 
     /// Serve `bytes` for a `download` request addressing `file_id`.
     pub(crate) fn set_download(&self, file_id: &str, bytes: Vec<u8>) {
+        self.set_download_version(file_id, bytes, 7);
+    }
+
+    pub(crate) fn set_download_version(&self, file_id: &str, bytes: Vec<u8>, version: u64) {
         self.downloads
             .lock()
             .unwrap()
-            .insert(file_id.to_owned(), bytes);
+            .insert(file_id.to_owned(), (bytes, version));
     }
 
     /// Connect a real [`Client`] through the auth/connect handshake.
@@ -297,11 +301,11 @@ fn download_response(
     stats.lock().unwrap().download_calls += 1;
     let path = request.get("path").and_then(PObject::as_str)?;
     let file_id = path.strip_prefix("id:")?;
-    let data = downloads.lock().unwrap().get(file_id)?.clone();
+    let (data, version) = downloads.lock().unwrap().get(file_id)?.clone();
     let response = pmap! {
         "file_id" => file_id.to_owned(),
-        "sync_id" => 7u64,
-        "max_id" => 7u64,
+        "sync_id" => version,
+        "max_id" => version,
         "file" => pmap! {
             "size" => data.len() as u64,
             "hash" => md4_hex(&data),

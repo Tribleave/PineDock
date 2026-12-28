@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! Linux-only, optional read-only FUSE bridge. No FUSE link dependency for the UI.
-use crate::Engine;
+
 use libc::{EINVAL, EIO, EISDIR, ENOENT, ENOMEM, EOVERFLOW};
 use libloading::Library;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque, hash_map::Entry},
     env,
     ffi::{CStr, CString, c_char, c_int, c_void},
     fs::{self, File, OpenOptions},
@@ -16,7 +16,11 @@ use std::{
     },
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, mpsc},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -53,7 +57,7 @@ impl Bridge {
         unsafe {
             let lib = Library::new(path)?;
             Ok(Self {
-                mount: *lib.get(b"pd_mount_v2")?,
+                mount: *lib.get(b"pd_mount_v3")?,
                 serve: *lib.get(b"pd_loop")?,
                 stop: *lib.get(b"pd_stop")?,
                 close: *lib.get(b"pd_close")?,
@@ -107,33 +111,103 @@ struct Callbacks {
     ready: unsafe extern "C" fn(Context),
     lookup: unsafe extern "C" fn(Context, *const c_char, *mut Metadata) -> c_int,
     list: unsafe extern "C" fn(Context, *const c_char, Handle) -> c_int,
+    open: unsafe extern "C" fn(Context, u64) -> c_int,
     read: unsafe extern "C" fn(Context, *const c_char, u64, Handle, usize, i64) -> c_int,
     release: unsafe extern "C" fn(Context, u64) -> c_int,
 }
 
-trait Source: Send + Sync {
+pub(crate) trait Source: Send + Sync {
     fn list(&self, path: &str) -> Result<Vec<Value>, c_int>;
     fn open(&self, path: &str) -> Result<File, c_int>;
-}
-
-impl Source for Mutex<Engine> {
-    fn list(&self, path: &str) -> Result<Vec<Value>, c_int> {
-        lock(self)?.listing(path, false).map_err(|_| EIO)
-    }
-    fn open(&self, path: &str) -> Result<File, c_int> {
-        lock(self)?.open(path).map_err(|_| EIO)
-    }
 }
 
 fn lock<T>(value: &Mutex<T>) -> Result<MutexGuard<'_, T>, c_int> {
     value.lock().map_err(|_| EIO)
 }
 
+const MAX_DIRECTORIES: usize = 32;
+const MAX_ENTRIES: usize = 65_536;
+const LISTING_TTL: Duration = Duration::from_secs(1);
+
 struct Listing {
-    path: String,
     expires: Instant,
-    entries: HashMap<String, Metadata>,
+    order: Vec<Arc<str>>,
+    entries: HashMap<Arc<str>, Metadata>,
 }
+
+impl Listing {
+    fn build(rows: Vec<Value>) -> Result<Arc<Self>, c_int> {
+        let mut order = Vec::new();
+        let mut entries = HashMap::new();
+        for row in rows {
+            let Some(name) = row["name"].as_str().filter(|name| component(name)) else {
+                continue;
+            };
+            let directory = row["dir"].as_bool().ok_or(EIO)?;
+            let size = if directory {
+                0
+            } else {
+                row["size"].as_i64().filter(|n| *n >= 0).ok_or(EOVERFLOW)?
+            };
+            if let Entry::Vacant(entry) = entries.entry(Arc::<str>::from(name)) {
+                order.push(entry.key().clone());
+                entry.insert(Metadata {
+                    directory: i64::from(directory),
+                    size,
+                    mtime: row["mtime"].as_i64().unwrap_or(0),
+                });
+            }
+        }
+        Ok(Arc::new(Self {
+            expires: Instant::now() + LISTING_TTL,
+            order,
+            entries,
+        }))
+    }
+}
+
+// Each directory has its own single-flight initializer. Only the short LRU
+// operations use the shared lock. Active readers pin their immutable snapshots.
+type Slot = Arc<OnceLock<Result<Arc<Listing>, c_int>>>;
+#[derive(Default)]
+struct Directories(VecDeque<(String, Slot)>);
+
+impl Directories {
+    fn slot(&mut self, path: &str) -> Slot {
+        if let Some(i) = self.0.iter().position(|(dir, _)| dir == path) {
+            let (dir, slot) = self.0.remove(i).unwrap();
+            let fresh = match slot.get() {
+                None => true,
+                Some(Ok(snapshot)) => snapshot.expires > Instant::now(),
+                Some(Err(_)) => false,
+            };
+            if fresh {
+                self.0.push_front((dir, slot.clone()));
+                return slot;
+            }
+        }
+        let slot = Arc::new(OnceLock::new());
+        self.0.push_front((path.to_owned(), slot.clone()));
+        self.0.truncate(MAX_DIRECTORIES);
+        slot
+    }
+
+    fn trim(&mut self, mut available: usize) {
+        let now = Instant::now();
+        self.0.retain(|(_, slot)| match slot.get() {
+            None => true,
+            Some(Ok(s)) if s.expires > now && s.entries.len() <= available => {
+                available -= s.entries.len();
+                true
+            }
+            _ => false,
+        });
+    }
+}
+
+// The map owns one slot per successful FUSE open. Release removes the slot
+// immediately. Already-started reads retain it without ever reinserting it.
+type OpenFile = Arc<Mutex<Option<Arc<File>>>>;
 
 // The address registered with C points to this stable allocation. The C code reads
 // only the first repr(C) field, then passes the original pointer back unchanged.
@@ -143,8 +217,9 @@ struct Registration {
     source: Arc<dyn Source>,
     emit: Emit,
     ready: mpsc::Sender<bool>,
-    listing: Mutex<Option<Listing>>,
-    files: Mutex<HashMap<u64, Arc<File>>>,
+    directories: Mutex<Directories>,
+    files: Mutex<HashMap<u64, OpenFile>>,
+    stopping: AtomicBool,
 }
 
 impl Registration {
@@ -154,53 +229,42 @@ impl Registration {
                 ready: notify_ready,
                 lookup,
                 list,
+                open: register,
                 read,
                 release,
             },
             source,
             emit,
             ready,
-            listing: Mutex::new(None),
+            directories: Mutex::default(),
+            stopping: AtomicBool::new(false),
             files: Mutex::new(HashMap::new()),
         }
     }
 
-    // A directory scan often causes a stat for each child. Index one listing
-    // briefly so these calls don't repeatedly query the complete directory.
-    fn rows<T>(
-        &self,
-        path: &str,
-        visit: impl FnOnce(&HashMap<String, Metadata>) -> Result<T, c_int>,
-    ) -> Result<T, c_int> {
-        let mut snapshot = lock(&self.listing)?;
-        if snapshot
-            .as_ref()
-            .is_none_or(|s| s.path != path || s.expires <= Instant::now())
-        {
-            let mut entries = HashMap::new();
-            for row in self.source.list(path)? {
-                let Some(name) = row["name"].as_str().filter(|name| component(name)) else {
-                    continue;
-                };
-                let directory = row["dir"].as_bool().ok_or(EIO)?;
-                let size = if directory {
-                    0
-                } else {
-                    row["size"].as_i64().filter(|n| *n >= 0).ok_or(EOVERFLOW)?
-                };
-                entries.entry(name.to_owned()).or_insert(Metadata {
-                    directory: i64::from(directory),
-                    size,
-                    mtime: row["mtime"].as_i64().unwrap_or(0),
-                });
-            }
-            *snapshot = Some(Listing {
-                path: path.to_owned(),
-                expires: Instant::now() + Duration::from_secs(1),
-                entries,
-            });
+    fn active(&self) -> Result<(), c_int> {
+        if self.stopping.load(Ordering::Acquire) {
+            Err(libc::ESHUTDOWN)
+        } else {
+            Ok(())
         }
-        visit(&snapshot.as_ref().ok_or(EIO)?.entries)
+    }
+
+    fn rows(&self, path: &str) -> Result<Arc<Listing>, c_int> {
+        self.active()?;
+        let slot = lock(&self.directories)?.slot(path);
+        let mut initialized = false;
+        let result = slot
+            .get_or_init(|| {
+                initialized = true;
+                self.active()?;
+                Listing::build(self.source.list(path)?)
+            })
+            .clone();
+        if initialized {
+            lock(&self.directories)?.trim(MAX_ENTRIES);
+        }
+        result
     }
 }
 
@@ -253,9 +317,8 @@ unsafe extern "C" fn lookup(ctx: Context, raw: *const c_char, out: *mut Metadata
             }
         } else {
             let (parent, name) = path.rsplit_once('/').ok_or(EINVAL)?;
-            reg.rows(if parent.is_empty() { "/" } else { parent }, |rows| {
-                rows.get(name).copied().ok_or(ENOENT)
-            })?
+            let rows = reg.rows(if parent.is_empty() { "/" } else { parent })?;
+            rows.entries.get(name).copied().ok_or(ENOENT)?
         };
         unsafe { out.write(meta) };
         Ok(0)
@@ -265,15 +328,29 @@ unsafe extern "C" fn lookup(ctx: Context, raw: *const c_char, out: *mut Metadata
 unsafe extern "C" fn list(ctx: Context, raw: *const c_char, out: Handle) -> c_int {
     guard(|| {
         let reg = unsafe { &*ctx.cast::<Registration>() };
-        reg.rows(unsafe { path_of(raw) }?, |rows| {
-            for name in rows.keys() {
-                let name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
-                if unsafe { (reg.emit)(out, name.as_ptr()) } != 0 {
-                    return Err(ENOMEM);
-                }
+        let rows = reg.rows(unsafe { path_of(raw) }?)?;
+        for name in &rows.order {
+            reg.active()?;
+            let name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
+            if unsafe { (reg.emit)(out, name.as_ptr()) } != 0 {
+                return Err(ENOMEM);
             }
+        }
+        Ok(0)
+    })
+}
+
+unsafe extern "C" fn register(ctx: Context, id: u64) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        reg.active()?;
+        let mut files = lock(&reg.files)?;
+        if let Entry::Vacant(slot) = files.entry(id) {
+            slot.insert(Arc::default());
             Ok(0)
-        })
+        } else {
+            Err(libc::EBADF)
+        }
     })
 }
 
@@ -297,13 +374,16 @@ unsafe extern "C" fn read(
         if len == 0 {
             return Ok(0);
         }
+        reg.active()?;
+        let slot = lock(&reg.files)?.get(&id).cloned().ok_or(libc::EBADF)?;
         let file = {
-            let mut files = lock(&reg.files)?;
-            if let Some(file) = files.get(&id) {
+            let mut current = lock(&slot)?;
+            if let Some(file) = current.as_ref() {
                 file.clone()
             } else {
+                reg.active()?;
                 let file = Arc::new(reg.source.open(path)?);
-                files.insert(id, file.clone());
+                *current = Some(file.clone());
                 file
             }
         };
@@ -448,7 +528,7 @@ impl Mount {
         }
     }
 
-    pub fn start(&mut self, mountpoint: &Path, engine: Arc<Mutex<Engine>>) -> Result<(), String> {
+    pub fn start(&mut self, mountpoint: &Path, source: Arc<dyn Source>) -> Result<(), String> {
         if self.running() {
             return Err("请先卸载当前目录。".into());
         }
@@ -456,7 +536,7 @@ impl Mount {
         let bridge = available()?;
         let path = prepare(mountpoint)?;
         let (tx, rx) = mpsc::channel();
-        let registration = Arc::new(Registration::new(engine, bridge.emit, tx));
+        let registration = Arc::new(Registration::new(source, bridge.emit, tx));
         let raw = unsafe { (bridge.mount)(path.as_ptr(), Arc::as_ptr(&registration).cast()) };
         if raw.is_null() {
             return Err(
@@ -482,8 +562,40 @@ impl Mount {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
-        if let Some((session, thread)) = self.worker.take() {
-            session.stop();
+        self.stop_with_timeout(Duration::from_secs(2))
+    }
+
+    // Keep both the native library and registration alive if a request outlives
+    // the UI's wait budget. A later stop can reap it. No detached C callback
+    // ever borrows from the Mount itself.
+    fn stop_with_timeout(&mut self, budget: Duration) -> Result<(), String> {
+        if let Some((session, worker)) = &self.worker {
+            if !worker.is_finished() && !session.registration.stopping.swap(true, Ordering::AcqRel)
+            {
+                let stop = session.clone();
+                // Even the legacy libfuse unmount helper can wait for the kernel.
+                if thread::Builder::new()
+                    .name("PineDock-FUSE-stop".into())
+                    .spawn(move || stop.stop())
+                    .is_err()
+                {
+                    session
+                        .registration
+                        .stopping
+                        .store(false, Ordering::Release);
+                    return Err("无法启动卸载线程，请重试。".into());
+                }
+            }
+            let deadline = Instant::now() + budget;
+            while !worker.is_finished() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err("挂载正在停止，仍有请求尚未结束。请稍后重试。".into());
+                }
+                thread::sleep(left.min(Duration::from_millis(5)));
+            }
+        }
+        if let Some((_, thread)) = self.worker.take() {
             thread
                 .join()
                 .map_err(|_| "挂载服务异常退出，请检查挂载目录。")?;
@@ -566,6 +678,7 @@ mod tests {
             for name in [c"/../a", c"//a", c"./a", c"/a/"] {
                 assert_eq!(lookup(ctx, name.as_ptr(), &mut meta), -EINVAL);
             }
+            assert_eq!(register(ctx, 1), 0);
             assert_eq!(read(ctx, path, 1, buf, 1, -1), -EINVAL);
             assert_eq!(read(ctx, path, 1, buf, 0, 0), 0);
             assert_eq!(sample.0.load(Ordering::SeqCst), 0);
@@ -577,6 +690,7 @@ mod tests {
             assert_eq!(sample.0.load(Ordering::SeqCst), 1);
             assert_eq!(release(ctx, 1), 0);
             assert!(reg.files.lock().unwrap().is_empty());
+            assert_eq!(read(ctx, path, 1, buf, 1, 0), -libc::EBADF);
         }
     }
 
@@ -597,3 +711,6 @@ mod tests {
         mount.stop().unwrap();
     }
 }
+
+#[cfg(test)]
+mod regression;

@@ -2,6 +2,8 @@ use crate::pstream::PObject;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("file identity or version changed")]
+    StaleFile,
     /// The server no longer accepts the durable cursor; rebuild, never rewind
     /// and continue applying deltas to the existing index.
     #[error("event cursor {requested} exceeds server cursor {available}; recovery required")]

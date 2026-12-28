@@ -17,6 +17,7 @@ pub use error::{Error, Result};
 
 pub mod diagnostics;
 pub mod flow;
+pub mod read_session;
 pub mod receive_activity;
 
 #[cfg(test)]

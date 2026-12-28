@@ -5,17 +5,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sproto::{
     Client, Error, TlsMode,
-    actions::{
-        list::{FileType, NodeInfo},
-        native::NativeVersion,
-        transfer::ContentVersion,
-    },
+    actions::list::FileType,
     client::{Config, Credentials, MaxChannels, Port},
+    read_session::ReadSession,
 };
 use std::{
     fs::OpenOptions,
     io::{self, Write},
     path::Path,
+    sync::Arc,
 };
 use tokio::runtime::Runtime;
 
@@ -42,14 +40,15 @@ pub(crate) struct Node {
     pub version: String,
 }
 
+#[derive(Clone)]
 pub(crate) enum Source {
     Offline,
     Demo,
-    Drive(Box<Drive>),
+    Drive(Arc<Drive>),
 }
 
 pub(crate) struct Drive {
-    client: Client,
+    session: ReadSession,
     runtime: Runtime,
 }
 
@@ -57,6 +56,7 @@ const STALE: &str = "文件已更改或移动，请刷新目录后重试。";
 // Never forward protocol errors, which may include peer-controlled strings.
 fn safe(e: Error) -> &'static str {
     match e {
+        Error::StaleFile => STALE,
         Error::Timeout(_) => "连接或读取超时，请检查网络",
         Error::Tls(_) | Error::InvalidConfig(_) => "请检查证书名称、系统信任链及连接参数",
         Error::SessionInvalid => "会话失效，请重新登录",
@@ -80,21 +80,9 @@ fn safe(e: Error) -> &'static str {
     }
 }
 
-fn revision(restore: &str, view: u64, n: &NodeInfo) -> String {
-    let mut h = Sha256::new();
-    for s in [restore, &n.file_id, &n.hash] {
-        h.update((s.len() as u64).to_be_bytes());
-        h.update(s.as_bytes());
-    }
-    for x in [view, n.node_id, n.sync_id, n.max_id, n.file_size, n.mtime] {
-        h.update(x.to_be_bytes());
-    }
-    format!("{:x}", h.finalize())
-}
-
 impl Drive {
-    // A single blocking bridge per session. Both the command thread and
-    // filesystem callbacks enter this runtime only while owning Engine.
+    // Runtime::block_on accepts calls from separate synchronous worker
+    // threads. The session is shared without holding the Engine lock in I/O.
     pub fn connect(p: &Profile, password: String, otp: String) -> Result<(Self, Vec<Space>)> {
         let runtime = local(
             tokio::runtime::Builder::new_current_thread()
@@ -152,17 +140,13 @@ impl Drive {
             }
             return Err("没有允许同步和下载的空间，请检查 Drive Server 权限。".into());
         }
-        Ok((Self { client, runtime }, spaces))
-    }
-
-    fn nodes(&self, space: &str, path: &str) -> Result<(u64, Vec<NodeInfo>)> {
-        let view = space.parse().map_err(|_| "空间标识无效。")?;
-        let mut nodes = self
-            .runtime
-            .block_on(self.client.list_dir(view, path))
-            .map_err(safe)?;
-        nodes.retain(|n| !n.is_removed && matches!(n.file_type, FileType::File | FileType::Dir));
-        Ok((view, nodes))
+        Ok((
+            Self {
+                session: ReadSession::new(client),
+                runtime,
+            },
+            spaces,
+        ))
     }
 }
 
@@ -229,12 +213,16 @@ impl Source {
             Self::Offline => Err("这个目录还没有本地索引，请先连接 NAS。".into()),
             Self::Demo => demo_listing(path),
             Self::Drive(d) => {
-                let (view, nodes) = d.nodes(space, path)?;
+                let view = space.parse().map_err(|_| "空间标识无效。")?;
+                let nodes = d
+                    .runtime
+                    .block_on(d.session.list_dir(view, path))
+                    .map_err(safe)?;
                 nodes
                     .into_iter()
                     .map(|n| {
                         Ok(Node {
-                            version: revision(d.client.restore_identity(), view, &n),
+                            version: d.session.revision(view, &n),
                             id: n.file_id,
                             name: n.name,
                             dir: n.file_type == FileType::Dir,
@@ -265,32 +253,46 @@ impl Source {
                 Ok(digest)
             }
             Self::Drive(d) => {
-                let (parent, name) = path.rsplit_once('/').ok_or(STALE)?;
-                let (view, nodes) = d.nodes(space, if parent.is_empty() { "/" } else { parent })?;
-                let n = nodes
-                    .into_iter()
-                    .find(|n| {
-                        n.name == name && n.file_type == FileType::File && n.file_id == node.id
-                    })
-                    .ok_or(STALE)?;
-                if revision(d.client.restore_identity(), view, &n) != node.version {
+                if node.dir || path.rsplit('/').next() != Some(node.name.as_str()) {
                     return Err(STALE.into());
                 }
-                let want = ContentVersion {
-                    file_id: n.file_id,
-                    version: NativeVersion {
-                        sync_id: n.sync_id,
-                        max_id: n.max_id,
-                    },
-                    size: n.file_size,
-                    hash: n.hash,
-                };
+                let view = space.parse().map_err(|_| "空间标识无效。")?;
+                let size = node.size.try_into().map_err(|_| STALE)?;
                 let content = d
                     .runtime
-                    .block_on(d.client.download_checked(&want, dest))
+                    .block_on(d.session.download_checked_at(
+                        view,
+                        path,
+                        &node.id,
+                        &node.version,
+                        size,
+                        dest,
+                    ))
                     .map_err(safe)?;
                 Ok(content.sha256)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_sources_share_across_threads_and_errors_hide_peer_text() {
+        fn shared<T: Clone + Send + Sync>() {}
+        shared::<Source>();
+        for error in [
+            Error::Server {
+                code: 1,
+                reason: "private".into(),
+            },
+            Error::Decode("private".into()),
+            Error::InvalidConfig("private".into()),
+        ] {
+            assert!(!safe(error).contains("private"));
+        }
+        assert_eq!(safe(Error::StaleFile), STALE);
     }
 }

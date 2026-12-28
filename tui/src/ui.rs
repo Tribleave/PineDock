@@ -473,6 +473,17 @@ fn draw_sidebar(f: &mut Frame, b: &Browser, top: u16, bottom: u16) {
         &format!("已固定 {}", bytes(num(&stats["pinned"]))),
         fg(DIM),
     );
+    let untracked = num(&stats["untracked"]);
+    if untracked > 0 {
+        put(
+            f,
+            3,
+            bottom,
+            22,
+            &format!("未登记 {} 已保留", bytes(untracked)),
+            fg(AMBER),
+        );
+    }
 }
 
 fn wrapped(s: &str, w: u16) -> Vec<String> {

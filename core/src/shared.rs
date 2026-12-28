@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MIT
+//! Shared by the application worker and the parallel FUSE callbacks.
+//! No directory request or transfer to the NAS runs under the SQLite mutex.
+use super::*;
+use cache::{Downloaded, Prepared, Transfer};
+use std::sync::Weak;
+
+const CHANGED: &str = "连接或目录已变化，请刷新后重试。";
+
+/// Same-key operations serialize. Do not take a lane while holding Engine.
+#[derive(Default)]
+struct Lanes(Mutex<HashMap<String, Weak<Mutex<()>>>>);
+impl Lanes {
+    fn get(&self, key: &str) -> Result<Arc<Mutex<()>>> {
+        let mut map = self.0.lock().map_err(|_| CHANGED)?;
+        if let Some(v) = map.get(key).and_then(Weak::upgrade) {
+            return Ok(v);
+        }
+        map.retain(|_, v| v.strong_count() > 0);
+        let lane = Arc::new(Mutex::new(()));
+        map.insert(key.to_owned(), Arc::downgrade(&lane));
+        Ok(lane)
+    }
+}
+
+pub(crate) struct Shared {
+    engine: Arc<Mutex<Engine>>,
+    directories: Lanes,
+    files: Lanes,
+}
+impl Shared {
+    pub(crate) fn new(engine: Arc<Mutex<Engine>>) -> Self {
+        Self {
+            engine,
+            directories: Lanes::default(),
+            files: Lanes::default(),
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Engine>> {
+        self.engine
+            .lock()
+            .map_err(|_| "本地服务异常，请重新启动。".to_owned())
+    }
+
+    pub(crate) fn ensure_index(&self, path: &str, refresh: bool) -> Result<()> {
+        self.fetch_index(path, refresh, |src, space, p| src.listing(space, p))
+    }
+
+    fn fetch_index(
+        &self,
+        path: &str,
+        refresh: bool,
+        fetch: impl FnOnce(&Source, &str, &str) -> Result<Vec<source::Node>>,
+    ) -> Result<()> {
+        check_path(path)?;
+        let lane = self.directories.get(path)?;
+        let _turn = lane.lock().map_err(|_| CHANGED)?;
+        let (source, space, scope, session) = {
+            let mut engine = self.lock()?;
+            let scope = engine.scope();
+            let indexed = engine.cache.indexed(&scope, path)?;
+            if matches!(engine.source, Source::Offline) {
+                return if indexed {
+                    Ok(())
+                } else {
+                    Err("这个目录还没有本地索引，请先连接 NAS。".into())
+                };
+            }
+            if indexed && !refresh && engine.fresh.get(path).is_some_and(|t| t.elapsed() < TTL) {
+                return Ok(());
+            }
+            engine.pending.insert(path.to_owned());
+            (
+                engine.source.clone(),
+                engine.space().to_owned(),
+                scope,
+                engine.generation,
+            )
+        };
+        let result = fetch(&source, &space, path);
+        let mut engine = self.lock()?;
+        // A parent may have removed or replaced this directory in flight.
+        if session != engine.generation || !engine.pending.remove(path) || scope != engine.scope() {
+            return Err(CHANGED.into());
+        }
+        let replaced = match engine.cache.remember(&scope, path, result?) {
+            Ok(dirs) => dirs,
+            Err(e) => {
+                // Cleanup can fail after the transaction committed.
+                engine.pending.retain(|p| !Path::new(p).starts_with(path));
+                return Err(e);
+            }
+        };
+        if !replaced.is_empty() {
+            let unchanged = |p: &String| {
+                !Path::new(p)
+                    .ancestors()
+                    .any(|ancestor| ancestor.to_str().is_some_and(|s| replaced.contains(s)))
+            };
+            engine.pending.retain(unchanged);
+            engine.fresh.retain(|p, _| unchanged(p));
+        }
+        engine.fresh.retain(|_, t| t.elapsed() < TTL);
+        engine.fresh.insert(path.into(), Instant::now());
+        Ok(())
+    }
+
+    pub(crate) fn listing(&self, path: &str, refresh: bool) -> Result<Vec<Value>> {
+        self.ensure_index(path, refresh)?;
+        let engine = self.lock()?;
+        engine.cache.entries(&engine.scope(), Some(path))
+    }
+
+    pub(crate) fn acquire(&self, e: &Entry, pin: bool) -> Result<File> {
+        self.acquire_with(e, pin, |transfer, source, space| {
+            transfer.download(source, space)
+        })
+    }
+
+    fn acquire_with(
+        &self,
+        e: &Entry,
+        pin: bool,
+        fetch: impl FnOnce(Transfer, &Source, &str) -> Result<Downloaded>,
+    ) -> Result<File> {
+        // Account, path and version are all included in this revision key.
+        let lane = self.files.get(&e.rev)?;
+        let _turn = lane.lock().map_err(|_| CHANGED)?;
+        let (transfer, source, space, session) = {
+            let mut engine = self.lock()?;
+            if e.scope != engine.scope() {
+                return Err(CHANGED.into());
+            }
+            // A previous reader might have hydrated the file while we waited.
+            let current = engine.cache.lookup(&e.scope, &e.path, Some(&e.rev))?;
+            if current.stale != e.stale {
+                return Err(CHANGED.into());
+            }
+            match engine.cache.prepare(&current, pin)? {
+                Prepared::Hit(file) => return Ok(file),
+                Prepared::Miss(t) => (
+                    t,
+                    engine.source.clone(),
+                    engine.space().to_owned(),
+                    engine.generation,
+                ),
+            }
+        };
+        let complete = fetch(transfer, &source, &space)?;
+        let mut engine = self.lock()?;
+        if session != engine.generation || e.scope != engine.scope() {
+            return Err(CHANGED.into());
+        }
+        let limit = engine.settings.limit;
+        // finish also checks the current live revision before publication.
+        let file = engine.cache.finish(complete, pin, limit)?;
+        engine.log(&format!("已读取 {}", e.node.name));
+        Ok(file)
+    }
+
+    pub(crate) fn open_file(&self, path: &str) -> Result<File> {
+        check_path(path)?;
+        let (parent, _) = path.rsplit_once('/').ok_or("文件路径无效。")?;
+        self.ensure_index(if parent.is_empty() { "/" } else { parent }, false)?;
+        let e = {
+            let engine = self.lock()?;
+            engine.cache.lookup(&engine.scope(), path, None)?
+        };
+        self.acquire(&e, false)
+    }
+}
+impl mount::Source for Shared {
+    fn list(&self, path: &str) -> std::result::Result<Vec<Value>, libc::c_int> {
+        self.listing(path, false).map_err(|_| libc::EIO)
+    }
+    fn open(&self, path: &str) -> std::result::Result<File, libc::c_int> {
+        self.open_file(path).map_err(|_| libc::EIO)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread};
+    use tempfile::TempDir;
+
+    const SCRIPT: &str = "/照片索引.py";
+    const FOLDER: &str = "/旅行影像";
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn fixture() -> (TempDir, App) {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = App::new(tmp.path().join("data"), tmp.path().join("mount"), true).unwrap();
+        (tmp, app)
+    }
+
+    fn script(shared: &Shared) -> Entry {
+        let engine = shared.lock().unwrap();
+        engine.cache.lookup(&engine.scope(), SCRIPT, None).unwrap()
+    }
+
+    #[test]
+    fn one_slow_download_allows_state_and_unrelated_reads_and_coalesces_its_waiters() {
+        let (_tmp, mut app) = fixture();
+        let shared = &*app.shared.clone();
+        let entry = script(shared);
+        assert!(!entry.cached);
+        let (start, started) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        thread::scope(|scope| {
+            let entry = &entry;
+            let slow = scope.spawn(move || {
+                shared.acquire_with(entry, false, |t, src, space| {
+                    start.send(()).unwrap();
+                    resume
+                        .recv_timeout(WAIT)
+                        .expect("unrelated work blocked on the transfer");
+                    t.download(src, space)
+                })
+            });
+            started.recv_timeout(WAIT).unwrap();
+            let waiter = scope.spawn(move || {
+                shared.acquire_with(entry, true, |_, _, _| panic!("duplicate download"))
+            });
+            let start = Instant::now();
+            assert_eq!(app.call("state", json!({})).unwrap()["stats"]["count"], 3);
+            let mut bytes = vec![];
+            shared
+                .open_file("/山径徒步计划.md")
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, include_bytes!("../../demo/山径徒步计划.md"));
+            assert!(!shared.listing(FOLDER, false).unwrap().is_empty());
+            eprintln!(
+                "state, hot read and cold listing while download paused: {:?}",
+                start.elapsed()
+            );
+            release.send(()).unwrap();
+            for worker in [slow, waiter] {
+                let mut text = String::new();
+                worker
+                    .join()
+                    .unwrap()
+                    .unwrap()
+                    .read_to_string(&mut text)
+                    .unwrap();
+                assert_eq!(text, include_str!("../../demo/照片索引.py"));
+            }
+        });
+        assert!(script(shared).pinned);
+    }
+
+    #[test]
+    fn session_switch_or_changed_revision_discards_the_in_flight_file() {
+        for switch in [false, true] {
+            let (_tmp, app) = fixture();
+            let shared = &app.shared;
+            let count = || std::fs::read_dir(app.root.join("objects")).unwrap().count();
+            let before = count();
+            let result = shared.acquire_with(&script(shared), false, |t, src, space| {
+                let file = t.download(src, space)?;
+                let mut engine = shared.engine.try_lock().expect("lock held over network");
+                if switch {
+                    engine.reset_session();
+                } else {
+                    let mut rows = src.listing(space, "/")?;
+                    rows.iter_mut()
+                        .find(|n| n.name == SCRIPT[1..])
+                        .unwrap()
+                        .version = "changed".into();
+                    let scope = engine.scope();
+                    engine.cache.remember(&scope, "/", rows)?;
+                }
+                Ok(file)
+            });
+            assert!(result.is_err());
+            assert!(!script(shared).cached);
+            assert_eq!(count(), before);
+        }
+    }
+
+    #[test]
+    fn parent_refresh_cancels_only_replaced_directories() {
+        for replace in [false, true] {
+            let (_tmp, app) = fixture();
+            let shared = &app.shared;
+            let result = shared.fetch_index(FOLDER, true, |src, space, path| {
+                assert!(shared.engine.try_lock().is_ok());
+                shared.fetch_index("/", true, |source, view, parent| {
+                    let mut rows = source.listing(view, parent)?;
+                    if replace {
+                        rows.iter_mut().find(|n| n.name == FOLDER[1..]).unwrap().id = "new".into();
+                    }
+                    Ok(rows)
+                })?;
+                src.listing(space, path)
+            });
+            assert_eq!(result.is_err(), replace);
+            let engine = shared.lock().unwrap();
+            assert!(engine.pending.is_empty());
+            assert_eq!(
+                engine.cache.indexed(&engine.scope(), FOLDER).unwrap(),
+                !replace
+            );
+        }
+    }
+}
