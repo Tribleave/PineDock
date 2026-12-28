@@ -1,4 +1,4 @@
-.PHONY: all frontend desktop tui fuse check test check-sync check-mount check-notifications install uninstall
+.PHONY: all frontend desktop tui fuse check test check-sync check-connect check-mount check-notifications install uninstall
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 
@@ -32,7 +32,12 @@ check-sync:
 check-notifications:
 	python3 scripts/check-notifications.py
 
+check-connect:
+	python3 scripts/check-connect.py
+	python3 scripts/check-terminal.py
+
 check-mount:
+	python3 scripts/check-connect.py --mount
 	python3 scripts/check-mount.py
 
 install:

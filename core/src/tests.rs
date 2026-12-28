@@ -12,7 +12,7 @@ fn app_at(tmp: &TempDir) -> App {
 }
 fn fixture() -> (TempDir, App) {
     let tmp = tempfile::tempdir().unwrap();
-    let app = app_at(&tmp);
+    let app = App::new(tmp.path().join("data"), tmp.path().join("mount"), true).unwrap();
     (tmp, app)
 }
 fn list(app: &mut App, path: &str) -> Vec<Value> {
@@ -39,7 +39,10 @@ fn demo_and_previews_use_the_public_contract() {
     assert_send::<App>();
     let (_tmp, mut app) = fixture();
     let state = app.call("state", json!({})).unwrap();
-    assert_eq!(state["profile"], "演示空间");
+    assert!(matches!(
+        state["profile"].as_str(),
+        Some("演示空间" | "Example files")
+    ));
     assert_eq!(state["space"], "home");
     assert_eq!(state["last"]["port"], 6690);
     assert_eq!(state["stats"]["count"], 3);
@@ -185,10 +188,12 @@ fn seed_offline(app: &App) {
         Space {
             id: "1".into(),
             name: "我的文件".into(),
+            personal: true,
         },
         Space {
             id: "2".into(),
             name: "团队".into(),
+            personal: false,
         },
     ];
     let settings = Settings {
@@ -474,4 +479,57 @@ fn file_replies_reflect_actual_cache_and_announce_other_evictions() {
     assert_ne!(unpin["evictionEpoch"], pin["evictionEpoch"]);
     assert_eq!(unpin["item"]["cached"], false);
     assert_eq!(unpin["stats"]["used"], pinned);
+}
+
+#[test]
+fn shared_cache_limits_and_view_bound_mounts_survive_navigation() {
+    use mount::Source as _;
+    let (tmp, mut app) = fixture();
+    seed_offline(&app);
+    app.call("offline", json!({})).unwrap();
+    let links = json!([{"space":"1","name":"Personal","path":"/"},{"space":"2","name":"Science","path":"/"},{"space":"2","name":"Media","path":"/旅行影像"}]);
+    for other in [
+        json!({"space":"1","name":"personal","path":"/abc"}),
+        json!({"space":"2","name":"Test","path":"/旅行影像"}),
+        json!({"space":"2","name":"..","path":"/"}),
+        json!({"space":"3","name":"Team","path":"/"}),
+        json!({"space":"2","name":"Read","path":"/a/../b"}),
+    ] {
+        let mut bad = links.clone();
+        bad.as_array_mut().unwrap().push(other);
+        assert!(app.call("links_save", json!({"links":bad})).is_err());
+    }
+    app.call("links_save", json!({"links":links})).unwrap();
+    let tree = {
+        let e = app.lock().unwrap();
+        links::Library::create(&app.shared, &e.settings.links, &e.settings.spaces).unwrap()
+    };
+    assert_eq!(tree.list("/").unwrap().len(), 3);
+    for id in ["2", "1", "2"] {
+        app.call("space", json!({"id":id})).unwrap();
+        let mut data = String::new();
+        tree.open(&format!("/Personal/{PLAN}"))
+            .unwrap()
+            .read_to_string(&mut data)
+            .unwrap();
+        assert_eq!(data, include_str!("../../demo/山径徒步计划.md"));
+        assert!(tree.open(&format!("/Science/{PLAN}")).is_err());
+        assert!(tree.list("/Media/../Personal").is_err());
+        assert!(tree.list("/Unknown").is_err());
+    }
+    let stats = &app.call("state", json!({})).unwrap()["stats"];
+    assert_eq!(stats["used"], 0);
+    assert!(stats["total"].as_u64().unwrap() > 0);
+    for n in [-1, 0, 2, 17] {
+        assert!(app.call("channels", json!({"channels":n})).is_err());
+    }
+    for n in [3, 16, 7] {
+        app.call("channels", json!({"channels":n})).unwrap();
+    }
+    drop(tree);
+    drop(app);
+    let state = app_at(&tmp).call("state", json!({})).unwrap();
+    assert_eq!(state["links"], links);
+    assert_eq!(state["channels"], 7);
+    assert_eq!(state["activeChannels"], Value::Null);
 }

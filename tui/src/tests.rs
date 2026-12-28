@@ -156,6 +156,17 @@ fn with_demo(run: impl FnOnce(&mut App, &mut Browser)) {
     ));
     std::fs::create_dir(&dir).unwrap();
     {
+        // The screen assertions below intentionally check the Chinese UI.
+        // Configure it before starting any worker, independent of host locale.
+        std::fs::create_dir(dir.join("data")).unwrap();
+        std::fs::write(
+            dir.join("data/preferences.json"),
+            serde_json::to_vec(&json!({
+                "language":"zh-CN","spaces":[],"space":"","sample_v1":false,"limit":2147483648_u64
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let mut app = App::new(dir.join("data"), dir.join("mount"), true).unwrap();
         let mut b = Browser::default();
         let initial = b.job("", json!({}));

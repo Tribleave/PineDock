@@ -2,6 +2,7 @@
 //! Review a whole name change as one operation, even for large directories.
 //! There is no deletion RPC. Recycling is a same-parent, reversible rename.
 use super::*;
+use crate::i18n::tr;
 use serde::Deserialize;
 
 mod check;
@@ -29,10 +30,10 @@ impl Kind {
     }
     fn reason(self) -> &'static str {
         match self {
-            Self::RenameRemote => "本地已改名，等待确认移动 NAS 原件",
-            Self::RenameLocal => "NAS 已改名，等待确认移动本地原件",
-            Self::RecycleRemote => "本地已移除，等待确认将 NAS 原件移入回收区",
-            Self::RecycleLocal => "NAS 已移除，等待确认将本地原件移入回收区",
+            Self::RenameRemote => tr("本地已改名，等待确认移动 NAS 原件"),
+            Self::RenameLocal => tr("NAS 已改名，等待确认移动本地原件"),
+            Self::RecycleRemote => tr("本地已移除，等待确认将 NAS 原件移入回收区"),
+            Self::RecycleLocal => tr("NAS 已移除，等待确认将本地原件移入回收区"),
         }
     }
 }
@@ -272,7 +273,7 @@ impl Plan {
                 self.items.push(Item {
                     path: c.path,
                     action: Action::Conflict,
-                    reason: PENDING,
+                    reason: tr(PENDING),
                 });
             }
         }
@@ -348,7 +349,7 @@ impl Plan {
                 (Some(_), None, None, None) => Some((Kind::RecycleLocal, trash_name(path)?)),
                 _ => None,
             };
-            let mut reason = AMBIGUOUS;
+            let mut reason = tr(AMBIGUOUS);
             if let Some((action, to)) = candidate {
                 let c = Change {
                     action,

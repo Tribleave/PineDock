@@ -20,7 +20,7 @@ data[2781].name = '文档.pdf';
 data[2781].path = '/文档.pdf';
 const report = {};
 let notifications = {alerts:true,summary:false,updates:false};
-let release = {current:'0.6.1',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
+let release = {current:'0.7.0',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
 const reviewItems = [
   {
     path: 'previous.cpp',
@@ -112,7 +112,7 @@ window.__TAURI_INTERNALS__ = {
     }
     if (action === 'state')
       return {
-        demo: !writable,
+        demo: !writable,language:"zh-CN",hasSaved:writable,channels:5,links:[],
         notifications:copy(notifications),
         update:copy(release),
         writable,

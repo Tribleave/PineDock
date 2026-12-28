@@ -172,9 +172,8 @@ impl Job {
         self.pair.local.starts_with(&p.local)
             || p.local.starts_with(&self.pair.local)
             || self.pair.device == p.device
-            || a.starts_with(b)
-            || b.starts_with(a)
-            || self.pair.remote_root == p.remote_root
+            || (self.pair.scope == p.scope
+                && (a.starts_with(b) || b.starts_with(a) || self.pair.remote_root == p.remote_root))
     }
     fn collect(&mut self, now: Instant) {
         if let Some(w) = &mut self.watch {

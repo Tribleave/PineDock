@@ -31,6 +31,37 @@ pub struct Client {
     restore_identity: String,
 }
 
+/// Extra checks for a server already known to another local client.
+/// Neither value is a login credential. Do not expose them to UI logs.
+#[derive(Clone)]
+pub struct KnownServer {
+    pub restore_id: String,
+    pub certificate_signature: Vec<u8>,
+}
+
+async fn preauth(ch: &mut Channel, expected: Option<&KnownServer>) -> Result<(String, u64)> {
+    let info = ch
+        .request(
+            frame::SCMD_SERVER_INFO,
+            &pmap! { "_action" => "query_server_info", "get_all" => true },
+        )
+        .await?;
+    let identity = info
+        .get("database_restore_id")
+        .and_then(PObject::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Error::Decode("missing preauth restore identity".into()))?;
+    if expected.is_some_and(|server| server.restore_id != identity) {
+        return Err(Error::IdentityChanged);
+    }
+    let build = info
+        .get("package_version")
+        .and_then(|v| v.get("build"))
+        .and_then(PObject::as_int)
+        .unwrap_or_default();
+    Ok((identity.to_owned(), build))
+}
+
 /// Configuration for connecting to a Synology Drive server.
 ///
 /// Use [`Config::builder()`] to construct. `host` and `credentials` are required;
@@ -150,9 +181,34 @@ impl From<usize> for MaxChannels {
 }
 
 impl Client {
+    /// Check the native TLS upgrade and pre-login server identity. There is no
+    /// credentials argument, no authentication frame and no access to a view.
+    pub async fn probe(
+        host: &str,
+        port: u16,
+        tls_name: Option<&str>,
+        expected: Option<&KnownServer>,
+    ) -> Result<u64> {
+        let mut ch = Channel::connect(
+            host,
+            port,
+            tls_name,
+            TlsMode::Verified,
+            None,
+            expected.map(|s| s.certificate_signature.as_slice()),
+        )
+        .await?;
+        Ok(preauth(&mut ch, expected).await?.1)
+    }
+
     /// Connect to a Synology Drive server and authenticate.
     #[tracing::instrument(skip_all)]
     pub async fn connect(config: Config) -> Result<Self> {
+        Self::connect_checked(config, None).await
+    }
+
+    /// Confirm identity on the same channel before sending any login data.
+    pub async fn connect_checked(config: Config, expected: Option<&KnownServer>) -> Result<Self> {
         let device_uuid = config
             .device_uuid
             .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -173,26 +229,15 @@ impl Client {
             config.tls_server_name.as_deref(),
             config.tls,
             tls_config.as_ref(),
+            expected.map(|s| s.certificate_signature.as_slice()),
         )
         .await?;
 
         // AuthSession in the official client uses ProtocolFactory's envelope.
         // Without agent.version this server returns 20481 even when
         // client_version is present. Obtain restore identity before login.
-        let preauth = ch
-            .request(
-                frame::SCMD_SERVER_INFO,
-                &pmap! {
-                    "_action" => "query_server_info", "get_all" => true,
-                },
-            )
-            .await?;
-        let initial_restore = preauth
-            .get("database_restore_id")
-            .and_then(PObject::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::Decode("missing preauth restore identity".into()))?;
-        let auth_agent = crate::pool::agent_map(&device_uuid, initial_restore);
+        let (initial_restore, _) = preauth(&mut ch, expected).await?;
+        let auth_agent = crate::pool::agent_map(&device_uuid, &initial_restore);
 
         let (session, supplied_restore_id) = match &config.credentials {
             Credentials::Password {
@@ -246,6 +291,9 @@ impl Client {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::Decode("missing database_restore_id".into()))?
             .to_string();
+        if expected.is_some_and(|server| server.restore_id != restore_id) {
+            return Err(Error::IdentityChanged);
+        }
 
         let server_build = info_resp
             .get("package_version")
@@ -257,6 +305,7 @@ impl Client {
 
         let pool = Arc::new(Pool::new(pool::Config {
             tls_config,
+            expected_signature: expected.map(|s| s.certificate_signature.clone()),
             restore_id: restore_id.clone(),
             device_uuid,
             tls: config.tls,

@@ -2,6 +2,8 @@ use crate::pstream::PObject;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("the TLS certificate or Drive database identity changed")]
+    IdentityChanged,
     #[error("remote write may have committed; refresh before planning any further action")]
     WriteUnconfirmed,
     #[error("missing required writable identity or permissions")]

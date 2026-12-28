@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! Shared synchronous command surface for desktop, terminal and FUSE.
+use crate::i18n::tr;
+#[macro_use]
+pub mod i18n;
 mod cache;
+mod connection;
+mod links;
 mod mount;
 mod notifications;
 mod pairing;
@@ -31,7 +36,7 @@ const MIB: i64 = 1024 * 1024;
 const TTL: Duration = Duration::from_secs(30);
 
 fn local<T>(r: io::Result<T>) -> Result<T> {
-    r.map_err(|e| format!("本地读写失败，请检查路径、权限和剩余空间。({})", e.kind()))
+    r.map_err(|e| trf!("本地读写失败，请检查路径、权限和剩余空间。({})", e.kind()))
 }
 
 fn check_path(path: &str) -> Result<()> {
@@ -42,19 +47,19 @@ fn check_path(path: &str) -> Result<()> {
     {
         Ok(())
     } else {
-        Err("需要规范的 Drive 绝对路径。".into())
+        Err(tr("需要规范的 Drive 绝对路径。").into())
     }
 }
 
 fn field<'a>(kw: &'a Value, name: &str) -> Result<&'a str> {
     kw.get(name)
         .and_then(Value::as_str)
-        .ok_or_else(|| "操作参数不完整。".into())
+        .ok_or_else(|| tr("操作参数不完整。").into())
 }
 fn number(v: &Value) -> Result<i64> {
     v.as_i64()
         .or_else(|| v.as_str()?.parse().ok())
-        .ok_or_else(|| "数值无效。".into())
+        .ok_or_else(|| tr("数值无效。").into())
 }
 
 // Persist a strictly typed allowlist. Passwords, OTPs, session tokens and
@@ -62,14 +67,30 @@ fn number(v: &Value) -> Result<i64> {
 #[derive(Clone, Serialize, Deserialize)]
 struct Settings {
     #[serde(default)]
+    language: i18n::Language,
+    #[serde(default)]
     notifications: notifications::Preferences,
     #[serde(default)]
     releases: notifications::History,
     last: Option<Profile>,
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default = "read_only_default")]
+    read_only: bool,
+    #[serde(default = "channels_default")]
+    channels: usize,
+    #[serde(default)]
+    links: Vec<links::Link>,
     spaces: Vec<Space>,
     space: String,
     sample_v1: bool,
     limit: i64,
+}
+fn read_only_default() -> bool {
+    true
+}
+fn channels_default() -> usize {
+    sproto::client::MaxChannels::default().0
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -77,6 +98,11 @@ impl Default for Settings {
             notifications: notifications::Preferences::default(),
             releases: notifications::History::default(),
             last: None,
+            language: i18n::Language::default(),
+            reference: None,
+            read_only: true,
+            channels: channels_default(),
+            links: Vec::new(),
             spaces: vec![],
             space: String::new(),
             sample_v1: false,
@@ -89,22 +115,29 @@ impl Settings {
     fn load(root: &Path) -> Result<Self> {
         let path = root.join("preferences.json");
         if path.is_symlink() {
-            return Err("设置文件不能是符号链接。".into());
+            return Err(tr("设置文件不能是符号链接。").into());
         }
         if !local(path.try_exists())? {
             return Ok(Self::default());
         }
-        let prefs: Self =
-            serde_json::from_reader(local(File::open(path))?).map_err(|_| "无法解析偏好设置。")?;
-        if !(1..=1i64 << 60).contains(&prefs.limit)
+        let prefs: Self = serde_json::from_reader(local(File::open(path))?)
+            .map_err(|_| tr("无法解析偏好设置。"))?;
+        if !(3..=16).contains(&prefs.channels)
+            || !(1..=1i64 << 60).contains(&prefs.limit)
             || (prefs.last.is_some() && !prefs.spaces.iter().any(|s| s.id == prefs.space))
         {
-            return Err("已保存的空间或缓存配置无效。".into());
+            return Err(tr("已保存的空间或缓存配置无效。").into());
+        }
+        if !prefs.links.is_empty() {
+            links::validate(&prefs.links, &prefs.spaces)?;
         }
         Ok(prefs)
     }
     fn scope(&self) -> String {
-        let data = json!([self.last, self.space]);
+        self.scope_for(&self.space)
+    }
+    fn scope_for(&self, space: &str) -> String {
+        let data = json!([self.last, space]);
         format!("{:x}", Sha256::digest(data.to_string().as_bytes()))
     }
 }
@@ -117,13 +150,14 @@ pub(crate) struct Engine {
     fresh: HashMap<String, Instant>,
     pending: HashSet<String>,
     generation: u64,
+    revisions: HashMap<String, u64>,
     activity: VecDeque<Value>,
 }
 
 impl Engine {
     fn save(&mut self, pending: Settings) -> Result<()> {
         let mut tmp = local(NamedTempFile::new_in(&self.root))?;
-        serde_json::to_writer_pretty(&mut tmp, &pending).map_err(|_| "无法保存偏好设置。")?;
+        serde_json::to_writer_pretty(&mut tmp, &pending).map_err(|_| tr("无法保存偏好设置。"))?;
         local(tmp.as_file().sync_all())?;
         local(
             tmp.persist(self.root.join("preferences.json"))
@@ -155,7 +189,24 @@ impl Engine {
             self.settings.scope()
         }
     }
+    fn version(&self, scope: &str) -> (u64, u64) {
+        (
+            self.generation,
+            self.revisions.get(scope).copied().unwrap_or_default(),
+        )
+    }
+
+    // Committing a change in one team must not interrupt reads in a different
+    // team. Directory keys are a fixed-length account/view digest plus a path.
+    fn invalidate(&mut self, scope: &str) {
+        let revision = self.revisions.entry(scope.to_owned()).or_default();
+        *revision = revision.wrapping_add(1);
+        self.pending.retain(|key| !key.starts_with(scope));
+        self.fresh.retain(|key, _| !key.starts_with(scope));
+    }
+
     fn reset_session(&mut self) {
+        self.revisions.clear();
         self.generation = self.generation.wrapping_add(1);
         self.pending.clear();
         self.fresh.clear();
@@ -163,19 +214,20 @@ impl Engine {
 
     fn select(&mut self, source: Source) -> Result<()> {
         if matches!(source, Source::Offline) && self.settings.last.is_none() {
-            return Err("还没有保存的 NAS 连接。".into());
+            return Err(tr("还没有保存的 NAS 连接。").into());
         }
         self.source = source;
         self.activity.clear();
         self.reset_session();
         match self.source {
             Source::Demo => {
-                self.log("已打开本地演示空间");
+                self.log(tr("已打开本地演示空间"));
                 if !self.settings.sample_v1 {
                     let scope = self.scope();
                     self.cache
                         .remember(&scope, "/", Source::Demo.listing("home", "/")?)?;
-                    self.fresh.insert("/".into(), Instant::now());
+                    self.fresh
+                        .insert(format!("{}/", self.scope()), Instant::now());
                     for path in ["/山径徒步计划.md", "/拍摄器材清单.csv", "/林间声音笔记.txt"]
                     {
                         let e = self.cache.lookup(&self.scope(), path, None)?;
@@ -195,54 +247,16 @@ impl Engine {
             }
             Source::Drive(_) => {
                 self.log(if self.source.writable(self.space()) {
-                    "已连接 Drive，可预览上传和双向同步计划"
+                    tr("已连接 Drive，可预览上传和双向同步计划")
                 } else {
-                    "已连接 Drive，当前空间为只读"
+                    tr("已连接 Drive，当前空间为只读")
                 });
-                self.fresh.insert("/".into(), Instant::now());
+                self.fresh
+                    .insert(format!("{}/", self.scope()), Instant::now());
             }
-            Source::Offline => self.log("已切换到离线副本"),
+            Source::Offline => self.log(tr("已切换到离线副本")),
         }
         Ok(())
-    }
-    fn connect(&mut self, kw: &mut Value) -> Result<()> {
-        let port = kw.get("port").map(number).transpose()?.unwrap_or(6690);
-        let profile = Profile {
-            host: field(kw, "host")?.trim().into(),
-            server_name: kw["server_name"].as_str().unwrap_or_default().trim().into(),
-            username: field(kw, "username")?.trim().into(),
-            port: u16::try_from(port).map_err(|_| "端口无效。")?,
-        };
-        let Value::String(password) = kw
-            .get_mut("password")
-            .map(Value::take)
-            .unwrap_or(Value::Null)
-        else {
-            return Err("请提供密码。".into());
-        };
-        let otp = kw["otp"].as_str().unwrap_or_default().trim().to_string();
-        if profile.host.is_empty()
-            || profile.host.contains(['/', '@', '?', '#', '\0'])
-            || profile.host.chars().any(char::is_whitespace)
-            || profile.port == 0
-            || profile.username.is_empty()
-            || password.is_empty()
-        {
-            return Err("请输入 NAS 主机名或 IP、有效端口、账号和密码。".into());
-        }
-        let (drive, spaces) = Drive::connect(&profile, password, otp)?;
-        let space = spaces.first().ok_or("没有可用的空间。")?.id.clone();
-        let pending = Settings {
-            last: Some(profile),
-            space,
-            spaces,
-            ..self.settings.clone()
-        };
-        let source = Source::Drive(Arc::new(drive));
-        let nodes = source.listing(&pending.space, "/")?;
-        self.cache.remember(&pending.scope(), "/", nodes)?;
-        self.save(pending)?;
-        self.select(source)
     }
     fn entry(&self, kw: &Value) -> Result<Entry> {
         self.cache
@@ -256,60 +270,94 @@ impl Engine {
             server_name: String::new(),
         });
         let spaces = if self.demo() {
-            json!([{"id":"home","name":"个人空间"}])
+            json!([{"id":"home","name":tr("个人空间")}])
         } else {
-            json!(self.settings.spaces)
+            Value::Array(self.settings.spaces.iter().map(|space|json!({"name":if space.personal{tr("我的文件")}else{&space.name},"id":space.id,"personal":space.personal,"writable":self.source.writable(&space.id)})).collect())
         };
         Ok(json!({
-            "profile":if self.demo(){"演示空间"}else{last.host.as_str()},
+            "language":self.settings.language, "systemLanguage":i18n::system(),
+            "readOnly":self.settings.read_only,"channels":self.settings.channels,
+            "activeChannels":if let Source::Drive(d)=&self.source{Some(d.channels)}else{None},
+            "canImport":connection::can_import(), "reference":self.settings.reference,
+            "links":if self.demo(){json!([])}else{json!(self.settings.links)},
+            "profile":if self.demo(){tr("演示空间")}else{last.host.as_str()},
             "demo":self.demo(),"online":!matches!(self.source,Source::Offline),
             "spaces":spaces,"space":self.space(),"stats":self.cache.stats(&self.scope(),self.settings.limit)?,
             "evictionEpoch":self.cache.eviction_epoch(),"activity":self.activity,"last":last,"hasSaved":self.settings.last.is_some(),"nativeReady":true
         }))
     }
 
-    fn command(&mut self, action: &str, mut kw: Value) -> Result<Value> {
+    fn command(&mut self, action: &str, kw: Value) -> Result<Value> {
         match action {
             "state" => return self.state(),
             "cached" => return Ok(json!({"entries":self.cache.entries(&self.scope(),None)?})),
             "demo" => self.select(Source::Demo)?,
             "offline" => self.select(Source::Offline)?,
-            "connect" => self.connect(&mut kw)?,
+            "language" => {
+                let language: i18n::Language = serde_json::from_value(kw["language"].clone())
+                    .map_err(|_| "Unsupported language")?;
+                self.save(Settings {
+                    language,
+                    ..self.settings.clone()
+                })?;
+                i18n::apply(language);
+            }
+            "channels" => {
+                let n = number(&kw["channels"])?;
+                if !(3..=16).contains(&n) {
+                    return Err(tr("常规连接数应在 3 到 16 之间。").into());
+                }
+                self.save(Settings {
+                    channels: n as usize,
+                    ..self.settings.clone()
+                })?;
+            }
+            "links_save" => {
+                if self.demo() || self.settings.last.is_none() {
+                    return Err(tr("请先连接服务器。").into());
+                }
+                let links: Vec<links::Link> = serde_json::from_value(kw["links"].clone())
+                    .map_err(|_| tr("挂载目录设置无效。"))?;
+                links::validate(&links, &self.settings.spaces)?;
+                self.save(Settings {
+                    links,
+                    ..self.settings.clone()
+                })?;
+            }
             "space" => {
                 let id = field(&kw, "id")?;
                 if self.demo() {
                     if id != "home" {
-                        return Err("找不到此空间。".into());
+                        return Err(tr("找不到此空间。").into());
                     }
                 } else {
                     if !self.settings.spaces.iter().any(|s| s.id == id) {
-                        return Err("找不到此空间。".into());
+                        return Err(tr("找不到此空间。").into());
                     }
                     self.save(Settings {
                         space: id.into(),
                         ..self.settings.clone()
                     })?;
                 }
-                self.reset_session();
             }
             "limit" => {
                 let limit = number(&kw["limit"])?;
                 if !(1..=1i64 << 60).contains(&limit) {
-                    return Err("缓存容量无效。".into());
+                    return Err(tr("缓存容量无效。").into());
                 }
                 self.save(Settings {
                     limit,
                     ..self.settings.clone()
                 })?;
                 self.cache.trim(limit, None)?;
-                self.log("已更新缓存上限");
+                self.log(tr("已更新缓存上限"));
             }
             "release" => {
                 let freed = self.cache.trim(self.settings.limit, Some(&self.scope()))?;
-                self.log("已清理当前空间的未固定缓存");
+                self.log(tr("已清理当前空间的未固定缓存"));
                 return Ok(json!({"bytes":freed}));
             }
-            _ => return Err("不支持此操作。".into()),
+            _ => return Err(tr("不支持此操作。").into()),
         }
         Ok(json!({}))
     }
@@ -322,11 +370,11 @@ fn location(path: &Path) -> Result<PathBuf> {
         || path.file_name().is_none()
         || path.components().any(|p| p == Component::ParentDir)
     {
-        return Err("请指定独立的绝对目录路径。".into());
+        return Err(tr("请指定独立的绝对目录路径。").into());
     }
     for base in path.ancestors() {
         if local(base.try_exists())? {
-            let suffix = path.strip_prefix(base).map_err(|_| "目录无效。")?;
+            let suffix = path.strip_prefix(base).map_err(|_| tr("目录无效。"))?;
             let canonical = local(base.canonicalize())?;
             return Ok(if suffix.as_os_str().is_empty() {
                 canonical
@@ -335,10 +383,11 @@ fn location(path: &Path) -> Result<PathBuf> {
             });
         }
     }
-    Err("目录无效。".into())
+    Err(tr("目录无效。").into())
 }
 
 pub struct App {
+    setup: connection::Setup,
     notices: notifications::Center,
     pairing: pairing::Coordinator,
     mount: Mount,
@@ -351,21 +400,18 @@ pub struct App {
 impl App {
     pub fn new(root: PathBuf, mountpoint: PathBuf, demo: bool) -> Result<Self> {
         if root.is_symlink() || mountpoint.is_symlink() {
-            return Err("缓存与挂载目录不能是符号链接。".into());
+            return Err(tr("缓存与挂载目录不能是符号链接。").into());
         }
         let root = location(&root)?;
         let mountpoint = location(&mountpoint)?;
         if root.starts_with(&mountpoint) || mountpoint.starts_with(&root) {
-            return Err("缓存与挂载目录必须相互独立。".into());
+            return Err(tr("缓存与挂载目录必须相互独立。").into());
         }
         let mut cache = Cache::new(&root)?;
         let settings = Settings::load(&root)?;
+        i18n::apply(settings.language);
         cache.trim(settings.limit, None)?;
-        let source = if demo || settings.last.is_none() {
-            Source::Demo
-        } else {
-            Source::Offline
-        };
+        let source = if demo { Source::Demo } else { Source::Offline };
         let mut engine = Engine {
             root: root.clone(),
             cache,
@@ -374,11 +420,15 @@ impl App {
             fresh: HashMap::new(),
             pending: HashSet::new(),
             generation: 0,
+            revisions: HashMap::new(),
             activity: VecDeque::new(),
         };
-        engine.select(source)?;
+        if demo || engine.settings.last.is_some() {
+            engine.select(source)?;
+        }
         let engine = Arc::new(Mutex::new(engine));
         Ok(Self {
+            setup: connection::Setup::default(),
             notices: notifications::Center::default(),
             pairing: pairing::Coordinator::default(),
             mount: Mount::new(),
@@ -391,7 +441,7 @@ impl App {
     fn lock(&self) -> Result<MutexGuard<'_, Engine>> {
         self.engine
             .lock()
-            .map_err(|_| "本地服务异常，请重新启动。".into())
+            .map_err(|_| tr("本地服务异常，请重新启动。").into())
     }
 
     // Resolve user paths and copy outside the lock used by FUSE callbacks.
@@ -399,19 +449,19 @@ impl App {
     fn export(&self, kw: &Value, e: &Entry) -> Result<Value> {
         let dest = field(kw, "dest")?;
         let path = if let Some(tail) = dest.strip_prefix("~/") {
-            PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户目录。")?).join(tail)
+            PathBuf::from(std::env::var_os("HOME").ok_or(tr("找不到用户目录。"))?).join(tail)
         } else {
             PathBuf::from(dest)
         };
         if !path.is_absolute() || path.file_name().is_none() || path.starts_with(&self.mountpoint) {
-            return Err("请指定挂载目录外的完整本地文件路径。".into());
+            return Err(tr("请指定挂载目录外的完整本地文件路径。").into());
         }
-        let parent = local(path.parent().ok_or("导出路径无效。")?.canonicalize())?;
+        let parent = local(path.parent().ok_or(tr("导出路径无效。"))?.canonicalize())?;
         if parent.starts_with(&self.root) || parent.starts_with(&self.mountpoint) {
-            return Err("请选择缓存和挂载目录之外的保存位置。".into());
+            return Err(tr("请选择缓存和挂载目录之外的保存位置。").into());
         }
-        let target = parent.join(path.file_name().ok_or("导出路径无效。")?);
-        let exists = "此文件已存在，请换一个文件名。";
+        let target = parent.join(path.file_name().ok_or(tr("导出路径无效。"))?);
+        let exists = tr("此文件已存在，请换一个文件名。");
         if target.is_symlink() || local(target.try_exists())? {
             return Err(exists.into());
         }
@@ -419,15 +469,15 @@ impl App {
         let mut file = self.shared.acquire(e, false)?;
         let copied = local(io::copy(&mut file, &mut tmp))?;
         if copied != e.node.size as u64 {
-            return Err("文件大小已变化，未导出。".into());
+            return Err(tr("文件大小已变化，未导出。").into());
         }
         local(tmp.as_file().sync_all())?;
         tmp.persist_noclobber(target)
             .map_err(|e| match e.error.kind() {
                 io::ErrorKind::AlreadyExists => exists,
-                _ => "无法发布导出副本，请检查目标文件系统和剩余空间。",
+                _ => tr("无法发布导出副本，请检查目标文件系统和剩余空间。"),
             })?;
-        self.lock()?.log(&format!("已另存副本 {}", e.node.name));
+        self.lock()?.log(&trf!("已另存副本 {}", e.node.name));
         Ok(json!({}))
     }
 
@@ -480,7 +530,7 @@ impl App {
             "export" => self.export(kw, &e)?,
             "pin" => {
                 self.shared.acquire(&e, true)?;
-                self.lock()?.log(&format!("已固定 {}", e.node.name));
+                self.lock()?.log(&trf!("已固定 {}", e.node.name));
                 json!({})
             }
             "unpin" | "evict" => {
@@ -489,15 +539,15 @@ impl App {
                 let label = if action == "unpin" {
                     let limit = engine.settings.limit;
                     engine.cache.unpin(&current, limit)?;
-                    "已取消固定"
+                    tr("已取消固定")
                 } else {
                     engine.cache.evict(&current)?;
-                    "已从本机移除"
+                    tr("已从本机移除")
                 };
                 engine.log(&format!("{label} {}", current.node.name));
                 json!({})
             }
-            _ => return Err("不支持此操作。".into()),
+            _ => return Err(tr("不支持此操作。").into()),
         };
         let engine = self.lock()?;
         if let Ok(row) = engine.entry(kw) {
@@ -518,6 +568,19 @@ impl App {
     fn session(&self) -> Result<pairing::Session> {
         let engine = self.lock()?;
         Ok(pairing::Session {
+            name: engine
+                .settings
+                .spaces
+                .iter()
+                .find(|s| s.id == engine.space())
+                .map(|s| {
+                    if s.personal {
+                        tr("我的文件").to_owned()
+                    } else {
+                        s.name.clone()
+                    }
+                })
+                .unwrap_or_default(),
             source: engine.source.clone(),
             scope: engine.scope(),
             space: engine.space().to_owned(),
@@ -526,17 +589,18 @@ impl App {
 
     /// Disconnect an interactive client without cancelling approved jobs.
     pub fn detach(&mut self) {
+        self.setup = connection::Setup::default();
         self.pairing.detach();
     }
 
     /// Advance at most one automatic job. No polling thread touches SQLite
     /// concurrently with interactive commands.
     pub fn pulse(&mut self) -> Result<()> {
+        self.setup.expire();
         if let Ok(mut engine) = self.engine.lock() {
             self.notices.pulse(&mut engine);
         }
-        let session = self.session()?;
-        let advanced = self.pairing.pulse(&session, &self.root);
+        let advanced = self.pairing.pulse(&self.root);
         if !matches!(advanced, Ok(None)) {
             let prefs = self.lock()?.settings.notifications;
             self.notices.sync(
@@ -553,37 +617,91 @@ impl App {
                     || v["moved"].as_array().is_some_and(|a| !a.is_empty())
                 {
                     let mut engine = self.lock()?;
-                    engine.reset_session();
-                    engine.log(&format!(
+                    if let Some(scope) = self.pairing.affected() {
+                        engine.invalidate(scope);
+                    }
+                    engine.log(&trf!(
                         "自动同步已上传 {} 项，下载 {} 项，跳过 {} 项",
-                        v["uploaded"], v["downloaded"], v["conflicts"]
+                        v["uploaded"],
+                        v["downloaded"],
+                        v["conflicts"]
                     ));
                 }
                 Ok(())
             }
             Err(e) => {
                 let mut engine = self.lock()?;
-                engine.reset_session();
-                engine.log("一个同步任务已暂停，请查看任务详情。");
+                if let Some(scope) = self.pairing.affected() {
+                    engine.invalidate(scope);
+                }
+                engine.log(tr("一个同步任务已暂停，请查看任务详情。"));
                 Err(e)
             }
         }
     }
 
     pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
-        if matches!(action, "connect" | "demo" | "offline" | "space") && self.mount.running() {
-            return Err("请先卸载当前空间，再切换连接。".into());
-        }
-        if matches!(action, "connect" | "demo" | "offline" | "space") {
-            self.pairing.stop();
-            self.notices.stop();
+        self.dispatch(action, kw).map_err(i18n::error)
+    }
+    fn dispatch(&mut self, action: &str, mut kw: Value) -> Result<Value> {
+        if matches!(
+            action,
+            "connect"
+                | "connection_check"
+                | "authorize"
+                | "choose_spaces"
+                | "demo"
+                | "offline"
+                | "links_save"
+        ) && self.mount.running()
+        {
+            return Err(tr("请先卸载当前空间，再切换连接。").into());
         }
         match action {
+            "drive_profiles" => connection::profiles(),
+            "connection_check" => self.setup.check(&kw),
+            "cancel_login" => {
+                self.setup = connection::Setup::default();
+                Ok(json!({}))
+            }
+            "authorize" => {
+                let previous = self.lock()?.settings.clone();
+                self.setup.authorize(&mut kw, &previous)
+            }
+            "choose_spaces" | "connect" | "demo" | "offline" => {
+                {
+                    let mut engine = self
+                        .engine
+                        .lock()
+                        .map_err(|_| tr("本地服务异常，请重新启动。"))?;
+                    match action {
+                        "choose_spaces" => self.setup.select(&kw, &mut engine)?,
+                        "connect" => self.setup.connect(&mut kw, &mut engine)?,
+                        _ => {
+                            engine.command(action, kw)?;
+                        }
+                    }
+                }
+                self.setup = connection::Setup::default();
+                self.pairing.stop();
+                self.notices.stop();
+                Ok(json!({}))
+            }
+            "space" => {
+                let mut engine = self.lock()?;
+                if self.mount.running() && engine.settings.links.is_empty() && !engine.demo() {
+                    return Err(tr("请先卸载旧版单目录挂载。").into());
+                }
+                let result = engine.command(action, kw)?;
+                drop(engine);
+                self.pairing.detach();
+                Ok(result)
+            }
             "notification_settings" => {
                 let mut engine = self
                     .engine
                     .lock()
-                    .map_err(|_| "本地服务异常，请重新启动。")?;
+                    .map_err(|_| tr("本地服务异常，请重新启动。"))?;
                 self.notices.configure(&mut engine, kw)
             }
             "notification_test" => notifications::Center::test(),
@@ -608,16 +726,18 @@ impl App {
                     let mut engine = self.lock()?;
                     // A lost reply can follow a successful commit. Even a failed
                     // transfer must invalidate outstanding directory requests.
-                    engine.reset_session();
+                    if let Some(scope) = self.pairing.affected() {
+                        engine.invalidate(scope);
+                    }
                     match &result {
-                        Ok(v) => engine.log(&format!(
+                        Ok(v) => engine.log(&trf!(
                             "上传 {} 项，下载 {} 项，移动 {} 项，跳过 {} 项",
                             v["uploaded"],
                             v["downloaded"],
                             v["moved"].as_array().map_or(0, Vec::len),
                             v["conflicts"]
                         )),
-                        Err(_) => engine.log("传输已停止。请核对两端和同步记录。"),
+                        Err(_) => engine.log(tr("传输已停止。请核对两端和同步记录。")),
                     }
                 }
                 result
@@ -642,6 +762,12 @@ impl App {
                 Ok(value)
             }
             "list" => {
+                {
+                    let engine = self.lock()?;
+                    if !engine.demo() && engine.settings.last.is_none() && kw["path"] == "/" {
+                        return Ok(json!({"entries":[]}));
+                    }
+                }
                 let entries = self.shared.listing(
                     field(&kw, "path")?,
                     kw["refresh"].as_bool().unwrap_or(false),
@@ -650,15 +776,32 @@ impl App {
             }
             "export" | "preview" | "pin" | "unpin" | "evict" => self.file_action(action, &kw),
             "mount" => {
-                self.shared.ensure_index("/", false)?;
-                self.mount.start(&self.mountpoint, self.shared.clone())?;
+                let library = {
+                    let e = self.lock()?;
+                    if !e.demo() && !e.settings.links.is_empty() {
+                        Some(links::Library::create(
+                            &self.shared,
+                            &e.settings.links,
+                            &e.settings.spaces,
+                        )?)
+                    } else {
+                        None
+                    }
+                };
+                let source: Arc<dyn mount::Source> = if let Some(library) = library {
+                    Arc::new(library)
+                } else {
+                    self.shared.ensure_index("/", false)?;
+                    self.shared.clone()
+                };
+                self.mount.start(&self.mountpoint, source)?;
                 self.lock()?
-                    .log(&format!("已挂载到 {}", self.mountpoint.display()));
+                    .log(&trf!("已挂载到 {}", self.mountpoint.display()));
                 Ok(json!({}))
             }
             "unmount" => {
                 self.mount.stop()?;
-                self.lock()?.log("已卸载本机目录");
+                self.lock()?.log(tr("已卸载本机目录"));
                 Ok(json!({}))
             }
             _ => self.lock()?.command(action, kw),

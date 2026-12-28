@@ -123,11 +123,12 @@ def exercise(messages):
         def call(action, **kw):
             return exchange(client, [action, kw])
 
+        call("language",language="zh-CN")
         state = call("state")
         assert state["notifications"] == dict(alerts=True, summary=False, updates=False)
         call("notification_test")
         assert len(messages) == 1 and messages[0][3] == "测试通知"
-        call("connect", host="127.0.0.1", username="fixture", password="synthetic-only",
+        call("connect", host="127.0.0.1", username="fixture", password="synthetic-only", readOnly=False,
              server_name="localhost", port=peer.server_address[1])
         plan = call("sync_plan", path="/", local=str(directory))
         result = call("sync_apply", id=plan["id"], auto=True)
@@ -185,6 +186,9 @@ def exercise(messages):
             assert not check()["available"]
             assert requests.read_text().splitlines().count(feed) == 4
             assert len(messages) == 5, messages
+            call("language", language="en")
+            call("notification_test")
+            assert messages[-1][3:5] == ("Test notification", "PineDock is connected to the desktop notification service.")
             for app, _, icon, title, body, actions, hints, timeout in messages:
                 assert (app, icon, actions, timeout) == ("PineDock", "", [], -1)
                 check_icon(hints)
@@ -208,6 +212,7 @@ def helpers(address, messages):
 
     def fallback(conn, *_):
         before = len(messages)
+        exchange(conn,["language",{"language":"zh-CN"}])
         exchange(conn, ["notification_test", {}])
         assert len(messages) == before + 1 and messages[-1][3] == "测试通知"
         assert messages[-1][6]["desktop-entry"] == "pinedock"

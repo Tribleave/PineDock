@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue';
+import { t, locale } from './i18n';
+import { onBeforeUnmount, ref, computed } from 'vue';
 import {
   Bell,
   BellRing,
@@ -12,8 +13,15 @@ import {
   ShieldAlert,
   Sun,
 } from '@lucide/vue';
-import { command, stamp, type Notifications, type ReleaseInfo } from './drive';
-const props = defineProps<{ notifications: Notifications; update: ReleaseInfo; busy: string }>();
+import LanguageSwitch from './LanguageSwitch.vue';
+import { command, stamp, bytes, type State, type Notifications, type ReleaseInfo } from './drive';
+const props = defineProps<{
+  notifications: Notifications;
+  update: ReleaseInfo;
+  busy: string;
+  stats: State['stats'];
+  activeChannels?: number;
+}>();
 const emit = defineEmits<{
   close: [];
   limit: [];
@@ -23,28 +31,32 @@ const emit = defineEmits<{
 }>();
 const night = defineModel<boolean>('night', { required: true });
 const limit = defineModel<number>('limit', { required: true });
+const channels = defineModel<number>('channels', { required: true });
 const alerts = ref(false);
 const draft = ref({ ...props.notifications });
-const rows = [
-  {
-    key: 'alerts',
-    icon: ShieldAlert,
-    title: '同步需要处理',
-    note: '自动任务暂停或出现新的待核对项时提醒。',
-  },
-  {
-    key: 'summary',
-    icon: CloudCheck,
-    title: '传输摘要',
-    note: '合并近期上传、下载和移动，只显示数量。',
-  },
-  {
-    key: 'updates',
-    icon: RefreshCw,
-    title: '新版本提醒',
-    note: '每天检查一次 GitHub 正式版，不自动下载。',
-  },
-] as const;
+const rows = computed(
+  () =>
+    [
+      {
+        key: 'alerts',
+        icon: ShieldAlert,
+        title: t('同步需要处理'),
+        note: t('自动任务暂停或出现新的待核对项时提醒。'),
+      },
+      {
+        key: 'summary',
+        icon: CloudCheck,
+        title: t('传输摘要'),
+        note: t('合并近期上传、下载和移动，只显示数量。'),
+      },
+      {
+        key: 'updates',
+        icon: RefreshCw,
+        title: t('新版本提醒'),
+        note: t('每天检查一次 GitHub 正式版，不自动下载。'),
+      },
+    ] as const,
+);
 let generation = 0;
 let timer: number | undefined;
 function cancel() {
@@ -78,33 +90,49 @@ function checkNow() {
 
 <template>
   <div class="preferences">
-    <h2 id="modal-title">偏好设置</h2>
+    <h2 id="modal-title">{{ t('偏好设置') }}</h2>
     <div class="setting-tabs">
-      <button :aria-pressed="!alerts" @click="select(false)"><Settings2 />常规</button>
-      <button :aria-pressed="alerts" @click="select(true)"><Bell />通知与更新</button>
+      <button :aria-pressed="!alerts" @click="select(false)"><Settings2 />{{ t('常规') }}</button>
+      <button :aria-pressed="alerts" @click="select(true)"><Bell />{{ t('通知与更新') }}</button>
     </div>
     <form v-show="!alerts" @submit.prevent="emit('limit')">
       <label
-        >缓存上限（GiB）<input
-          v-model.number="limit"
-          type="number"
-          step="any"
-          min="0.001"
-          max="1048576"
-          required
+        >{{ t('缓存上限（GiB）')
+        }}<input v-model.number="limit" type="number" step="any" min="0.001" max="1048576" required
       /></label>
-      <p>桌面和终端共用缓存。清理空间时会保留固定的文件。</p>
+      <p>
+        {{ t('所有空间') }} {{ bytes(stats.total ?? stats.used) }} {{ t('· 当前空间') }}
+        {{ bytes(stats.used) }} {{ t('· 已固定') }}
+        {{ bytes(stats.pinned) }}
+      </p>
+      <label
+        >{{ t('常规连接数')
+        }}<input type="number" step="1" min="3" max="16" required v-model.number="channels"
+      /></label>
+      <p>
+        {{
+          t(
+            '最多同时传输 {0} 个文件，预留两个连接用于目录请求。下次连接生效。',
+            Math.max(1, channels - 2),
+          )
+        }}<span v-if="activeChannels">{{ t('当前连接上限') }} {{ activeChannels }}</span>
+      </p>
       <div class="pref">
-        <Palette />界面外观
+        {{ t('语言') }}
+        <div class="spacer"></div>
+        <LanguageSwitch />
+      </div>
+      <div class="pref">
+        <Palette />{{ t('界面外观') }}
         <div class="spacer"></div>
         <button type="button" class="btn" @click="night = !night">
-          <component :is="night ? Moon : Sun" />{{ night ? '深色' : '浅色' }}
+          <component :is="night ? Moon : Sun" />{{ night ? t('深色') : t('浅色') }}
         </button>
       </div>
-      <p>PineDock {{ update.current }} · Linux 开发预览版</p>
+      <p>PineDock {{ update.current }} · Linux</p>
       <div class="actions">
-        <button type="button" class="btn" @click="emit('close')">关闭</button>
-        <button class="btn primary">保存设置</button>
+        <button type="button" class="btn" @click="emit('close')">{{ t('关闭') }}</button>
+        <button class="btn primary">{{ t('保存设置') }}</button>
       </div>
     </form>
     <form v-if="alerts" @submit.prevent="emit('save', draft)">
@@ -131,21 +159,23 @@ function checkNow() {
           <small role="status" :class="{ warn: update.failed, newer: update.available }">
             {{ update.message }}
           </small>
-          <small v-if="update.checked">上次成功检查 {{ stamp(update.checked, true) }}</small>
+          <small v-if="update.checked">{{ t('上次成功检查') }} {{ stamp(update.checked, true) }}</small>
         </div>
-        <button type="button" class="btn" :disabled="update.checking" @click="checkNow">检查更新</button>
+        <button type="button" class="btn" :disabled="update.checking" @click="checkNow">
+          {{ t('检查更新') }}
+        </button>
       </div>
       <div class="notice-tools">
         <button type="button" @click="emit('check', 'notification_test')">
-          <BellRing />发送测试通知
+          <BellRing />{{ t('发送测试通知') }}
         </button>
         <button type="button" @click="emit('check', 'open_releases')">
-          GitHub 发布页<ExternalLink />
+          {{ t('GitHub 发布页') }}<ExternalLink />
         </button>
       </div>
       <div class="actions">
-        <button type="button" class="btn" @click="emit('close')">取消</button>
-        <button class="btn primary">保存设置</button>
+        <button type="button" class="btn" @click="emit('close')">{{ t('取消') }}</button>
+        <button class="btn primary">{{ t('保存设置') }}</button>
       </div>
     </form>
   </div>

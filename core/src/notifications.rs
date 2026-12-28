@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Only the owner of the sync engine publishes to the desktop. UI polling and
 //! attaching a second client can't replay an event. Delivery is best-effort.
+use crate::i18n::tr;
 mod linux;
 mod releases;
 pub(crate) use releases::History;
@@ -98,33 +99,33 @@ impl Batch {
         let mut parts = Vec::new();
         if batch.alert {
             if batch.paused != 0 {
-                parts.push(format!("{} 个任务已暂停", batch.paused));
+                parts.push(trf!("{} 个任务已暂停", batch.paused));
             }
             if batch.issues != 0 {
-                parts.push(format!("{} 项待核对", batch.issues));
+                parts.push(trf!("{} 项待核对", batch.issues));
             }
         }
         if batch.up > 0 {
-            parts.push(format!("上传 {} 项", batch.up));
+            parts.push(trf!("上传 {} 项", batch.up));
         }
         if batch.down > 0 {
-            parts.push(format!("下载 {} 项", batch.down));
+            parts.push(trf!("下载 {} 项", batch.down));
         }
         if batch.moved > 0 {
-            parts.push(format!("移动 {} 项", batch.moved));
+            parts.push(trf!("移动 {} 项", batch.moved));
         }
         if parts.is_empty() {
             return None;
         }
-        let mut body = parts.join("，");
+        let mut body = parts.join(if crate::i18n::english() { ", " } else { "，" });
         if batch.alert {
-            body.push_str("。请打开同步任务查看详情。");
+            body.push_str(tr("。请打开同步任务查看详情。"));
         }
         Some(Message {
             title: if batch.alert {
-                "同步需要处理"
+                tr("同步需要处理")
             } else {
-                "同步动态"
+                tr("同步动态")
             },
             body,
             quiet: !batch.alert,
@@ -165,15 +166,15 @@ impl Center {
 
     pub fn test() -> Result<Value> {
         linux::send(Message {
-            title: "测试通知",
-            body: "PineDock 已连接到桌面通知服务。".into(),
+            title: tr("测试通知"),
+            body: tr("PineDock 已连接到桌面通知服务。").into(),
             quiet: false,
         })?;
         Ok(json!({}))
     }
 
     pub fn configure(&mut self, engine: &mut Engine, kw: Value) -> Result<Value> {
-        let prefs: Preferences = serde_json::from_value(kw).map_err(|_| "通知设置无效。")?;
+        let prefs: Preferences = serde_json::from_value(kw).map_err(|_| tr("通知设置无效。"))?;
         engine.save(Settings {
             notifications: prefs,
             ..engine.settings.clone()
@@ -187,7 +188,7 @@ impl Center {
         if !prefs.updates {
             self.release = None;
         }
-        engine.log("已保存通知与更新设置");
+        engine.log(tr("已保存通知与更新设置"));
         Ok(json!(prefs))
     }
 
@@ -209,7 +210,7 @@ impl Center {
                         }
                     } else if !self.failed {
                         self.failed = true;
-                        engine.log("桌面通知暂不可用，可在偏好设置中测试。");
+                        engine.log(tr("桌面通知暂不可用，可在偏好设置中测试。"));
                     }
                 }
             }
@@ -239,7 +240,7 @@ impl Center {
         {
             // A read-only or full disk must not cause a request every second.
             engine.settings.releases = history;
-            engine.log("未能保存版本检查时间。");
+            engine.log(tr("未能保存版本检查时间。"));
         }
         if self.sending.is_some() {
             return;
@@ -249,10 +250,11 @@ impl Center {
         } else if let Some(version) = self.release.take() {
             (
                 Message {
-                    title: "PineDock 有新版本",
-                    body: format!(
+                    title: tr("PineDock 有新版本"),
+                    body: trf!(
                         "已发布 {version}，当前为 {}。可在偏好设置中查看。",
-                        releases::CURRENT
+                        releases::CURRENT,
+                        version = version
                     ),
                     quiet: false,
                 },
@@ -294,6 +296,7 @@ mod tests {
 
     #[test]
     fn bounded_bursts_merge_only_counts_and_prioritize_alerts() {
+        crate::i18n::apply(crate::i18n::Language::Chinese);
         let now = Instant::now();
         let mut b = Batch::default();
         let prefs = Preferences {
@@ -313,6 +316,12 @@ mod tests {
         let warning = b.ready(now + Duration::from_secs(2)).unwrap();
         assert!(!warning.quiet && warning.body.contains("2785 项待核对"));
         assert!(!warning.body.contains("secret"));
+        crate::i18n::apply(crate::i18n::Language::English);
+        b.record(prefs, (false, 0, 0), Some(&files), now);
+        assert_eq!(
+            b.ready(now + Duration::from_secs(5)).unwrap().body,
+            "Uploaded 1, Downloaded 2, Moved 1"
+        );
         assert!(b.ready(now + Duration::from_secs(6)).is_none());
     }
 }

@@ -3,6 +3,7 @@
 //! No shell, file names, server messages or configurable executable arguments.
 use super::Message;
 use crate::Result;
+use crate::i18n::tr;
 use std::{
     env,
     fmt::Write,
@@ -72,7 +73,7 @@ fn session() -> bool {
 
 pub(super) fn send(msg: Message) -> Result<()> {
     if !session() {
-        return Err("当前没有桌面 D-Bus 会话。仍可在任务和活动记录里查看同步状态。".into());
+        return Err(tr("当前没有桌面 D-Bus 会话。仍可在任务和活动记录里查看同步状态。").into());
     }
     let image = image_data();
     let level = if msg.quiet {
@@ -107,7 +108,7 @@ pub(super) fn send(msg: Message) -> Result<()> {
         Ok(true) => return Ok(()),
         // Don't retry an ambiguous delivery, or bypass a desktop decision.
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err(UNAVAILABLE.into()),
+        _ => return Err(tr(UNAVAILABLE).into()),
     }
     let mut notify = Command::new("notify-send");
     notify.args([
@@ -125,6 +126,6 @@ pub(super) fn send(msg: Message) -> Result<()> {
     if run(notify).unwrap_or(false) {
         Ok(())
     } else {
-        Err(UNAVAILABLE.into())
+        Err(tr(UNAVAILABLE).into())
     }
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t, locale } from './i18n';
 import {
   ArrowLeftRight,
   MoveRight,
@@ -28,65 +29,70 @@ const emit = defineEmits<{ stop: [id?: string]; review: [id: string]; close: [] 
     <div class="heading">
       <div class="medal"><ArrowLeftRight /></div>
       <div>
-        <h2 id="modal-title">同步任务</h2>
-        <small>{{ space }} · {{ background ? '后台服务运行中' : '前台运行中' }}</small>
+        <h2 id="modal-title">{{ t('同步任务') }}</h2>
+        <small>{{ space }} · {{ background ? t('后台服务运行中') : t('前台运行中') }}</small>
       </div>
     </div>
-    <p v-if="stale" class="issue" role="alert">暂时无法读取最新状态，请检查客户端连接。</p>
+    <p v-if="stale" class="issue" role="alert">{{ t('暂时无法读取最新状态，请检查客户端连接。') }}</p>
     <p v-else>
-      {{
-        background ? '关闭窗口后继续同步。' : '退出客户端后停止同步。'
-      }}切换连接或空间会停止所有任务。停止后保留两端文件。
+      {{ background ? t('关闭窗口后继续同步。') : t('退出客户端后停止同步。')
+      }}{{ t('切换服务器或断开连接会停止所有任务。停止后保留两端文件。') }}
     </p>
     <div class="task-list">
       <article v-for="task in tasks" :key="task.id" class="task">
         <div class="status-line">
           <b :class="{ issue: !task.active || task.conflicts }">
-            <i></i>{{ !task.active ? '已停止' : task.conflicts ? '需核对' : '运行中' }}
+            <i></i>{{ !task.active ? t('已停止') : task.conflicts ? t('需核对') : t('运行中') }}
           </b>
           <small v-if="task.active">
-            {{ task.watching ? '本机监听' : '本机扫描' }} ·
-            {{ task.incremental ? 'NAS 增量' : 'NAS 扫描' }}
+            {{ task.watching ? t('本机监听') : t('本机扫描') }} ·
+            {{ task.incremental ? t('NAS 增量') : t('NAS 扫描') }}
           </small>
           <button class="btn task-review" :disabled="busy || stale" @click="emit('review', task.id)">
-            <ListChecks />{{ task.active ? '核对变更' : '重新预览' }}
+            <ListChecks />{{ task.active ? t('核对变更') : t('重新预览') }}
           </button>
           <button class="btn" :disabled="busy" @click="emit('stop', task.id)">
-            <Pause v-if="task.active" /><X v-else />{{ task.active ? '停止' : '移除记录' }}
+            <Pause v-if="task.active" /><X v-else />{{ task.active ? t('停止') : t('移除记录') }}
           </button>
         </div>
         <div class="location">
-          <Cloud aria-label="远端" /><bdi>{{ task.path }}</bdi>
+          <Cloud :aria-label="t('远端')" /><bdi>{{ task.spaceName || space }} · {{ task.path }}</bdi>
         </div>
         <div class="location">
-          <HardDrive aria-label="本机" /><bdi>{{ task.local }}</bdi>
+          <HardDrive :aria-label="t('本机')" /><bdi>{{ task.local }}</bdi>
         </div>
         <div
           class="summary"
-          :title="task.transferTime ? '上次传输 ' + stamp(task.transferTime, true) : '暂无传输'"
+          :title="task.transferTime ? t('上次传输 ') + stamp(task.transferTime, true) : t('暂无传输')"
         >
-          <small>{{ task.last ? '上次检查 ' + stamp(task.last, true) : '等待首次检查' }}</small>
-          <small v-if="task.savedBytes" class="saving">节省 {{ bytes(task.savedBytes) }}</small>
-          <span v-if="task.moved" title="移动"><MoveRight />{{ task.moved }}</span>
-          <span title="上传"><ArrowUp />{{ task.uploaded }}</span>
-          <span title="下载"><ArrowDown />{{ task.downloaded }}</span>
+          <small>{{ task.last ? t('上次检查 ') + stamp(task.last, true) : t('等待首次检查') }}</small>
+          <small v-if="task.savedBytes" class="saving"
+            >{{ t('节省') }} {{ bytes(task.savedBytes) }}</small
+          >
+          <span v-if="task.moved" :title="t('移动')"><MoveRight />{{ task.moved }}</span>
+          <span :title="t('上传')"><ArrowUp />{{ task.uploaded }}</span>
+          <span :title="t('下载')"><ArrowDown />{{ task.downloaded }}</span>
         </div>
         <div v-if="task.error" class="issue reason"><TriangleAlert />{{ task.error }}</div>
         <details v-if="task.issues.length || task.conflicts" class="issue">
-          <summary>{{ task.conflicts }} 项待处理 · 查看详情</summary>
+          <summary>{{ task.conflicts }} {{ t('项待处理 · 查看详情') }}</summary>
           <div v-for="(issue, i) in task.issues" :key="i">
             <bdi>{{ issue }}</bdi>
           </div>
-          <small v-if="task.conflicts > task.issues.length">仅列出前 {{ task.issues.length }} 项</small>
+          <small v-if="task.conflicts > task.issues.length">{{
+            t('仅列出前 {0} 项', task.issues.length)
+          }}</small>
         </details>
       </article>
     </div>
-    <p v-if="!tasks.length">尚无任务。在远端目标目录点击「双向同步」，预览时勾选「自动同步」。</p>
+    <p v-if="!tasks.length">
+      {{ t('尚无任务。在远端目标目录点击「双向同步」，预览时勾选「自动同步」。') }}
+    </p>
     <div class="actions">
       <button v-if="tasks.length > 1" class="btn" :disabled="busy" @click="emit('stop')">
-        <Pause />停止全部
+        <Pause />{{ t('停止全部') }}
       </button>
-      <button class="btn primary" :disabled="busy" @click="emit('close')">完成</button>
+      <button class="btn primary" :disabled="busy" @click="emit('close')">{{ t('完成') }}</button>
     </div>
   </div>
 </template>

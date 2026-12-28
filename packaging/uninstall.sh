@@ -2,22 +2,22 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/paths.sh"
-[[ ! -L $app && -f $manifest && ! -L $manifest ]] || die "找不到有效的用户安装清单，未删除文件。"
+[[ ! -L $app && -f $manifest && ! -L $manifest ]] || die "找不到有效的用户安装清单，未删除文件。" "No valid installation manifest found. No files removed."
 exec 3< "$manifest"
-IFS= read -r -d '' signature <&3 && [[ $signature == PineDock-0.[23456] ]] || die "安装清单无效。"
-IFS= read -r -d '' original <&3 && [[ $original == "$data" ]] || die "请使用与安装时相同的 XDG_DATA_HOME。"
+IFS= read -r -d '' signature <&3 && [[ $signature == PineDock-0.[234567] ]] || die "安装清单无效。" "Invalid installation manifest."
+IFS= read -r -d '' original <&3 && [[ $original == "$data" ]] || die "请使用与安装时相同的 XDG_DATA_HOME。" "Use the same XDG_DATA_HOME as during installation."
 candidates=()
 digests=()
 directories=()
 while IFS= read -r -d '' row <&3; do
     hash=${row:0:64}
     name=${row:68}
-    [[ $hash =~ ^[a-f0-9]{64}$ && ${row:64:4} == '  ./' && -n $name ]] || die "安装清单格式异常。"
-    case "/$name/" in *//*|*/../*|*/./*|/.pinedock-files/) die "清单路径异常。" ;; esac
+    [[ $hash =~ ^[a-f0-9]{64}$ && ${row:64:4} == '  ./' && -n $name ]] || die "安装清单格式异常。" "Malformed installation manifest."
+    case "/$name/" in *//*|*/../*|*/./*|/.pinedock-files/) die "清单路径异常。" "Invalid manifest path." ;; esac
     file=$app/$name
     folder=${file%/*}
     while [[ $folder == "$app/"* ]]; do
-        [[ ! -L $folder ]] || die "安装路径已重定向，未执行卸载。"
+        [[ ! -L $folder ]] || die "安装路径已重定向，未执行卸载。" "Installation path redirected. Uninstall cancelled."
         directories+=("$folder")
         folder=${folder%/*}
     done
@@ -31,18 +31,18 @@ files=()
 if (( ${#candidates[@]} )); then
     index=0
     while IFS= read -r -d '' row; do
-        [[ ${row:66} == "${candidates[index]}" ]] || die "核验文件失败。"
+        [[ ${row:66} == "${candidates[index]}" ]] || die "核验文件失败。" "File verification failed."
         if [[ ${row:0:64} == "${digests[index]}" ]]; then files+=("${candidates[index]}"); fi
         (( ++index ))
     done < <(printf '%s\0' "${candidates[@]}" | xargs -0 -r sha256sum --zero --)
-    (( index == ${#candidates[@]} )) || die "文件读取不完整，未卸载。"
+    (( index == ${#candidates[@]} )) || die "文件读取不完整，未卸载。" "Could not read all files. Uninstall cancelled."
 fi
 for i in "${!links[@]}"; do
     link=${links[i]}
     if [[ -L $link && $(readlink -- "$link") == "${targets[i]}" ]]; then
         unlink -- "$link"
     elif [[ -L $link || -e $link ]]; then
-        printf '保留已改变的入口 %s\n' "$link"
+        pinedock_message "保留已改变的入口 $link" "Kept modified launcher $link"
     fi
 done
 # Never recursively delete the installed tree. Changed and additional files stay.
@@ -51,5 +51,5 @@ unlink -- "$manifest"
 if (( ${#directories[@]} )); then
     printf '%s\0' "${directories[@]}" | LC_ALL=C sort -zru | xargs -0 -r rmdir --ignore-fail-on-non-empty -- 2>/dev/null || true
 fi
-rmdir -- "$app" 2>/dev/null || printf '安装目录中仍有内容，已保留 %s\n' "$app"
-printf '已卸载 PineDock。设置、缓存和下载文件已保留。\n'
+rmdir -- "$app" 2>/dev/null || pinedock_message "安装目录中仍有内容，已保留 $app" "Kept additional files in $app"
+pinedock_message '已卸载 PineDock。设置、缓存和下载文件已保留。' 'PineDock uninstalled. Settings, cache and downloads were preserved.'

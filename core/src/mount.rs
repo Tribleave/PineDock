@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Linux-only, optional read-only FUSE bridge. No FUSE link dependency for the UI.
+use crate::i18n::tr;
 
 use libc::{EINVAL, EIO, EISDIR, ENOENT, ENOMEM, EOVERFLOW};
 use libloading::Library;
@@ -47,7 +48,7 @@ impl Bridge {
             }
         }
         Err(
-            "无法加载挂载组件，请安装 FUSE 3.12 或更高版本，或在源码包运行 ./fuse/build.sh。"
+            tr("无法加载挂载组件，请安装 FUSE 3.12 或更高版本，或在源码包运行 ./fuse/build.sh。")
                 .into(),
         )
     }
@@ -68,9 +69,25 @@ impl Bridge {
     }
 }
 
+fn helper_restricted(status: &str) -> bool {
+    let field = |key: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(key).map(str::trim))
+    };
+    // Unprivileged fusermount3 normally relies on a setuid helper. Don't
+    // report this for a process with an effective CAP_SYS_ADMIN of its own.
+    field("NoNewPrivs:") == Some("1")
+        && field("CapEff:")
+            .and_then(|cap| u64::from_str_radix(cap, 16).ok())
+            .is_some_and(|cap| cap & (1 << 21) == 0)
+}
 fn available() -> Result<Bridge, String> {
     if !Path::new("/dev/fuse").exists() {
-        return Err("缺少 /dev/fuse，请启用 FUSE 内核模块并允许应用访问该设备。".into());
+        return Err(tr("缺少 /dev/fuse，请启用 FUSE 内核模块并允许应用访问该设备。").into());
+    }
+    if fs::read_to_string("/proc/self/status").is_ok_and(|s| helper_restricted(&s)) {
+        return Err(tr("当前启动环境限制了 FUSE 挂载（NoNewPrivs）。可在应用内读取，或从桌面应用菜单、普通终端重新启动 PineDock。").into());
     }
     if OpenOptions::new()
         .read(true)
@@ -78,22 +95,22 @@ fn available() -> Result<Bridge, String> {
         .open("/dev/fuse")
         .is_err()
     {
-        return Err("无法访问 /dev/fuse，请检查当前用户的设备权限。".into());
+        return Err(tr("无法访问 /dev/fuse，请检查当前用户的设备权限。").into());
     }
     if !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|dir| {
         dir.join("fusermount3")
             .metadata()
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }) {
-        return Err("未找到 fusermount3，请安装 fuse3。".into());
+        return Err(tr("未找到 fusermount3，请安装 fuse3。").into());
     }
     let dir = env::var_os("PINEDOCK_BIN")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| env::current_exe().ok()?.parent().map(Path::to_owned))
-        .ok_or("找不到挂载组件目录。")?;
+        .ok_or(tr("找不到挂载组件目录。"))?;
     if !dir.is_absolute() {
-        return Err("请将 PINEDOCK_BIN 设置为绝对路径。".into());
+        return Err(tr("请将 PINEDOCK_BIN 设置为绝对路径。").into());
     }
     Bridge::load(&dir)
 }
@@ -471,7 +488,7 @@ impl Drop for Session {
 }
 
 fn prepare(path: &Path) -> Result<CString, String> {
-    let access = "无法创建或访问挂载目录，请检查路径和权限。";
+    let access = tr("无法创建或访问挂载目录，请检查路径和权限。");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -482,7 +499,7 @@ fn prepare(path: &Path) -> Result<CString, String> {
         || meta.uid() != unsafe { libc::geteuid() }
         || fs::read_dir(path).map_err(|_| access)?.next().is_some()
     {
-        return Err("请选择当前用户拥有的空目录，不能使用符号链接。".into());
+        return Err(tr("请选择当前用户拥有的空目录，不能使用符号链接。").into());
     }
     let path = path.canonicalize().map_err(|_| access)?;
     let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| access)?;
@@ -499,7 +516,7 @@ fn prepare(path: &Path) -> Result<CString, String> {
     } == 0
         && st.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0
     {
-        return Err("该目录已挂载，请选择其他空目录。".into());
+        return Err(tr("该目录已挂载，请选择其他空目录。").into());
     }
     Ok(name)
 }
@@ -530,7 +547,7 @@ impl Mount {
 
     pub fn start(&mut self, mountpoint: &Path, source: Arc<dyn Source>) -> Result<(), String> {
         if self.running() {
-            return Err("请先卸载当前目录。".into());
+            return Err(tr("请先卸载当前目录。").into());
         }
         self.stop()?;
         let bridge = available()?;
@@ -539,9 +556,10 @@ impl Mount {
         let registration = Arc::new(Registration::new(source, bridge.emit, tx));
         let raw = unsafe { (bridge.mount)(path.as_ptr(), Arc::as_ptr(&registration).cast()) };
         if raw.is_null() {
-            return Err(
-                "挂载失败，请检查目录写入权限、/dev/fuse 和 fusermount3，或改用应用内浏览。".into(),
-            );
+            return Err(tr(
+                "挂载失败，请检查目录写入权限、/dev/fuse 和 fusermount3，或改用应用内浏览。",
+            )
+            .into());
         }
         let session = Arc::new(Session {
             bridge,
@@ -552,11 +570,11 @@ impl Mount {
         let thread = thread::Builder::new()
             .name("PineDock-FUSE".into())
             .spawn(move || worker.run())
-            .map_err(|_| "无法启动挂载服务线程。")?;
+            .map_err(|_| tr("无法启动挂载服务线程。"))?;
         self.worker = Some((session, thread));
         if rx.recv_timeout(Duration::from_secs(10)) != Ok(true) || !self.running() {
             self.stop()?;
-            return Err("FUSE 服务启动失败，请检查内核支持和设备权限。".into());
+            return Err(tr("FUSE 服务启动失败，请检查内核支持和设备权限。").into());
         }
         Ok(())
     }
@@ -583,14 +601,14 @@ impl Mount {
                         .registration
                         .stopping
                         .store(false, Ordering::Release);
-                    return Err("无法启动卸载线程，请重试。".into());
+                    return Err(tr("无法启动卸载线程，请重试。").into());
                 }
             }
             let deadline = Instant::now() + budget;
             while !worker.is_finished() {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err("挂载正在停止，仍有请求尚未结束。请稍后重试。".into());
+                    return Err(tr("挂载正在停止，仍有请求尚未结束。请稍后重试。").into());
                 }
                 thread::sleep(left.min(Duration::from_millis(5)));
             }
@@ -598,7 +616,7 @@ impl Mount {
         if let Some((_, thread)) = self.worker.take() {
             thread
                 .join()
-                .map_err(|_| "挂载服务异常退出，请检查挂载目录。")?;
+                .map_err(|_| tr("挂载服务异常退出，请检查挂载目录。"))?;
         }
         Ok(())
     }
@@ -645,6 +663,16 @@ mod tests {
                 .push(CStr::from_ptr(name).to_string_lossy().into_owned())
         };
         0
+    }
+
+    #[test]
+    fn restricted_helpers_do_not_affect_normal_desktops() {
+        assert!(helper_restricted(
+            "Name: test\nNoNewPrivs:\t1\nCapEff:\t00000000\n"
+        ));
+        assert!(!helper_restricted("NoNewPrivs: 0\nCapEff: 0\n"));
+        assert!(!helper_restricted("NoNewPrivs: 1\nCapEff: 00200000\n"));
+        assert!(!helper_restricted("NoNewPrivs: 1\n"));
     }
 
     #[test]

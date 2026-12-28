@@ -1,3 +1,5 @@
+import { t } from './i18n';
+import { configure } from './i18n';
 import { invoke } from '@tauri-apps/api/core';
 import { computed, ref } from 'vue';
 
@@ -17,6 +19,8 @@ export type FileItem = {
 };
 type Profile = { host: string; port: number; username: string; server_name: string };
 export type SyncTask = {
+  space?: string;
+  spaceName?: string;
   id: string;
   local: string;
   path: string;
@@ -47,7 +51,25 @@ export type ReleaseInfo = {
   failed: boolean;
   message: string;
 };
-type State = SyncStatus & {
+export type Link = { name: string; space: string; path: string };
+export type Space = {
+  id: string;
+  name: string;
+  personal?: boolean;
+  writable?: boolean;
+  selected?: boolean;
+};
+export function spaceTitle(space: Space) {
+  return space.personal ? t('我的文件') : space.name;
+}
+export type State = SyncStatus & {
+  channels: number;
+  activeChannels?: number;
+  language?: string;
+  systemLanguage?: string;
+  canImport?: boolean;
+  reference?: string;
+  links: Link[];
   notifications: Notifications;
   update: ReleaseInfo;
   demo: boolean;
@@ -59,9 +81,16 @@ type State = SyncStatus & {
   mountReason?: string;
   hasSaved: boolean;
   last: Profile;
-  spaces: { id: string; name: string }[];
+  spaces: Space[];
   space: string;
-  stats: { count: number; used: number; pinned: number; limit: number; untracked?: number };
+  stats: {
+    total?: number;
+    count: number;
+    used: number;
+    pinned: number;
+    limit: number;
+    untracked?: number;
+  };
   evictionEpoch?: number;
   activity: { time: string; message: string }[];
 };
@@ -109,8 +138,7 @@ export function useDrive() {
     modal = ref<Modal>(''),
     query = ref(''),
     page = ref(1);
-  const secret = ref({ password: '', otp: '' });
-  const profile = ref<Profile>({ host: '', port: 6690, username: '', server_name: '' });
+  const channels = ref(5);
   const limit = ref(2),
     gib = 1024 ** 3;
   let timer: number | undefined;
@@ -121,9 +149,8 @@ export function useDrive() {
   }
   function dialog(next: Modal = '') {
     modal.value = next;
-    secret.value = { password: '', otp: '' };
     error.value = '';
-    if (next === 'login' && state.value) profile.value = { ...state.value.last };
+    if (next === 'prefs' && state.value) channels.value = state.value.channels ?? 5;
     if (next === 'prefs' && state.value) limit.value = state.value.stats.limit / gib;
     if (next !== 'preview') preview.value = undefined;
   }
@@ -144,6 +171,7 @@ export function useDrive() {
   }
   async function update() {
     state.value = await command<State>('state');
+    configure(state.value.language, state.value.systemLanguage);
   }
   async function load(where = place.value, refresh = false) {
     const { section, path } = where;
@@ -189,7 +217,7 @@ export function useDrive() {
     }
   }
   function navigate(where: Place, target?: number) {
-    return run('正在读取目录', async () => {
+    return run(t('正在读取目录'), async () => {
       await load(where);
       if (target !== undefined) index.value = target;
       else if (where.section !== place.value.section || where.path !== place.value.path) {
@@ -200,27 +228,27 @@ export function useDrive() {
     });
   }
   function refresh() {
-    return run('正在刷新', async () => {
+    return run(t('正在刷新'), async () => {
       await load(place.value, true);
-      notify('已刷新');
+      notify(t('已刷新'));
     });
   }
-  function switchTo(action: 'connect' | 'demo' | 'offline' | 'space', id?: string) {
-    return run(action === 'connect' ? '正在验证并连接 NAS' : '正在切换空间', async () => {
-      try {
-        await command(
-          action,
-          action === 'connect'
-            ? { ...profile.value, ...secret.value, port: Number(profile.value.port) }
-            : action === 'space'
-              ? { id }
-              : {},
-        );
-      } finally {
-        secret.value = { password: '', otp: '' };
-      }
+  function switchTo(action: 'offline' | 'space', id?: string) {
+    return run(t('正在切换空间'), async () => {
+      await command(action, action === 'space' ? { id } : {});
       dialog();
       await initial();
+    });
+  }
+  function connected() {
+    dialog();
+    return run(t('正在打开文件库'), initial);
+  }
+  function saveLinks(links: Link[]) {
+    return run(t('正在保存挂载目录'), async () => {
+      await command('links_save', { links });
+      await update();
+      notify(t('已保存挂载目录'));
     });
   }
   function fileAction(
@@ -236,11 +264,11 @@ export function useDrive() {
     }
     return run(
       {
-        save: '正在另存副本',
-        preview: '正在读取文件',
-        pin: '正在固定文件',
-        unpin: '正在取消固定',
-        evict: '正在释放空间',
+        save: t('正在另存副本'),
+        preview: t('正在读取文件'),
+        pin: t('正在固定文件'),
+        unpin: t('正在取消固定'),
+        evict: t('正在释放空间'),
       }[action],
       async () => {
         const res = await command<FileReply>(action, {
@@ -254,9 +282,12 @@ export function useDrive() {
         } else {
           if (modal.value !== 'preview') dialog();
           notify(
-            { save: '副本已保存', pin: '已固定到本机', unpin: '已取消固定', evict: '已移除本地副本' }[
-              action
-            ],
+            {
+              save: t('副本已保存'),
+              pin: t('已固定到本机'),
+              unpin: t('已取消固定'),
+              evict: t('已移除本地副本'),
+            }[action],
           );
         }
         const item = res.item;
@@ -291,12 +322,14 @@ export function useDrive() {
     );
   }
   function setting(action: 'mount' | 'unmount' | 'limit' | 'release') {
-    return run('正在更新', async () => {
+    return run(t('正在更新'), async () => {
       if (
         action === 'limit' &&
         (!Number.isFinite(limit.value) || limit.value <= 0 || limit.value > 1048576)
       )
-        throw new Error('请输入有效的缓存容量。');
+        throw new Error(t('请输入有效的缓存容量。'));
+      if (action === 'limit' && channels.value !== (state.value?.channels ?? 5))
+        await command('channels', { channels: channels.value });
       const r = await command<{ bytes: number }>(
         action,
         action === 'limit' ? { limit: Math.round(limit.value * gib) } : {},
@@ -305,27 +338,27 @@ export function useDrive() {
       await load();
       notify(
         {
-          mount: '已挂载到 ' + state.value?.mountpoint,
-          unmount: '挂载已解除',
-          limit: '缓存上限已更新',
-          release: '已释放 ' + bytes(r.bytes || 0),
+          mount: t('已挂载到 ') + state.value?.mountpoint,
+          unmount: t('挂载已解除'),
+          limit: t('缓存上限已更新'),
+          release: t('已释放 ') + bytes(r.bytes || 0),
         }[action],
       );
     });
   }
   function saveNotifications(prefs: Notifications) {
-    return run('正在保存通知偏好', async () => {
+    return run(t('正在保存通知偏好'), async () => {
       const saved = await command<Notifications>('notification_settings', { ...prefs });
       if (state.value) state.value.notifications = saved;
       dialog();
-      notify('已保存通知与更新设置');
+      notify(t('已保存通知与更新设置'));
     });
   }
   function check(action: 'notification_test' | 'check_update' | 'open_releases') {
     const labels = {
-      notification_test: '正在发送测试通知',
-      check_update: '正在检查 GitHub 正式版',
-      open_releases: '正在打开发布页',
+      notification_test: t('正在发送测试通知'),
+      check_update: t('正在检查 GitHub 正式版'),
+      open_releases: t('正在打开发布页'),
     };
     return run(labels[action], async () => {
       if (action === 'check_update') {
@@ -333,7 +366,7 @@ export function useDrive() {
         if (state.value) state.value.update = result;
       } else {
         await command(action);
-        if (action === 'notification_test') notify('已交给桌面通知服务，显示方式由系统设置决定');
+        if (action === 'notification_test') notify(t('已交给桌面通知服务，显示方式由系统设置决定'));
       }
     });
   }
@@ -347,14 +380,15 @@ export function useDrive() {
     toast,
     error,
     modal,
-    profile,
-    secret,
+    channels,
+    connected,
+    saveLinks,
     limit,
     active,
     preview,
     query,
     page,
-    init: () => run('正在打开文件库', initial),
+    init: () => run(t('正在打开文件库'), initial),
     dialog,
     navigate,
     refresh,

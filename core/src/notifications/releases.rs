@@ -2,6 +2,7 @@
 //! Optional, read-only checks against one public release feed. Never accept a
 //! URL, executable, command, title, body or download instruction from a feed.
 use crate::Result;
+use crate::i18n::tr;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,23 +36,23 @@ fn parse(value: &str) -> Option<Version> {
 }
 
 fn decode(data: &[u8]) -> Result<Option<Version>> {
-    let end = data.iter().rposition(|&b| b == b'\n').ok_or(INVALID)?;
+    let end = data.iter().rposition(|&b| b == b'\n').ok_or(tr(INVALID))?;
     let (body, status) = (&data[..end], &data[end + 1..]);
     match status {
         b"404" => return Ok(None),
-        b"403" | b"429" => return Err("GitHub 暂时限制了请求，请稍后重试或查看发布页。".into()),
+        b"403" | b"429" => return Err(tr("GitHub 暂时限制了请求，请稍后重试或查看发布页。").into()),
         b"200" => {}
-        _ => return Err(FAILED.into()),
+        _ => return Err(tr(FAILED).into()),
     }
-    let release: Value = serde_json::from_slice(body).map_err(|_| INVALID)?;
+    let release: Value = serde_json::from_slice(body).map_err(|_| tr(INVALID))?;
     if release["draft"] != false || release["prerelease"] != false {
-        return Err(INVALID.into());
+        return Err(tr(INVALID).into());
     }
     release["tag_name"]
         .as_str()
         .and_then(parse)
         .map(Some)
-        .ok_or_else(|| INVALID.into())
+        .ok_or_else(|| tr(INVALID).into())
 }
 
 fn fetch() -> Result<Option<Version>> {
@@ -81,21 +82,21 @@ fn fetch() -> Result<Option<Version>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| FAILED)?;
+        .map_err(|_| tr(FAILED))?;
     let mut bytes = Vec::new();
     let read = process
         .stdout
         .take()
-        .ok_or(FAILED)?
+        .ok_or(tr(FAILED))?
         .take((MAX_BODY + 5) as u64)
         .read_to_end(&mut bytes);
     if read.is_err() || bytes.len() > MAX_BODY + 4 {
         let _ = process.kill();
         let _ = process.wait();
-        return Err(FAILED.into());
+        return Err(tr(FAILED).into());
     }
     if !process.wait().is_ok_and(|exit| exit.success()) {
-        return Err(FAILED.into());
+        return Err(tr(FAILED).into());
     }
     decode(&bytes)
 }
@@ -153,7 +154,7 @@ impl Check {
         };
         let result = match rx.try_recv() {
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err(FAILED.into()),
+            Err(TryRecvError::Disconnected) => Err(tr(FAILED).into()),
             Ok(value) => value,
         };
         self.running = None;
@@ -171,19 +172,19 @@ impl Check {
 
     pub(super) fn status(&self, history: &History) -> Value {
         let message = if self.running() {
-            "正在检查 GitHub 正式版…".into()
+            tr("正在检查 GitHub 正式版…").into()
         } else if let Some(message) = &self.error {
             message.clone()
         } else if history.attempted > history.checked {
-            FAILED.into()
+            tr(FAILED).into()
         } else if history.checked == 0 {
-            "尚未检查更新".into()
+            tr("尚未检查更新").into()
         } else if let Some(version) = history.newer() {
-            format!("发现新版本 {version}")
+            trf!("发现新版本 {version}", version = version)
         } else if history.latest.is_some() {
-            "没有更新的正式版".into()
+            tr("没有更新的正式版").into()
         } else {
-            "暂未找到正式发布的版本".into()
+            tr("暂未找到正式发布的版本").into()
         };
         json!({"current":CURRENT,"message":message,"checked":history.checked,
                "checking":self.running(),"available":history.newer().is_some(),

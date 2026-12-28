@@ -5,7 +5,7 @@
   <p>按需浏览、固定离线副本、上传文件和双向同步。桌面与终端共用一个 Rust 引擎。</p>
   <a href="https://github.com/Tribleave/PineDock/actions/workflows/ci.yml"><img alt="Linux CI" src="https://github.com/Tribleave/PineDock/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-6659df"></a>
-  <img alt="Development preview" src="https://img.shields.io/badge/status-development_preview-007e76">
+  <a href="https://github.com/Tribleave/PineDock/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Tribleave/PineDock"></a>
   <p><a href="docs/README.en.md">English</a> · <a href="#快速开始">快速开始</a> · <a href="docs/LINUX.md">发行版依赖</a> · <a href="CHANGELOG.md">更新记录</a> · <a href="CONTRIBUTING.md">参与开发</a></p>
 </div>
 
@@ -15,7 +15,51 @@
 </picture>
 
 > [!IMPORTANT]
-> **0.6.1 是支持写入的开发预览版。** 浏览和挂载只读。确认计划后，自动任务会传输新增和单边编辑。改名与回收需要单独勾选。已在 Ubuntu 验证内核挂载，真实 NAS 兼容性仍待实测。请先用有备份的测试副本，勿与其他同步客户端共用本地目录。
+> **PineDock 0.7.0 默认只读。** 可同时连接个人空间和多个团队文件夹。上传或双向同步需要先打开写入权限，再确认变更计划。真实 NAS 已验证单文件只读访问。多空间、写入及冲突处理主要使用本机模拟服务验证。启用写入前请保留独立备份，避免与其他客户端共用本机同步目录。
+
+## 快速开始
+
+在 [GitHub Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 **[Linux x86_64 完整包](https://github.com/Tribleave/PineDock/releases/download/v0.7.0/PineDock-0.7.0-linux-x86_64.tar.gz)**，其中包含桌面端、终端端和两个 FUSE 桥接库。解压即可运行，无需管理员权限。可用同页的 `SHA256SUMS` 核对下载。
+
+```sh
+tar -xzf PineDock-0.7.0-linux-x86_64.tar.gz
+cd PineDock-0.7.0-linux-x86_64
+./pinedock-linux --doctor
+./pinedock-linux --gui
+```
+
+桌面需要 GTK 3 和 WebKitGTK 4.1。终端运行 `./pinedock-linux --tui`，不依赖图形桌面。可选的 `./packaging/install.sh` 会添加应用菜单入口和 `~/.local/bin/pinedock`。升级前退出应用并停止旧版后台服务。详见[发行版依赖、安装和卸载](docs/LINUX.md)。
+
+### 第一次连接
+
+1. **验证服务器**。填入能直连的域名或 IP 和 Drive 端口，默认 `6690`。证书需受系统信任。连接地址与证书域名不同时，在高级设置填写证书域名。当前不支持 QuickConnect 中继。
+2. **登录账号**。输入用户名、密码和可选动态验证码。桌面端还可从本机官方客户端导入支持的直连配置。仅在点选导入后读取连接元数据，不复用密码或会话。证书或服务器身份不匹配时停止。
+3. **选择空间**。一次勾选个人空间和多个团队文件夹。界面列出服务器允许的权限，本次连接默认只读。进入后仅列出当前目录，预览、固定、另存或实际读取才会下载内容。下次启动可查看离线副本，联网需重新登录。
+
+<img src="docs/spaces.png" width="840" alt="PineDock 英文版空间选择页，示例包含个人空间、可写和只读的团队文件夹">
+
+### 多个目录怎样同时使用
+
+- **只读挂载**。点击「挂载到本机」，给每个空间或子目录起独立的本地名称。例如 `~/PineDock/Personal`、`~/PineDock/Studio` 和 `~/PineDock/Research` 可以一起出现在 Files、Dolphin 或 Thunar。修改映射前先卸载。移除映射只影响本机入口。[挂载指南](fuse/README.md)
+- **双向同步**。登录时需主动允许上传和双向同步。每个任务分别绑定远端目录和独立的本机目录。切换浏览空间可继续同步其他空间。打开「同步任务」查看各自的状态。
+- **连接与缓存**。同一台 NAS 的空间共享一个引擎、一个连接池和默认 2 GiB 的缓存预算。在登录的高级设置或「偏好设置 → 常规」中将常规连接上限设为 3 至 16。默认 5，文件传输最多占 3，余下 2 个可供目录等请求使用。在线调整下次连接生效。[依据及调度策略](docs/SYNC-DESIGN.md#多空间与连接预算)
+- **语言**。登录页和偏好设置均可切换系统默认、简体中文或 English。终端按 `Shift+L`。文件名和团队名称保持原样。
+
+<details>
+<summary>从源码构建</summary>
+
+需要 Rust 1.89+、C 编译器和 GNU Make。桌面构建还需要 Node.js 22.12+、npm 和图形开发库。
+
+```sh
+git clone https://github.com/Tribleave/PineDock.git
+cd PineDock
+make all
+./pinedock-linux --gui
+```
+
+可单独运行 `make tui`、`make desktop` 或 `make fuse`。开发时用 `--demo` 显式打开本地示例库。
+
+</details>
 
 ## 上传与双向同步
 
@@ -54,7 +98,7 @@ PineDock 使用 Linux inotify 监听本地保存，每 30 秒向 Drive 拉取变
 ./pinedock-linux --stop-daemon
 ```
 
-同一 Linux 用户和数据目录下，桌面或终端会自动接入已运行的服务。退出界面后，已批准的任务继续执行。切换账号或空间会结束全部任务。服务重启后需重新登录并确认任务。见[后台服务与可选 systemd 配置](docs/SYNC.md#后台服务)。
+同一 Linux 用户和数据目录下，桌面或终端会自动接入已运行的服务。退出界面后，已批准的任务继续执行。切换浏览空间不会中断其他空间的任务。重新建立连接或切到离线模式会结束全部任务。服务重启后需重新登录并确认任务。见[后台服务与可选 systemd 配置](docs/SYNC.md#后台服务)。
 
 ## 桌面通知与版本检查
 
@@ -99,42 +143,6 @@ PineDock 使用 Linux inotify 监听本地保存，每 30 秒向 Drive 拉取变
   <img src="docs/terminal.png" width="46%" alt="Ratatui 终端界面">
 </div>
 
-## 快速开始
-
-### 从源码构建
-
-需要 Linux、Rust 1.89 或更新版、C 编译器和 GNU Make。桌面版另需 Node.js 22.12+、npm、GTK 3 与 WebKitGTK 4.1 的开发包。先查看 [Arch、Debian、Ubuntu 与 Fedora 的安装说明](docs/LINUX.md)。
-
-```sh
-git clone https://github.com/Tribleave/PineDock.git
-cd PineDock
-make tui
-./pinedock-linux --tui --demo
-```
-
-按 `q` 退出。终端版独立工作，无需 Node.js、图形桌面或 FUSE。
-
-```sh
-make desktop
-./pinedock-linux --gui --demo
-```
-
-需要挂载时执行 `make fuse`。也可以一次执行 `make all` 构建全部组件。已有完整二进制包时可直接在解压目录运行启动器。运行 `./pinedock-linux --doctor` 可离线检查依赖。
-
-### 试一次按需读取
-
-1. 在桌面示例里打开「湖畔清晨.png」，查看文件状态从「按需读取」变成「已缓存」。
-2. 点击「固定到本机」，然后在「本机缓存」里清理未固定文件。
-3. 退出桌面，启动终端版，按 `2` 查看已固定的文件。两个界面一次只能运行一个。
-
-### 接入 NAS
-
-在桌面点击「连接 NAS」，或在终端按 `c`。输入可直连的域名或 IP、Drive 服务端口（默认 6690）和账号。可配置证书域名与一次性验证码。服务器证书需受系统信任，且与验证域名匹配。
-
-登录后可切换个人或团队空间。重新启动时默认进入上次账号的离线视图。需要刷新远端内容时请重新登录。暂不支持 QuickConnect 中继和自动续期。
-
-如需在 Thunar、Dolphin、Files 中查看，选择「挂载到本机」并保持程序运行。请使用同步目录以外的独立空目录，默认是 `~/PineDock`。详见 [FUSE 挂载指南](fuse/README.md)。
-
 ## 常用操作
 
 | 操作 | 桌面 | 终端 |
@@ -149,7 +157,9 @@ make desktop
 | 全部文件、已固定、本机缓存 | 左侧文件库 | `1`、`2`、`3` |
 | 固定或取消固定 | 点击状态或右键菜单 | `p` |
 | 另存新文件 | 更多操作 → 另存副本 | `x` |
-| 切换空间、离线、演示 | 左上角连接菜单 | `s`、`o`、`d` |
+| 连接、切换空间、离线 | 左上角连接菜单 | `c`、`s`、`o` |
+| 语言、常规连接数 | 偏好设置 → 常规 | `Shift+L`、`Shift+C` |
+| 管理挂载目录 | 挂载到本机 | `Shift+M` |
 | 挂载或卸载 | 右上角挂载按钮 | `m` |
 | 查看活动、调整限额 | 活动记录、偏好设置 | `a`、`l` |
 | 通知与更新 | 偏好设置 → 通知与更新 | `n` 打开，`1` 至 `3` 切换，Enter 保存，`t` 测试，`u` 检查版本 |
@@ -159,8 +169,8 @@ make desktop
 ## 数据边界
 
 - **按需浏览和只读挂载**首次读取时下载整个文件。文件管理器的缩略图或索引服务也可能触发读取。目录索引默认复用 30 秒，可手动刷新。
-- **缓存限额**默认 2 GiB，所有账号共同使用。界面中的用量为当前空间。优先回收较久未使用的普通副本，固定文件可以超过上限。大文件仍需足够的临时磁盘空间。
-- **保存位置**为 `$XDG_DATA_HOME/pinedock-v2`，通常是 `~/.local/share/pinedock-v2`。0.6 沿用 0.2 至 0.5 的缓存目录。文件内容没有额外加密。连接信息、用户名、目录索引和本地副本会留在本机，密码和验证码不写入配置。
+- **缓存限额**默认 2 GiB，所有账号共同使用。可查看全局用量和当前空间用量。优先回收较久未使用的普通副本，固定文件可以超过上限。大文件仍需足够的临时磁盘空间。
+- **保存位置**为 `$XDG_DATA_HOME/pinedock-v2`，通常是 `~/.local/share/pinedock-v2`。0.7 沿用此前的缓存目录。文件内容没有额外加密。连接信息、用户名、目录索引和本地副本会留在本机，密码和验证码不写入配置。
 - **未登记文件**指启动时在缓存对象目录中发现、没有索引记录的普通文件。界面单独显示所有空间合计的字节数，清理时保留，且不计入限额。若原索引丢失，建议先备份数据目录。
 - **预览与导出**支持常见图片与 UTF-8 文本，超过 16 MiB 的文件请导出或通过挂载读取。文本预览最多展示前 128 KiB。导出拒绝覆盖已有文件。放入任何同步目录的副本可能被同步程序上传。
 
@@ -174,7 +184,7 @@ make desktop
 | [tui](tui/) | Ratatui 与 Crossterm 终端客户端 |
 | [fuse](fuse/) | 可选的 libfuse3 只读桥接层 |
 
-`make test` 使用内置样例、临时目录和本地模拟服务，无需 NAS。测试覆盖目录分页、2,785 个文件的重复刷新、旧版本留存、损坏检测、账号隔离及禁止覆盖导出等场景。构建终端后，可用 `make check-sync` 运行 [TLS 联调](docs/SYNC-DESIGN.md#大文件差量传输)。用 `make check-notifications` 在独立 D-Bus 上验证提醒，或用 `make check-mount` 在临时目录测试内核挂载。依赖和已测范围见[兼容性说明](docs/LINUX.md)。
+`make test` 使用内置样例、临时目录和本地模拟服务，无需 NAS。测试覆盖目录分页、2,785 个文件的重复刷新、旧版本留存、损坏检测、账号隔离及禁止覆盖导出等场景。执行 `python3 scripts/check-locales.py` 可核对语言包。构建终端后，可用 `make check-connect` 测试首次登录、多空间与离线重启，用 `make check-sync` 运行 [TLS 联调](docs/SYNC-DESIGN.md#大文件差量传输)。用 `make check-notifications` 在独立 D-Bus 上验证提醒，或用 `make check-mount` 在临时目录测试内核挂载。依赖和已测范围见[兼容性说明](docs/LINUX.md)。
 
 欢迎提交 [问题报告](https://github.com/Tribleave/PineDock/issues/new/choose) 或阅读[贡献指南](CONTRIBUTING.md)。涉及凭据或安全问题请使用[私密报告](SECURITY.md)。
 

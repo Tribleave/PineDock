@@ -2,6 +2,7 @@
 //! Shared by the application worker and the parallel FUSE callbacks.
 //! No directory request or transfer to the NAS runs under the SQLite mutex.
 use super::*;
+use crate::i18n::tr;
 use cache::{Downloaded, Prepared, Transfer};
 use std::sync::Weak;
 
@@ -12,7 +13,7 @@ const CHANGED: &str = "连接或目录已变化，请刷新后重试。";
 struct Lanes(Mutex<HashMap<String, Weak<Mutex<()>>>>);
 impl Lanes {
     fn get(&self, key: &str) -> Result<Arc<Mutex<()>>> {
-        let mut map = self.0.lock().map_err(|_| CHANGED)?;
+        let mut map = self.0.lock().map_err(|_| tr(CHANGED))?;
         if let Some(v) = map.get(key).and_then(Weak::upgrade) {
             return Ok(v);
         }
@@ -25,22 +26,41 @@ impl Lanes {
 
 pub(crate) struct Shared {
     engine: Arc<Mutex<Engine>>,
-    directories: Lanes,
-    files: Lanes,
+    directories: Arc<Lanes>,
+    files: Arc<Lanes>,
+    view: Option<String>,
 }
 impl Shared {
     pub(crate) fn new(engine: Arc<Mutex<Engine>>) -> Self {
         Self {
             engine,
-            directories: Lanes::default(),
-            files: Lanes::default(),
+            directories: Arc::default(),
+            files: Arc::default(),
+            view: None,
         }
     }
 
+    pub(crate) fn bind(&self, space: &str) -> Self {
+        Self {
+            engine: self.engine.clone(),
+            directories: self.directories.clone(),
+            files: self.files.clone(),
+            view: Some(space.to_string()),
+        }
+    }
+    fn space<'a>(&'a self, engine: &'a Engine) -> &'a str {
+        self.view.as_deref().unwrap_or_else(|| engine.space())
+    }
+    fn scope(&self, engine: &Engine) -> String {
+        match &self.view {
+            Some(view) => engine.settings.scope_for(view),
+            None => engine.scope(),
+        }
+    }
     fn lock(&self) -> Result<MutexGuard<'_, Engine>> {
         self.engine
             .lock()
-            .map_err(|_| "本地服务异常，请重新启动。".to_owned())
+            .map_err(|_| tr("本地服务异常，请重新启动。").to_owned())
     }
 
     pub(crate) fn ensure_index(&self, path: &str, refresh: bool) -> Result<()> {
@@ -54,47 +74,59 @@ impl Shared {
         fetch: impl FnOnce(&Source, &str, &str) -> Result<Vec<source::Node>>,
     ) -> Result<()> {
         check_path(path)?;
-        let lane = self.directories.get(path)?;
-        let _turn = lane.lock().map_err(|_| CHANGED)?;
-        let (source, space, scope, session) = {
+        let scope = {
+            let e = self.lock()?;
+            self.scope(&e)
+        };
+        let key = format!("{scope}{path}");
+        let lane = self.directories.get(&key)?;
+        let _turn = lane.lock().map_err(|_| tr(CHANGED))?;
+        let (source, space, session) = {
             let mut engine = self.lock()?;
-            let scope = engine.scope();
+            if scope != self.scope(&engine) {
+                return Err(tr(CHANGED).into());
+            }
             let indexed = engine.cache.indexed(&scope, path)?;
             if matches!(engine.source, Source::Offline) {
                 return if indexed {
                     Ok(())
                 } else {
-                    Err("这个目录还没有本地索引，请先连接 NAS。".into())
+                    Err(tr("这个目录还没有本地索引，请先连接 NAS。").into())
                 };
             }
-            if indexed && !refresh && engine.fresh.get(path).is_some_and(|t| t.elapsed() < TTL) {
+            if indexed && !refresh && engine.fresh.get(&key).is_some_and(|t| t.elapsed() < TTL) {
                 return Ok(());
             }
-            engine.pending.insert(path.to_owned());
+            engine.pending.insert(key.clone());
             (
                 engine.source.clone(),
-                engine.space().to_owned(),
-                scope,
-                engine.generation,
+                self.space(&engine).to_owned(),
+                engine.version(&scope),
             )
         };
         let result = fetch(&source, &space, path);
         let mut engine = self.lock()?;
         // A parent may have removed or replaced this directory in flight.
-        if session != engine.generation || !engine.pending.remove(path) || scope != engine.scope() {
-            return Err(CHANGED.into());
+        if session != engine.version(&scope)
+            || !engine.pending.remove(&key)
+            || scope != self.scope(&engine)
+        {
+            return Err(tr(CHANGED).into());
         }
         let replaced = match engine.cache.remember(&scope, path, result?) {
             Ok(dirs) => dirs,
             Err(e) => {
                 // Cleanup can fail after the transaction committed.
-                engine.pending.retain(|p| !Path::new(p).starts_with(path));
+                engine.pending.retain(|p| !Path::new(p).starts_with(&key));
                 return Err(e);
             }
         };
         if !replaced.is_empty() {
             let unchanged = |p: &String| {
-                !Path::new(p)
+                let Some(rel) = p.strip_prefix(&scope) else {
+                    return true;
+                };
+                !Path::new(rel)
                     .ancestors()
                     .any(|ancestor| ancestor.to_str().is_some_and(|s| replaced.contains(s)))
             };
@@ -102,14 +134,14 @@ impl Shared {
             engine.fresh.retain(|p, _| unchanged(p));
         }
         engine.fresh.retain(|_, t| t.elapsed() < TTL);
-        engine.fresh.insert(path.into(), Instant::now());
+        engine.fresh.insert(key, Instant::now());
         Ok(())
     }
 
     pub(crate) fn listing(&self, path: &str, refresh: bool) -> Result<Vec<Value>> {
         self.ensure_index(path, refresh)?;
         let engine = self.lock()?;
-        engine.cache.entries(&engine.scope(), Some(path))
+        engine.cache.entries(&self.scope(&engine), Some(path))
     }
 
     pub(crate) fn acquire(&self, e: &Entry, pin: bool) -> Result<File> {
@@ -126,46 +158,46 @@ impl Shared {
     ) -> Result<File> {
         // Account, path and version are all included in this revision key.
         let lane = self.files.get(&e.rev)?;
-        let _turn = lane.lock().map_err(|_| CHANGED)?;
+        let _turn = lane.lock().map_err(|_| tr(CHANGED))?;
         let (transfer, source, space, session) = {
             let mut engine = self.lock()?;
-            if e.scope != engine.scope() {
-                return Err(CHANGED.into());
+            if e.scope != self.scope(&engine) {
+                return Err(tr(CHANGED).into());
             }
             // A previous reader might have hydrated the file while we waited.
             let current = engine.cache.lookup(&e.scope, &e.path, Some(&e.rev))?;
             if current.stale != e.stale {
-                return Err(CHANGED.into());
+                return Err(tr(CHANGED).into());
             }
             match engine.cache.prepare(&current, pin)? {
                 Prepared::Hit(file) => return Ok(file),
                 Prepared::Miss(t) => (
                     t,
                     engine.source.clone(),
-                    engine.space().to_owned(),
-                    engine.generation,
+                    self.space(&engine).to_owned(),
+                    engine.version(&e.scope),
                 ),
             }
         };
         let complete = fetch(*transfer, &source, &space)?;
         let mut engine = self.lock()?;
-        if session != engine.generation || e.scope != engine.scope() {
-            return Err(CHANGED.into());
+        if session != engine.version(&e.scope) || e.scope != self.scope(&engine) {
+            return Err(tr(CHANGED).into());
         }
         let limit = engine.settings.limit;
         // finish also checks the current live revision before publication.
         let file = engine.cache.finish(complete, pin, limit)?;
-        engine.log(&format!("已读取 {}", e.node.name));
+        engine.log(&trf!("已读取 {}", e.node.name));
         Ok(file)
     }
 
     pub(crate) fn open_file(&self, path: &str) -> Result<File> {
         check_path(path)?;
-        let (parent, _) = path.rsplit_once('/').ok_or("文件路径无效。")?;
+        let (parent, _) = path.rsplit_once('/').ok_or(tr("文件路径无效。"))?;
         self.ensure_index(if parent.is_empty() { "/" } else { parent }, false)?;
         let e = {
             let engine = self.lock()?;
-            engine.cache.lookup(&engine.scope(), path, None)?
+            engine.cache.lookup(&self.scope(&engine), path, None)?
         };
         self.acquire(&e, false)
     }
@@ -250,6 +282,34 @@ mod tests {
             }
         });
         assert!(script(shared).pinned);
+    }
+
+    #[test]
+    fn sync_invalidation_is_scoped_to_the_affected_view() {
+        for same in [false, true] {
+            let (_tmp, app) = fixture();
+            let shared = &app.shared;
+            let invalidate = || {
+                let mut engine = shared.engine.try_lock().unwrap();
+                let target = if same {
+                    engine.scope()
+                } else {
+                    engine.settings.scope_for("other-team")
+                };
+                engine.invalidate(&target);
+            };
+            let request = shared.fetch_index(FOLDER, true, |src, space, path| {
+                invalidate();
+                src.listing(space, path)
+            });
+            assert_eq!(request.is_err(), same);
+            let file = shared.acquire_with(&script(shared), false, |t, src, space| {
+                invalidate();
+                t.download(src, space)
+            });
+            assert_eq!(file.is_err(), same);
+            assert_eq!(script(shared).cached, !same);
+        }
     }
 
     #[test]

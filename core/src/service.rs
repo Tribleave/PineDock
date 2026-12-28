@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! An optional, same-user Unix socket host for one App. Keep the App and all
 //! mutating commands on one thread, whether a UI is attached or not.
+use crate::i18n::tr;
 use crate::{App, Result, local};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -53,7 +54,7 @@ fn verify(stream: &UnixStream) -> Result<()> {
             && cred.assume_init().uid == uid()
     };
     if !same_user {
-        return Err(PRIVATE.into());
+        return Err(tr(PRIVATE).into());
     }
     local(stream.set_read_timeout(Some(Duration::from_secs(5))))?;
     local(stream.set_write_timeout(Some(Duration::from_secs(5))))
@@ -67,7 +68,7 @@ fn socket_path(dir: &File) -> PathBuf {
 
 fn connect(root: &Path) -> Result<Option<UnixStream>> {
     if root.is_symlink() {
-        return Err(PRIVATE.into());
+        return Err(tr(PRIVATE).into());
     }
     if !local(root.join("service.sock").try_exists())? {
         return Ok(None);
@@ -82,7 +83,7 @@ fn connect(root: &Path) -> Result<Option<UnixStream>> {
         || !s.file_type().is_socket()
         || s.mode() & 0o077 != 0
     {
-        return Err(PRIVATE.into());
+        return Err(tr(PRIVATE).into());
     }
     match UnixStream::connect(&path) {
         Ok(stream) => {
@@ -97,7 +98,7 @@ fn connect(root: &Path) -> Result<Option<UnixStream>> {
         {
             Ok(None)
         }
-        Err(_) => Err("无法连接本机后台服务。".into()),
+        Err(_) => Err(tr("无法连接本机后台服务。").into()),
     }
 }
 
@@ -117,7 +118,7 @@ impl Server {
                 || m.uid() != uid()
                 || !matches!(UnixStream::connect(&path), Err(e) if e.kind()==io::ErrorKind::ConnectionRefused)
             {
-                return Err("服务路径被占用，未覆盖现有文件。".into());
+                return Err(tr("服务路径被占用，未覆盖现有文件。").into());
             }
             local(fs::remove_file(&path))?;
         }
@@ -158,14 +159,14 @@ enum Mode {
 // There is exactly one in-flight request per stream. A broken frame closes
 // the session. Never reconnect and retry an operation on the user's behalf.
 fn send(stream: &mut UnixStream, msg: &impl Serialize, limit: usize) -> Result<()> {
-    let bytes = serde_json::to_vec(msg).map_err(|_| "无法编码服务消息。")?;
+    let bytes = serde_json::to_vec(msg).map_err(|_| tr("无法编码服务消息。"))?;
     if bytes.len() > limit {
-        return Err("服务消息过大，请缩小操作范围。".into());
+        return Err(tr("服务消息过大，请缩小操作范围。").into());
     }
     stream
         .write_all(&(bytes.len() as u32).to_be_bytes())
         .and_then(|_| stream.write_all(&bytes))
-        .map_err(|_| CLOSED.into())
+        .map_err(|_| tr(CLOSED).into())
 }
 
 fn read<T: DeserializeOwned>(stream: &mut UnixStream, limit: usize) -> Result<T> {
@@ -174,16 +175,16 @@ fn read<T: DeserializeOwned>(stream: &mut UnixStream, limit: usize) -> Result<T>
     let deadline = Instant::now() + PERIOD;
     let mut fill = |mut part: &mut [u8]| -> Result<()> {
         if limit == MAX_REPLY {
-            return stream.read_exact(part).map_err(|_| CLOSED.into());
+            return stream.read_exact(part).map_err(|_| tr(CLOSED).into());
         }
         while !part.is_empty() {
             let timeout = deadline
                 .checked_duration_since(Instant::now())
-                .ok_or(CLOSED)?;
+                .ok_or(tr(CLOSED))?;
             local(stream.set_read_timeout(Some(timeout)))?;
-            let n = stream.read(part).map_err(|_| CLOSED)?;
+            let n = stream.read(part).map_err(|_| tr(CLOSED))?;
             if n == 0 {
-                return Err(CLOSED.into());
+                return Err(tr(CLOSED).into());
             }
             part = &mut part[n..];
         }
@@ -193,16 +194,16 @@ fn read<T: DeserializeOwned>(stream: &mut UnixStream, limit: usize) -> Result<T>
     fill(&mut header)?;
     let len = u32::from_be_bytes(header) as usize;
     if len == 0 || len > limit {
-        return Err(CLOSED.into());
+        return Err(tr(CLOSED).into());
     }
     let mut bytes = vec![0; len];
     fill(&mut bytes)?;
-    serde_json::from_slice(&bytes).map_err(|_| CLOSED.into())
+    serde_json::from_slice(&bytes).map_err(|_| tr(CLOSED).into())
 }
 
 fn hello(stream: &mut UnixStream, mode: Mode) -> Result<Value> {
     send(stream, &(VERSION, mode), MAX_REQUEST)?;
-    read::<Result<Value>>(stream, MAX_REPLY).map_err(|_| BUSY)?
+    read::<Result<Value>>(stream, MAX_REPLY).map_err(|_| tr(BUSY))?
 }
 
 /// The only interface the desktop and terminal workers need. Demo mode
@@ -227,7 +228,22 @@ impl Client {
     }
 
     pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
-        let mut value = self.request(action, kw)?;
+        let changed = if action == "language" {
+            kw.get("language").cloned()
+        } else {
+            None
+        };
+        let mut value = self.request(action, kw).map_err(crate::i18n::error)?;
+        let language = if action == "state" {
+            value.get("language")
+        } else {
+            changed.as_ref()
+        };
+        if let Some(language) = language
+            && let Ok(language) = serde_json::from_value(language.clone())
+        {
+            crate::i18n::apply(language);
+        }
         if action == "check_update" {
             // Wait only in the requesting UI worker. The daemon or local
             // scheduler continues to advance transfers and collect results.
@@ -291,12 +307,12 @@ fn pulse(app: &mut App, deadline: &mut Instant) {
 
 /// Query the live process without taking the UI slot or opening the cache.
 pub fn status(root: &Path) -> Result<Value> {
-    hello(&mut connect(root)?.ok_or(ABSENT)?, Mode::Status)
+    hello(&mut connect(root)?.ok_or(tr(ABSENT))?, Mode::Status)
 }
 
 /// Allow the current command to finish before closing the cache and mount.
 pub fn stop(root: &Path) -> Result<()> {
-    let mut stream = connect(root)?.ok_or(ABSENT)?;
+    let mut stream = connect(root)?.ok_or(tr(ABSENT))?;
     local(stream.set_read_timeout(None))?;
     hello(&mut stream, Mode::Stop).map(|_| ())
 }
@@ -324,7 +340,7 @@ fn accept(
     let (version, mode): (String, Mode) = read(&mut stream, MAX_REQUEST)?;
     let mut attach = false;
     let reply: Result<Value> = if version != VERSION {
-        Err("客户端与后台服务版本不同，请先停止旧版服务。".into())
+        Err(tr("客户端与后台服务版本不同，请先停止旧版服务。").into())
     } else {
         match mode {
             Mode::Stop => return Ok(Some(stream)),
@@ -338,11 +354,11 @@ fn accept(
                 Ok(status)
             }),
             Mode::Attach(_) if ui.is_some() => {
-                Err("已有客户端连接后台服务，请先关闭另一个界面。".into())
+                Err(tr("已有客户端连接后台服务，请先关闭另一个界面。").into())
             }
             Mode::Attach(point) => {
                 if point.is_some_and(|p| crate::location(&p).as_ref() != Ok(&app.mountpoint)) {
-                    Err("挂载目录与后台服务不同，请在启动服务时指定挂载目录。".into())
+                    Err(tr("挂载目录与后台服务不同，请在启动服务时指定挂载目录。").into())
                 } else {
                     attach = true;
                     Ok(json!({}))
@@ -375,7 +391,7 @@ fn wait(server: &Server, ui: &Option<UnixStream>, deadline: Instant) -> Result<(
     // of this call. The kernel ignores the negative fd when detached.
     let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
     if n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-        return Err("后台服务等待请求失败。".into());
+        return Err(tr("后台服务等待请求失败。").into());
     }
     Ok((fds[0].revents != 0, fds[1].revents != 0))
 }
@@ -392,7 +408,7 @@ pub fn run(root: PathBuf, point: PathBuf) -> Result<()> {
     unsafe {
         for signal in [libc::SIGINT, libc::SIGTERM] {
             if libc::signal(signal, terminate as *const () as libc::sighandler_t) == libc::SIG_ERR {
-                return Err("无法注册服务退出信号。".into());
+                return Err(tr("无法注册服务退出信号。").into());
             }
         }
     }
@@ -427,7 +443,7 @@ fn host(root: PathBuf, point: PathBuf, shutdown: &AtomicBool) -> Result<()> {
                 {
                     continue;
                 }
-                Err(_) => return Err("无法接受后台服务请求。".into()),
+                Err(_) => return Err(tr("无法接受后台服务请求。").into()),
             };
             // A disconnected peer or invalid handshake affects only that peer.
             if let Ok(Some(mut stop)) = accept(&mut app, stream, &mut client) {
@@ -472,7 +488,9 @@ mod tests {
         let mut ui = start().unwrap();
         let state = ui.call("state", json!({})).unwrap();
         assert_eq!(state["background"], true);
-        assert_eq!(state["demo"], true);
+        assert_eq!(state["demo"], false);
+        assert_eq!(state["hasSaved"], false);
+        assert_eq!(state["stats"]["count"], 0);
         assert_eq!(
             ui.call("sync_status", json!({})).unwrap()["background"],
             true

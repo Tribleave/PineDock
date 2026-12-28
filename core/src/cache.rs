@@ -2,6 +2,7 @@
 //! SQLite metadata and immutable files. Engine serializes changes. A published
 //! file always precedes its index commit and eviction always follows commit.
 // Existing FUSE handles remain readable after unlink on Linux.
+use crate::i18n::tr;
 use crate::{
     Result, check_path, local,
     source::{Node, Source},
@@ -62,7 +63,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Entry> {
 }
 
 fn sql<T>(r: rusqlite::Result<T>) -> Result<T> {
-    r.map_err(|_| "无法读取或更新本地索引，请检查缓存目录与可用空间。".to_string())
+    r.map_err(|_| tr("无法读取或更新本地索引，请检查缓存目录与可用空间。").to_string())
 }
 
 mod transfer;
@@ -76,6 +77,7 @@ struct Summary {
     generation: u64,
     checked: Instant,
     used: i64,
+    total: i64,
     pinned: i64,
     count: usize,
 }
@@ -102,7 +104,7 @@ fn private(path: &Path) -> Result<()> {
     let m = local(fs::symlink_metadata(path))?;
     // SAFETY: geteuid takes no pointers and has no preconditions.
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
-        return Err("请选择当前用户拥有的专用缓存目录。".into());
+        return Err(tr("请选择当前用户拥有的专用缓存目录。").into());
     }
     local(fs::set_permissions(path, fs::Permissions::from_mode(0o700)))
 }
@@ -157,12 +159,12 @@ impl Cache {
                 .open(root.join("cache.lock")),
         )?;
         FileExt::try_lock_exclusive(&owner)
-            .map_err(|_| "此缓存目录已由另一个 PineDock 实例使用。")?;
+            .map_err(|_| tr("此缓存目录已由另一个 PineDock 实例使用。"))?;
         let objects = root.join("objects");
         private(&objects)?;
         let path = root.join("cache.sqlite3");
         if path.is_symlink() {
-            return Err("缓存索引不能是符号链接。".into());
+            return Err(tr("缓存索引不能是符号链接。").into());
         }
         let db = sql(Connection::open(path))?;
         sql(db.execute_batch(
@@ -180,7 +182,7 @@ impl Cache {
         ",
         ))?;
         if !sql(db.column_exists(None, "entries", "digest"))? {
-            return Err("检测到不兼容的旧版缓存，请为此版本使用独立的数据目录。".into());
+            return Err(tr("检测到不兼容的旧版缓存，请为此版本使用独立的数据目录。").into());
         }
         let untracked = inventory(&db, &objects, true)?;
         Ok(Self {
@@ -230,7 +232,7 @@ impl Cache {
         }
         if failed {
             self.untracked = inventory(&self.db, &self.objects, false)?;
-            return Err("无法移除本地缓存文件。".into());
+            return Err(tr("无法移除本地缓存文件。").into());
         }
         Ok(())
     }
@@ -257,17 +259,18 @@ impl Cache {
         let mut ids = HashSet::with_capacity(nodes.len());
         for n in nodes {
             if !ids.insert(n.id.clone()) {
-                return Err("目录中存在重复文件标识。".into());
+                return Err(tr("目录中存在重复文件标识。").into());
             }
             if n.name.contains('/') || n.name.is_empty() || n.id.is_empty() || n.size < 0 {
-                return Err("远端文件信息无效。".into());
+                return Err(tr("远端文件信息无效。").into());
             }
             let path = format!("{}/{}", parent.trim_end_matches('/'), n.name);
             check_path(&path)?;
-            let revision = serde_json::to_vec(&(scope, &path, &n)).map_err(|_| "版本信息无效。")?;
+            let revision =
+                serde_json::to_vec(&(scope, &path, &n)).map_err(|_| tr("版本信息无效。"))?;
             let rev = format!("{:x}", Sha256::digest(revision));
             if next.insert(path, (rev, n)).is_some() {
-                return Err("目录中存在重复文件名。".into());
+                return Err(tr("目录中存在重复文件名。").into());
             }
         }
         drop(ids);
@@ -367,7 +370,7 @@ impl Cache {
                 row,
             )
             .optional())?
-        .ok_or("此版本已变化，请刷新后重试。")?;
+        .ok_or(tr("此版本已变化，请刷新后重试。"))?;
         entry.cached = self.valid(&entry);
         Ok(entry)
     }
@@ -382,13 +385,14 @@ impl Cache {
         }) {
             #[cfg(test)]
             self.summary_scans.set(self.summary_scans.get() + 1);
-            let mut st=sql(self.db.prepare_cached("SELECT obj,size,pinned FROM entries INDEXED BY payloads WHERE scope=? AND obj IS NOT NULL"))?;
+            let mut st=sql(self.db.prepare_cached("SELECT obj,size,pinned,scope=? FROM entries INDEXED BY payloads WHERE obj IS NOT NULL"))?;
             let mut rows = sql(st.query([scope]))?;
             let mut m = Summary {
                 scope: scope.into(),
                 generation,
                 checked: Instant::now(),
                 used: 0,
+                total: 0,
                 pinned: 0,
                 count: 0,
             };
@@ -400,6 +404,10 @@ impl Cache {
                     .and_then(|p| p.symlink_metadata().ok())
                     .is_some_and(|meta| meta.is_file() && meta.len() == size as u64)
                 {
+                    m.total += size;
+                    if !sql(r.get::<_, bool>(3))? {
+                        continue;
+                    }
                     m.used += size;
                     if sql(r.get::<_, bool>(2))? {
                         m.pinned += size;
@@ -411,7 +419,7 @@ impl Cache {
         }
         let m = memo.as_ref().expect("summary initialized");
         Ok(
-            json!({"used":m.used,"pinned":m.pinned,"count":m.count,"limit":limit,"untracked":self.untracked}),
+            json!({"used":m.used,"total":m.total,"pinned":m.pinned,"count":m.count,"limit":limit,"untracked":self.untracked}),
         )
     }
 
@@ -485,7 +493,7 @@ impl Cache {
 
     pub fn unpin(&mut self, e: &Entry, limit: i64) -> Result<()> {
         if e.stale {
-            return Err("旧版本只能读取、导出或移除。".into());
+            return Err(tr("旧版本只能读取、导出或移除。").into());
         }
         sql(self.db.execute(
             "UPDATE entries SET pinned=0 WHERE scope=? AND path=? AND rev=?",
@@ -497,10 +505,10 @@ impl Cache {
 
     pub fn evict(&mut self, e: &Entry) -> Result<()> {
         if !e.stale && e.pinned {
-            return Err("请先取消此文件的离线保留。".into());
+            return Err(tr("请先取消此文件的离线保留。").into());
         }
         if !e.stale && !e.cached {
-            return Err("此文件没有可释放的本地缓存。".into());
+            return Err(tr("此文件没有可释放的本地缓存。").into());
         }
         let statement = if e.stale {
             "DELETE FROM entries WHERE scope=? AND path=? AND rev=?"
@@ -513,7 +521,7 @@ impl Cache {
 
     fn open_cached(&mut self, e: &Entry) -> Result<Option<File>> {
         let Some(name) = &e.obj else { return Ok(None) };
-        let path = self.object(name).ok_or("缓存对象无效。")?;
+        let path = self.object(name).ok_or(tr("缓存对象无效。"))?;
         if !self.valid(e) {
             self.summary.get_mut().take();
             return Ok(None);

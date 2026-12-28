@@ -1,5 +1,7 @@
 use crate::model::{Browser, Dialog, Purpose, View, bytes, clean, num, rows, text, yes};
 use chrono::{DateTime, Local};
+use pinedock_core::i18n::tr;
+use pinedock_core::trf;
 use ratatui::{
     Frame,
     layout::Rect,
@@ -103,19 +105,19 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
     paint(f, area, BASE);
     if too_small(area) {
         f.render_widget(
-            Paragraph::new("PineDock\n请放大窗口\nEsc 返回  q 退出").style(strong(MINT)),
+            Paragraph::new(tr("PineDock\n请放大窗口\nEsc 返回  q 退出")).style(strong(MINT)),
             area,
         );
         return;
     }
     let (mode, color) = if b.state.is_null() {
-        ("启动", SKY)
+        (tr("启动"), SKY)
     } else if yes(&b.state["demo"]) {
-        ("演示", SKY)
+        (tr("演示"), SKY)
     } else if yes(&b.state["online"]) {
-        ("在线", MINT)
+        (tr("在线"), MINT)
     } else {
-        ("离线", AMBER)
+        (tr("离线"), AMBER)
     };
     let title_height = if h >= 18 { 3 } else { 1 };
     let y = title_height / 2;
@@ -127,7 +129,7 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
     ];
     let background = yes(&b.state["background"]);
     if background && w >= 48 {
-        title.push(label(" 后台", SKY));
+        title.push(label(tr(" 后台"), SKY));
     }
     if w >= 60 && !b.state.is_null() {
         title.push(label("   ", DIM));
@@ -155,13 +157,13 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
             .iter()
             .any(|t| !yes(&t["active"]) || num(&t["conflicts"]) > 0);
         let hint = if needs_check {
-            "t 同步任务需检查".into()
+            tr("t 同步任务需检查").into()
         } else if !tasks.is_empty() {
-            format!("t 同步任务  {}", tasks.len())
+            trf!("t 同步任务  {}", tasks.len())
         } else if mounted {
-            "● 已挂载   m 卸载".into()
+            tr("● 已挂载   m 卸载").into()
         } else {
-            "m 只读挂载".into()
+            tr("m 只读挂载").into()
         };
         put(
             f,
@@ -190,9 +192,9 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
     } else {
         let mut tabs = vec![];
         for (v, k, name) in [
-            (View::Files, "1", "文件"),
-            (View::Pins, "2", "固定"),
-            (View::Cached, "3", "缓存"),
+            (View::Files, "1", tr("文件")),
+            (View::Pins, "2", tr("固定")),
+            (View::Cached, "3", tr("缓存")),
         ] {
             let s = format!(" {k} {name} ");
             tabs.push(if b.view == v {
@@ -227,13 +229,13 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
     let heading = match b.view {
         View::Files => {
             if b.path == "/" {
-                "全部文件".into()
+                tr("全部文件").into()
             } else {
                 clean(&b.path)
             }
         }
-        View::Cached => "本机缓存".into(),
-        View::Pins => "已固定".into(),
+        View::Cached => tr("本机缓存").into(),
+        View::Pins => tr("已固定").into(),
     };
     let count = format!(
         "{} / {}",
@@ -277,14 +279,14 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
             list_y += 1;
         }
         paint(f, Rect::new(x, list_y, width, 1), PANEL);
-        put(f, x + 4, list_y, size_x - 4, "名称", fg(DIM));
+        put(f, x + 4, list_y, size_x - 4, tr("名称"), fg(DIM));
         if sizes {
-            put(f, x + size_x, list_y, 12, "大小", fg(DIM));
+            put(f, x + size_x, list_y, 12, tr("大小"), fg(DIM));
         }
         if dates {
-            put(f, x + date_x, list_y, 18, "修改时间", fg(DIM));
+            put(f, x + date_x, list_y, 18, tr("修改时间"), fg(DIM));
         }
-        put(f, x + status_x, list_y, 8, "状态", fg(DIM));
+        put(f, x + status_x, list_y, 8, tr("状态"), fg(DIM));
         list_y += 1;
     }
     b.page = usize::from(last.saturating_sub(list_y)).max(1);
@@ -295,11 +297,11 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         .min(b.visible.len().saturating_sub(b.page));
     if b.visible.is_empty() && b.busy.is_none() {
         let msg = if !b.query.is_empty() {
-            "无匹配项  Esc 清除筛选"
+            tr("无匹配项  Esc 清除筛选")
         } else if b.view == View::Pins {
-            "暂无固定文件  按 1 返回，选择文件后按 p 固定"
+            tr("暂无固定文件  按 1 返回，选择文件后按 p 固定")
         } else {
-            "暂无内容"
+            tr("暂无内容")
         };
         put(f, x, list_y + (last - list_y) / 2, width, msg, fg(DIM));
     }
@@ -310,21 +312,21 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         let dir = yes(&e["dir"]);
         let cached = yes(&e["cached"]);
         let status = if dir {
-            ("目录", SKY)
+            (tr("目录"), SKY)
         } else if yes(&e["stale"]) {
-            ("旧版", AMBER)
+            (tr("旧版"), AMBER)
         } else if yes(&e["pinned"]) {
             if cached {
-                ("已固定", MINT)
+                (tr("已固定"), MINT)
             } else {
-                ("需修复", AMBER)
+                (tr("需修复"), AMBER)
             }
         } else if cached {
-            ("已缓存", SKY)
+            (tr("已缓存"), SKY)
         } else if yes(&b.state["online"]) {
-            ("云端", DIM)
+            (tr("云端"), DIM)
         } else {
-            ("未缓存", DIM)
+            (tr("未缓存"), DIM)
         };
         if current {
             paint(f, Rect::new(x, y, width, 1), ACTIVE);
@@ -365,7 +367,7 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         if let Some(e) = b.current() {
             let mut detail = clean(text(&e["path"]));
             if yes(&e["stale"]) {
-                detail = format!(
+                detail = trf!(
                     "旧版  {}  ·  {}",
                     fit(&clean(text(&e["version"])), 15, false),
                     detail
@@ -401,18 +403,18 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
     let mut shortcuts = vec![];
     let mut remaining = w.saturating_sub(17) as usize;
     for (key, name) in [
-        ("↵", "打开"),
-        ("c", "登录"),
-        ("/", "筛选"),
-        ("u", "上传"),
-        ("y", "同步"),
-        ("t", "任务"),
-        ("p", "固定"),
-        ("x", "另存"),
-        ("r", "刷新"),
-        ("s", "空间"),
-        ("a", "活动"),
-        ("l", "上限"),
+        ("↵", tr("打开")),
+        ("c", tr("登录")),
+        ("/", tr("筛选")),
+        ("u", tr("上传")),
+        ("y", tr("同步")),
+        ("t", tr("任务")),
+        ("p", tr("固定")),
+        ("x", tr("另存")),
+        ("r", tr("刷新")),
+        ("s", tr("空间")),
+        ("a", tr("活动")),
+        ("l", tr("上限")),
     ] {
         if matches!(key, "u" | "y") && (!b.writable() || b.view != View::Files)
             || key == "t" && rows(&b.state["tasks"]).is_empty()
@@ -432,7 +434,7 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         w - 17,
         h - 1,
         17,
-        [hint("?", "帮助"), hint("q", "退出")].concat(),
+        [hint("?", tr("帮助")), hint("q", tr("退出"))].concat(),
     );
     if b.dialog.is_some() {
         dialog(f, b);
@@ -441,11 +443,11 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
 
 fn draw_sidebar(f: &mut Frame, b: &Browser, top: u16, bottom: u16) {
     paint(f, Rect::new(0, top, 26, bottom + 1 - top), PANEL);
-    put(f, 3, top + 1, 20, "文件库", strong(DIM));
+    put(f, 3, top + 1, 20, tr("文件库"), strong(DIM));
     for (i, (v, k, name)) in [
-        (View::Files, "1", "全部文件"),
-        (View::Pins, "2", "已固定"),
-        (View::Cached, "3", "本机缓存"),
+        (View::Files, "1", tr("全部文件")),
+        (View::Pins, "2", tr("已固定")),
+        (View::Cached, "3", tr("本机缓存")),
     ]
     .into_iter()
     .enumerate()
@@ -466,13 +468,13 @@ fn draw_sidebar(f: &mut Frame, b: &Browser, top: u16, bottom: u16) {
         );
     }
     if bottom - top >= 18 {
-        put(f, 3, top + 7, 19, "连接与管理", strong(DIM));
+        put(f, 3, top + 7, 19, tr("连接与管理"), strong(DIM));
         for (i, s) in [
-            "c   登录 NAS",
-            "s   切换空间",
-            "a   活动记录",
-            "l   缓存上限",
-            "n   通知与更新",
+            tr("c   登录 NAS"),
+            tr("s   切换空间"),
+            tr("a   活动记录"),
+            tr("l   缓存上限"),
+            tr("n   通知与更新"),
         ]
         .iter()
         .enumerate()
@@ -481,9 +483,12 @@ fn draw_sidebar(f: &mut Frame, b: &Browser, top: u16, bottom: u16) {
         }
     }
     let stats = &b.state["stats"];
-    let (used, limit) = (num(&stats["used"]), num(&stats["limit"]));
+    let (used, limit) = (
+        stats["total"].as_u64().unwrap_or(num(&stats["used"])),
+        num(&stats["limit"]),
+    );
     let fill = (used as f64 / limit.max(1) as f64 * 20.0).ceil().min(20.0) as usize;
-    put(f, 3, bottom - 4, 20, "当前空间 / 总上限", fg(DIM));
+    put(f, 3, bottom - 4, 20, tr("总缓存 / 上限"), fg(DIM));
     line(
         f,
         3,
@@ -507,7 +512,7 @@ fn draw_sidebar(f: &mut Frame, b: &Browser, top: u16, bottom: u16) {
         3,
         bottom - 1,
         21,
-        &format!("已固定 {}", bytes(num(&stats["pinned"]))),
+        &trf!("当前空间 {}", bytes(num(&stats["used"]))),
         fg(DIM),
     );
     let untracked = num(&stats["untracked"]);
@@ -517,7 +522,7 @@ fn draw_sidebar(f: &mut Frame, b: &Browser, top: u16, bottom: u16) {
             3,
             bottom,
             22,
-            &format!("未登记 {} 已保留", bytes(untracked)),
+            &trf!("未登记 {} 已保留", bytes(untracked)),
             fg(AMBER),
         );
     }
@@ -549,6 +554,8 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
     let w = (area.width - 2).min(if article { 100 } else { 68 });
     let desired = match dialog {
         Dialog::Article { .. } | Dialog::Tasks { .. } => area.height.saturating_sub(2),
+        Dialog::Enroll { spaces, .. } => spaces.len().min(20) as u16 + 7,
+        Dialog::Links(_) => rows(&b.state["links"]).len().min(20) as u16 + 7,
         Dialog::Choose(_) => rows(&b.state["spaces"]).len().min(20) as u16 + 6,
         Dialog::Notifications(_) => 15,
         Dialog::Confirm(..) => 11,
@@ -580,17 +587,17 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
     match dialog {
         Dialog::Notifications(flags) => {
             let info = &b.state["update"];
-            let title = format!("通知与更新   {}", text(&info["current"]));
+            let title = trf!("通知与更新   {}", text(&info["current"]));
             put(f, x, y, width, &title, strong(MINT));
             let big = h >= 13;
             let options = if width >= 46 {
                 [
-                    "任务暂停或新冲突时提醒",
-                    "合并上传、下载和移动数量",
-                    "每日检查 GitHub 正式版，仅提醒",
+                    tr("任务暂停或新冲突时提醒"),
+                    tr("合并上传、下载和移动数量"),
+                    tr("每日检查 GitHub 正式版，仅提醒"),
                 ]
             } else {
-                ["同步异常", "传输摘要", "每日查新"]
+                [tr("同步异常"), tr("传输摘要"), tr("每日查新")]
             };
             for (i, name) in options.into_iter().enumerate() {
                 let enabled = flags[i];
@@ -635,15 +642,15 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 );
             }
             let tools = if width >= 36 {
-                "t 测试通知   u 手动检查更新"
+                tr("t 测试通知   u 手动检查更新")
             } else {
-                "t 测试  u 查新"
+                tr("t 测试  u 查新")
             };
             put(f, x, base - 1, width, tools, fg(INK));
             let keys = if width >= 40 {
-                "1–3 切换开关   Enter 保存   Esc 取消"
+                tr("1–3 切换开关   Enter 保存   Esc 取消")
             } else {
-                "Enter保存 Esc取消"
+                tr("Enter保存 Esc取消")
             };
             put(f, x, base, width, keys, fg(DIM));
         }
@@ -675,7 +682,7 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                     } else {
                         strong(SKY)
                     }
-                } else if title == "快捷键" && !l.contains("  ") {
+                } else if title == tr("快捷键") && !l.contains("  ") {
                     strong(SKY)
                 } else {
                     fg(INK)
@@ -684,21 +691,21 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
             }
             let info = match review {
                 Some(plan) if !plan.moves.is_empty() && width < 44 => {
-                    "←→选 空格勾 y执行".to_owned()
+                    tr("←→选 空格勾 y执行").to_owned()
                 }
                 Some(plan) if !plan.moves.is_empty() && plan.task => {
-                    "←→ 切换   空格 勾选   y 确认并继续   Esc 取消".to_owned()
+                    tr("←→ 切换   空格 勾选   y 确认并继续   Esc 取消").to_owned()
                 }
                 Some(plan) if !plan.moves.is_empty() => {
-                    "←→ 切换   空格 勾选   y 执行   t 自动   Esc 取消".to_owned()
+                    tr("←→ 切换   空格 勾选   y 执行   t 自动   Esc 取消").to_owned()
                 }
-                Some(plan) if plan.task => "y 确认并继续自动同步   Esc 取消".to_owned(),
+                Some(plan) if plan.task => tr("y 确认并继续自动同步   Esc 取消").to_owned(),
                 Some(plan) if plan.sync && width >= 40 => {
-                    "y 执行一次   t 自动同步   Esc 取消   ↑↓ 滚动".to_string()
+                    tr("y 执行一次   t 自动同步   Esc 取消   ↑↓ 滚动").to_string()
                 }
-                Some(plan) if plan.sync => "y执行 t自动 Esc取消".to_string(),
-                Some(_) => "y 确认上传  Esc 取消".to_string(),
-                None => format!(
+                Some(plan) if plan.sync => tr("y执行 t自动 Esc取消").to_string(),
+                Some(_) => tr("y 确认上传  Esc 取消").to_string(),
+                None => trf!(
                     "↑↓ 滚动   Esc 返回    {} / {}",
                     (*scroll + cap).min(lines.len()),
                     lines.len()
@@ -716,16 +723,21 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
         Dialog::Tasks { id, scroll } => {
             let tasks = rows(&b.state["tasks"]);
             let Some(index) = tasks.iter().position(|t| t["id"] == *id) else {
-                put(f, x, y, width, "任务已结束，Esc 返回", fg(DIM));
+                put(f, x, y, width, tr("任务已结束，Esc 返回"), fg(DIM));
                 return;
             };
             let task = &tasks[index];
             let mode = if yes(&b.state["background"]) {
-                "后台"
+                tr("后台")
             } else {
-                "前台"
+                tr("前台")
             };
-            let title = format!("同步任务  {}/{}   {mode}", index + 1, tasks.len());
+            let title = trf!(
+                "同步任务  {}/{}   {mode}",
+                index + 1,
+                tasks.len(),
+                mode = mode
+            );
             let warning = !yes(&task["active"]) || num(&task["conflicts"]) > 0;
             put(
                 f,
@@ -752,14 +764,118 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 );
             }
             let info = if width >= 52 {
-                "←→ 切换   ↑↓ 滚动   r 核对   x 停止或移除   Esc 返回"
+                tr("←→ 切换   ↑↓ 滚动   r 核对   x 停止或移除   Esc 返回")
             } else {
-                "←→切换 r核对 x移除"
+                tr("←→切换 r核对 x移除")
             };
             put(f, x, base, width, info, fg(DIM));
         }
+        Dialog::Enroll {
+            spaces,
+            index,
+            write,
+        } => {
+            let header = if *write {
+                tr("选择空间 · 允许上传和双向同步")
+            } else {
+                tr("选择空间 · 只读")
+            };
+            put(f, x, y, width, header, strong(MINT));
+            put(f, x, y + 1, width, &b.message, fg(DIM));
+            let start = (*index + 1).saturating_sub(cap);
+            for (i, s) in spaces.iter().skip(start).take(cap).enumerate() {
+                let label = format!(
+                    "{}  {} · {} · {}",
+                    if yes(&s["selected"]) { "[x]" } else { "[ ]" },
+                    clean(text(&s["name"])),
+                    if yes(&s["personal"]) {
+                        tr("个人空间")
+                    } else {
+                        tr("团队文件夹")
+                    },
+                    if yes(&s["writable"]) {
+                        tr("可读写")
+                    } else {
+                        tr("只读")
+                    }
+                );
+                let cy = y + 2 + i as u16;
+                if i + start == *index {
+                    paint(f, Rect::new(x, cy, width, 1), ACTIVE);
+                }
+                put(
+                    f,
+                    x,
+                    cy,
+                    width,
+                    &label,
+                    if start + i == *index {
+                        strong(MINT)
+                    } else {
+                        fg(INK)
+                    },
+                );
+            }
+            put(
+                f,
+                x,
+                base,
+                width,
+                tr("空格 勾选   w 允许写入   ↵ 进入   Esc 取消"),
+                fg(DIM),
+            );
+        }
+        Dialog::Links(index) => {
+            put(f, x, y, width, tr("挂载目录映射"), strong(MINT));
+            let start = (*index + 1).saturating_sub(cap);
+            for (i, l) in rows(&b.state["links"])
+                .iter()
+                .skip(start)
+                .take(cap)
+                .enumerate()
+            {
+                let name = rows(&b.state["spaces"])
+                    .iter()
+                    .find(|s| s["id"] == l["space"])
+                    .map_or("?", |s| text(&s["name"]));
+                let label = format!(
+                    "{}    ←    {}  {}",
+                    clean(text(&l["name"])),
+                    clean(name),
+                    clean(text(&l["path"]))
+                );
+                let cy = y + 2 + i as u16;
+                if i + start == *index {
+                    paint(f, Rect::new(x, cy, width, 1), ACTIVE);
+                }
+                put(
+                    f,
+                    x,
+                    cy,
+                    width,
+                    &label,
+                    if start + i == *index {
+                        strong(MINT)
+                    } else {
+                        fg(INK)
+                    },
+                );
+            }
+            put(
+                f,
+                x,
+                base,
+                width,
+                if yes(&b.state["mounted"]) {
+                    tr("请先卸载目录再修改映射")
+                } else {
+                    tr("a 添加当前目录   ↵ 编辑   x 移除   Esc 返回")
+                },
+                fg(DIM),
+            );
+        }
         Dialog::Choose(index) => {
-            put(f, x, y, width, "选择空间", strong(MINT));
+            put(f, x, y, width, tr("选择空间"), strong(MINT));
             let start = (*index + 1).saturating_sub(cap);
             for (i, s) in rows(&b.state["spaces"])
                 .iter()
@@ -789,10 +905,10 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                     if active { strong(MINT) } else { fg(INK) },
                 );
             }
-            put(f, x, base, width, "↑↓ 选择  ↵ 切换  Esc 返回", fg(DIM));
+            put(f, x, base, width, tr("↑↓ 选择  ↵ 切换  Esc 返回"), fg(DIM));
         }
         Dialog::Confirm(msg, _) => {
-            put(f, x, y, width, "确认操作", strong(AMBER));
+            put(f, x, y, width, tr("确认操作"), strong(AMBER));
             for (i, l) in wrapped(msg, width).iter().take(cap).enumerate() {
                 put(f, x, y + 2 + i as u16, width, l, fg(INK));
             }
@@ -801,26 +917,40 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 x,
                 base,
                 width,
-                [hint("y", "确认"), hint("Esc", "取消")].concat(),
+                [hint("y", tr("确认")), hint("Esc", tr("取消"))].concat(),
             );
         }
         Dialog::Form(form) => {
             let (title, desc) = match form.purpose {
+                Purpose::Channels => (
+                    tr("共享连接数"),
+                    tr("范围 3–16，预留两个连接用于目录查询。下次连接生效。"),
+                ),
+                Purpose::Link(_) => (
+                    tr("挂载目录映射"),
+                    tr("输入当前空间的绝对目录和唯一的本地目录名。"),
+                ),
                 Purpose::Login => (
-                    "连接 Synology Drive",
-                    "直连主机，动态码与 TLS 域名可选。密码与动态码不会保存。",
+                    tr("连接 Synology Drive"),
+                    tr("直连主机，动态码与 TLS 域名可选。密码与动态码不会保存。"),
                 ),
                 Purpose::Sync => (
-                    "双向同步当前目录",
-                    "输入本地目录绝对路径。先比较两端，确认后才同步。",
+                    tr("双向同步当前目录"),
+                    tr("输入本地目录绝对路径。先比较两端，确认后才同步。"),
                 ),
                 Purpose::Upload => (
-                    "上传到当前目录",
-                    "输入本地文件绝对路径。先检查同名文件，确认后才上传。",
+                    tr("上传到当前目录"),
+                    tr("输入本地文件绝对路径。先检查同名文件，确认后才上传。"),
                 ),
-                Purpose::Limit => ("缓存总上限", "所有空间共用上限。已固定的文件不会自动清理。"),
-                Purpose::Export => ("另存副本", "填写新文件的绝对路径。已有文件不会被覆盖。"),
-                Purpose::Filter => ("筛选当前列表", "输入文件名的一部分，按 Esc 取消。"),
+                Purpose::Limit => (
+                    tr("缓存总上限"),
+                    tr("所有空间共用上限。已固定的文件不会自动清理。"),
+                ),
+                Purpose::Export => (
+                    tr("另存副本"),
+                    tr("填写新文件的绝对路径。已有文件不会被覆盖。"),
+                ),
+                Purpose::Filter => (tr("筛选当前列表"), tr("输入文件名的一部分，按 Esc 取消。")),
             };
             put(f, x, y, width, title, strong(MINT));
             if h >= 10 {
@@ -889,11 +1019,11 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 put(f, x, base - 1, width, &b.message, fg(AMBER));
             }
             let enter = if transfer {
-                "预览计划"
+                tr("预览计划")
             } else if form.active + 1 == form.fields.len() {
-                "提交"
+                tr("提交")
             } else {
-                "下一项"
+                tr("下一项")
             };
             line(
                 f,
@@ -902,9 +1032,9 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 width,
                 [
                     hint("↵", enter),
-                    hint("Esc", "取消"),
-                    hint("Tab", "切换"),
-                    hint("Ctrl U", "清空"),
+                    hint("Esc", tr("取消")),
+                    hint("Tab", tr("切换")),
+                    hint("Ctrl U", tr("清空")),
                 ]
                 .concat(),
             );

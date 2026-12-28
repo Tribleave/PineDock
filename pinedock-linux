@@ -3,6 +3,7 @@
 set -euo pipefail
 umask 077
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+source "$here/packaging/language.sh"
 bin="$here/bin"
 mode=auto
 service=0
@@ -10,12 +11,13 @@ args=()
 while (($#)); do
   case "$1" in
     --gui|--tui)
-      [[ $mode == auto ]] || { echo "请选择一种界面。" >&2; exit 2; }
+      [[ $mode == auto ]] || { pinedock_message "请选择一种界面。" "Choose either --gui or --tui." >&2; exit 2; }
       mode=$1 ;;
     --help|-h)
-      printf '%s\n' 'PineDock · Synology Drive Linux 客户端' \
-        'pinedock-linux [--gui | --tui] [--demo] [--mountpoint /绝对路径]' \
-        'pinedock-linux --daemon [--mountpoint /绝对路径]' \
+      pinedock_message 'PineDock · Synology Drive Linux 客户端' 'PineDock · Synology Drive client for Linux'
+      printf '%s\n' \
+        'pinedock-linux [--gui | --tui] [--demo] [--mountpoint /absolute/path]' \
+        'pinedock-linux --daemon [--mountpoint /absolute/path]' \
         'pinedock-linux --status | --stop-daemon' \
         'pinedock-linux --doctor | --version'
       exit 0 ;;
@@ -23,14 +25,15 @@ while (($#)); do
       service=1
       args+=("$1");;
     --doctor)
-      echo "PineDock 0.6.1 · $(uname -m) · $(getconf GNU_LIBC_VERSION || true)"
+      echo "PineDock 0.7.0 · $(uname -m) · $(getconf GNU_LIBC_VERSION || true)"
       for name in desktop tui; do
         if [[ -x "$bin/pinedock-$name" ]] && "$bin/pinedock-$name" --version >/dev/null; then
-          echo "$name  组件就绪"
-        else echo "$name  未构建或系统库不全"; fi
+          pinedock_message "$name  组件就绪" "$name  ready"
+        else pinedock_message "$name  未构建或系统库不全" "$name  missing executable or runtime libraries"; fi
       done
-      [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || echo "未检测到图形会话，可使用 --tui"
-      printf '桌面会话  %s · %s\n' "${XDG_CURRENT_DESKTOP:-未知}" "${XDG_SESSION_TYPE:-未知}"
+      [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] || pinedock_message "未检测到图形会话，可使用 --tui" "No graphical session detected. Try --tui."
+      unknown=$(pinedock_message 未知 unknown)
+      printf '%s  %s · %s\n' "$(pinedock_message 桌面会话 Session)" "${XDG_CURRENT_DESKTOP:-$unknown}" "${XDG_SESSION_TYPE:-$unknown}"
       # Probe only the existing owner. A diagnostic must not auto-start a
       # second notification daemon while the desktop shell is loading.
       if command -v gdbus >/dev/null && command -v timeout >/dev/null; then
@@ -41,22 +44,24 @@ while (($#)); do
           info=$(timeout 3 gdbus call --session --timeout 2 --dest "${BASH_REMATCH[1]}" \
             --object-path /org/freedesktop/Notifications \
             --method org.freedesktop.Notifications.GetServerInformation 2>/dev/null || true)
-          printf '桌面通知  %s\n' "${info:-已有服务，可在偏好设置中测试}"
-        else echo '当前未发现运行中的桌面通知服务，可在图形会话内测试。'; fi
-      elif command -v notify-send >/dev/null; then echo '桌面通知  可通过 notify-send 发送'
-      else echo '桌面通知需要 gdbus 或 notify-send，仍可查看客户端内的任务。'; fi
-      command -v curl >/dev/null || echo '在线检查版本需要 curl，同步功能不受影响。'
-      if [[ -c /dev/fuse && -w /dev/fuse ]] && command -v fusermount3 >/dev/null && compgen -G "$bin/pinedock-fuse*.so" >/dev/null; then
-        echo '已找到 FUSE 设备、辅助程序与桥接库，权限以实际挂载为准。'
-      else echo '未找到可用的 FUSE 设备、辅助程序或桥接库，仍可在客户端内浏览文件。'; fi
+          printf '%s  %s\n' "$(pinedock_message 桌面通知 Notifications)" "${info:-$(pinedock_message '已有服务，可在偏好设置中测试' 'Available. Test in Preferences.')}"
+        else pinedock_message "当前未发现运行中的桌面通知服务，可在图形会话内测试。" "No notification service detected. Test in a graphical session."; fi
+      elif command -v notify-send >/dev/null; then pinedock_message "桌面通知  可通过 notify-send 发送" "Notifications  available via notify-send"
+      else pinedock_message "桌面通知需要 gdbus 或 notify-send，仍可查看客户端内的任务。" "Install gdbus or notify-send for notifications. In-app tasks are still available."; fi
+      command -v curl >/dev/null || pinedock_message "在线检查版本需要 curl，同步功能不受影响。" "Update checks need curl. Sync is still available."
+      if [[ -c /dev/fuse ]] && grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status && grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status; then
+        pinedock_message "当前启动环境限制 FUSE 挂载（NoNewPrivs），可在应用内读取或从桌面启动。" "This session restricts FUSE mounts (NoNewPrivs). Browse in the app or launch from your desktop."
+      elif [[ -c /dev/fuse && -w /dev/fuse ]] && command -v fusermount3 >/dev/null && compgen -G "$bin/pinedock-fuse*.so" >/dev/null; then
+        pinedock_message "已找到 FUSE 设备、辅助程序与桥接库，权限以实际挂载为准。" "FUSE device, helper and bridge found. Mount permissions may vary."
+      else pinedock_message "未找到可用的 FUSE 设备、辅助程序或桥接库，仍可在客户端内浏览文件。" "FUSE device, helper or bridge missing. In-app browsing is still available."; fi
       exit 0 ;;
-    --version|-V) echo 'PineDock 0.6.1'; exit 0 ;;
+    --version|-V) echo 'PineDock 0.7.0'; exit 0 ;;
     *) args+=("$1");;
   esac
   shift
 done
 if ((service)); then
-  [[ $mode != --gui ]] || { echo "请单独使用服务命令。" >&2; exit 2; }
+  [[ $mode != --gui ]] || { pinedock_message "请单独使用服务命令。" "Run service commands separately." >&2; exit 2; }
   mode=--tui
 fi
 if [[ $mode == auto ]]; then
@@ -66,5 +71,5 @@ if [[ $mode == auto ]]; then
 fi
 target=pinedock-desktop
 if [[ $mode == --tui ]]; then target=pinedock-tui; fi
-if [[ ! -x "$bin/$target" ]]; then echo "缺少 $target，请使用二进制发行包或先执行 make。" >&2; exit 1; fi
+if [[ ! -x "$bin/$target" ]]; then pinedock_message "缺少 $target，请使用二进制发行包或先执行 make。" "Missing $target. Use a binary release or build with make." >&2; exit 1; fi
 exec "$bin/$target" "${args[@]}"

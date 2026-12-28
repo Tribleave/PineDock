@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The desktop owns all local path selectors and sends commands to one worker.
 //! The renderer can request a plan but cannot supply a local source or destination.
+use pinedock_core::i18n::tr;
 use pinedock_core::service;
 use serde_json::{Value, json};
 use std::{
@@ -19,7 +20,7 @@ struct Client(Sender<Job>);
 fn local_path(path: &Path) -> Result<&str, String> {
     path.to_str()
         .filter(|_| path.is_absolute())
-        .ok_or_else(|| "请选择名称为 UTF-8 的本地绝对路径。".into())
+        .ok_or_else(|| tr("请选择名称为 UTF-8 的本地绝对路径。").into())
 }
 
 // Whitelist the arguments again at the IPC boundary, including when the
@@ -27,23 +28,23 @@ fn local_path(path: &Path) -> Result<&str, String> {
 fn transfer_args(action: &str, kw: &Value, picked: Option<&Path>) -> Response {
     match action {
         "upload_plan" | "sync_plan" => {
-            let remote = kw["path"].as_str().ok_or("缺少远端目录。")?;
-            let local = local_path(picked.ok_or("没有选择本地文件或目录。")?)?;
+            let remote = kw["path"].as_str().ok_or(tr("缺少远端目录。"))?;
+            let local = local_path(picked.ok_or(tr("没有选择本地文件或目录。"))?)?;
             Ok(json!({"path":remote,"local":local}))
         }
         "sync_apply" => {
             let id = kw["id"]
                 .as_str()
                 .filter(|v| !v.is_empty())
-                .ok_or("缺少传输计划。")?;
-            let auto = kw["auto"].as_bool().ok_or("缺少自动同步选项。")?;
+                .ok_or(tr("缺少传输计划。"))?;
+            let auto = kw["auto"].as_bool().ok_or(tr("缺少自动同步选项。"))?;
             let mut args = json!({"id":id,"auto":auto});
             if let Some(reviews) = kw.get("reviews") {
-                let indices = reviews.as_array().ok_or("核对项目无效。")?;
+                let indices = reviews.as_array().ok_or(tr("核对项目无效。"))?;
                 if indices.len() > 100
                     || indices.iter().any(|v| v.as_u64().is_none_or(|n| n >= 100))
                 {
-                    return Err("核对项目无效。".into());
+                    return Err(tr("核对项目无效。").into());
                 }
                 args["reviews"] = reviews.clone();
             }
@@ -52,24 +53,24 @@ fn transfer_args(action: &str, kw: &Value, picked: Option<&Path>) -> Response {
         "sync_review" | "sync_stop" => match kw.get("id") {
             None if action == "sync_stop" => Ok(json!({})),
             Some(Value::String(id)) if !id.is_empty() => Ok(json!({"id":id})),
-            _ => Err("同步任务编号无效。".into()),
+            _ => Err(tr("同步任务编号无效。").into()),
         },
         "sync_status" | "sync_tick" => Ok(json!({})),
-        _ => Err("不支持此操作".into()),
+        _ => Err(tr("不支持此操作").into()),
     }
 }
 
 #[tauri::command]
 async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Response {
     if !kw.is_object() {
-        return Err("请求格式无效".into());
+        return Err(tr("请求格式无效").into());
     }
     let op = match action.as_str() {
         "open_releases" => {
             // The renderer cannot choose the destination, a local file or
             // command arguments. Only an explicit button opens a browser.
             if kw != json!({}) {
-                return Err("发布页参数无效。".into());
+                return Err(tr("发布页参数无效。").into());
             }
             let mut child = Command::new("xdg-open")
                 .arg("https://github.com/Tribleave/PineDock/releases")
@@ -77,7 +78,7 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map_err(|_| "未能打开发布页，请检查 xdg-open。")?;
+                .map_err(|_| tr("未能打开发布页，请检查 xdg-open。"))?;
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
@@ -90,9 +91,9 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
                 .as_str()
                 .and_then(|s| Path::new(s).file_name())
                 .and_then(|s| s.to_str())
-                .ok_or("文件名无效")?;
+                .ok_or(tr("文件名无效"))?;
             let Some(dest) = rfd::AsyncFileDialog::new()
-                .set_title("另存副本 · 请使用新文件名")
+                .set_title(tr("另存副本 · 请使用新文件名"))
                 .set_file_name(file)
                 .save_file()
                 .await
@@ -106,12 +107,12 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             let dialog = rfd::AsyncFileDialog::new();
             let picked = if action == "upload_plan" {
                 dialog
-                    .set_title("选择要上传的文件 · 下一步预览")
+                    .set_title(tr("选择要上传的文件 · 下一步预览"))
                     .pick_file()
                     .await
             } else {
                 dialog
-                    .set_title("选择双向同步的本地文件夹 · 下一步预览")
+                    .set_title(tr("选择双向同步的本地文件夹 · 下一步预览"))
                     .pick_folder()
                     .await
             };
@@ -125,20 +126,22 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             kw = transfer_args(&action, &kw, None)?;
             &action
         }
-        "state" | "connect" | "space" | "demo" | "offline" | "list" | "cached" | "pin"
-        | "unpin" | "evict" | "preview" | "limit" | "release" | "mount" | "unmount" => &action,
-        _ => return Err("不支持的操作".into()),
+        "language" | "channels" | "links_save" | "drive_profiles" | "connection_check"
+        | "authorize" | "choose_spaces" | "cancel_login" | "state" | "space" | "demo"
+        | "offline" | "list" | "cached" | "pin" | "unpin" | "evict" | "preview" | "limit"
+        | "release" | "mount" | "unmount" => &action,
+        _ => return Err(tr("不支持的操作").into()),
     };
     let (tx, rx) = oneshot::channel();
     client
         .0
         .send(Job(op.into(), kw, tx))
-        .map_err(|_| "文件服务已关闭")?;
-    rx.await.map_err(|_| "文件服务未响应")?
+        .map_err(|_| tr("文件服务已关闭"))?;
+    rx.await.map_err(|_| tr("文件服务未响应"))?
 }
 
 fn run() -> Result<(), String> {
-    let home = PathBuf::from(env::var_os("HOME").ok_or("未设置 HOME")?);
+    let home = PathBuf::from(env::var_os("HOME").ok_or(tr("未设置 HOME"))?);
     let root = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|d| d.is_absolute())
@@ -153,9 +156,9 @@ fn run() -> Result<(), String> {
             Some("--demo") => demo = true,
             Some("--mountpoint") => {
                 custom_point = true;
-                point = PathBuf::from(args.next().ok_or("--mountpoint 需要目录")?);
+                point = PathBuf::from(args.next().ok_or(tr("--mountpoint 需要目录"))?);
                 if !point.is_absolute() {
-                    return Err("请使用绝对路径".into());
+                    return Err(tr("请使用绝对路径").into());
                 }
             }
             Some("--version" | "-V") => {
@@ -166,7 +169,7 @@ fn run() -> Result<(), String> {
                 println!("pinedock-desktop [--demo] [--mountpoint /path]");
                 return Ok(());
             }
-            _ => return Err("无法识别的参数，请运行 --help".into()),
+            _ => return Err(tr("无法识别的参数，请运行 --help").into()),
         }
     }
     let (tx, rx) = mpsc::channel::<Job>();
@@ -187,7 +190,7 @@ fn run() -> Result<(), String> {
             let _ = reply.send(app.call(&action, kw));
         }
     });
-    wait.recv().map_err(|_| "无法创建文件服务")??;
+    wait.recv().map_err(|_| tr("无法创建文件服务"))??;
     let app = tauri::Builder::default()
         .manage(Client(tx.clone()))
         .invoke_handler(tauri::generate_handler![perform])
@@ -206,6 +209,7 @@ fn run() -> Result<(), String> {
 }
 
 fn main() {
+    pinedock_core::i18n::apply(pinedock_core::i18n::system());
     if let Err(message) = run() {
         eprintln!("PineDock · {message}");
         if env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some() {

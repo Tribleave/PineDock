@@ -1,19 +1,20 @@
 <script setup lang="ts">
+import { t, locale } from './i18n';
 import { ArrowRight, Folder, ArchiveRestore, MoveRight, Cloud, HardDrive } from '@lucide/vue';
 import type { ReviewedMove } from './transfers';
 
 defineProps<{ entries: ReviewedMove[]; completed?: boolean; disabled?: boolean }>();
 const selected = defineModel<number[]>({ default: () => [] });
 const labels = {
-  rename_local: '本机改名或移动',
-  rename_remote: 'NAS 改名或移动',
-  recycle_local: '回收本机原件',
-  recycle_remote: '回收 NAS 原件',
+  rename_local: t('本机改名或移动'),
+  rename_remote: t('NAS 改名或移动'),
+  recycle_local: t('回收本机原件'),
+  recycle_remote: t('回收 NAS 原件'),
 };
 </script>
 
 <template>
-  <div class="moves" :aria-label="completed ? '已移动项目' : '选择要确认的变更'">
+  <div class="moves" :aria-label="completed ? t('已移动项目') : t('选择要确认的变更')">
     <component
       :is="completed ? 'div' : 'label'"
       v-for="(entry, i) in entries"
@@ -28,7 +29,7 @@ const labels = {
       <span class="operation">
         <component :is="entry.action.endsWith('remote') ? Cloud : HardDrive" />
         {{ labels[entry.action] }}
-        <small v-if="entry.directory"><Folder />含目录共 {{ entry.count }} 项</small>
+        <small v-if="entry.directory"><Folder />{{ t('含目录共 {0} 项', entry.count) }}</small>
       </span>
       <span class="move-path">
         <bdi>{{ entry.path }}</bdi>

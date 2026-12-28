@@ -367,7 +367,7 @@ def exercise(conn, peer, directory, initial):
     def apply(p, **options):
         return call("sync_apply", id=p["id"], auto=False, **options)
 
-    login = dict(host="127.0.0.1", username="fixture", password="synthetic-only",
+    login = dict(host="127.0.0.1", username="fixture", password="synthetic-only", readOnly=False,
                  server_name="localhost", port=peer.server_address[1])
     exchange(conn, ["connect", dict(login, server_name="wrong.invalid")], error=True)
     call("connect", **login)
@@ -518,7 +518,7 @@ def exercise_tree(conn, peer, directory, _initial):
             assert (directory / parent / name).read_bytes() == node.data
 
     conn.settimeout(240)
-    call("connect", host="127.0.0.1", username="fixture", password="synthetic-only",
+    call("connect", host="127.0.0.1", username="fixture", password="synthetic-only", readOnly=False,
          server_name="localhost", port=peer.server_address[1])
     p = plan()
     assert p["download"] == TREE_SIZE + 1 and p["upload"] == p["conflicts"] == 0

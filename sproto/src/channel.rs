@@ -136,6 +136,7 @@ impl Channel {
         tls_server_name: Option<&str>,
         tls: TlsMode,
         tls_config: Option<&Arc<rustls::ClientConfig>>,
+        expected_signature: Option<&[u8]>,
     ) -> Result<Self> {
         tracing::debug!(?tls, "tcp connect");
         let tcp = tokio::time::timeout(Duration::from_secs(12), TcpStream::connect((host, port)))
@@ -187,6 +188,23 @@ impl Channel {
                 )
                 .await
                 .map_err(|_| Error::Timeout("TLS handshake"))??;
+                // An imported connection can require the same public certificate
+                // as a previous, independent client. This check is additional to
+                // normal WebPKI verification and applies to every pooled channel.
+                if let Some(signature) = expected_signature {
+                    use x509_cert::{Certificate, der::Decode};
+                    let leaf = tls_stream
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .ok_or(Error::IdentityChanged)?;
+                    let certificate =
+                        Certificate::from_der(leaf.as_ref()).map_err(|_| Error::IdentityChanged)?;
+                    if signature.is_empty() || certificate.signature.as_bytes() != Some(signature) {
+                        return Err(Error::IdentityChanged);
+                    }
+                }
                 let completed = Instant::now();
                 let gap = first_frame_gap(
                     std::env::var("DRIVE_NATIVE_TLS_FIRST_FRAME_MS")

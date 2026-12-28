@@ -130,7 +130,9 @@ fn seed(app: &App, path: &str, count: usize) {
         })
         .collect();
     engine.cache.remember(&scope, path, nodes).unwrap();
-    engine.fresh.insert(path.to_owned(), Instant::now());
+    engine
+        .fresh
+        .insert(format!("{scope}{path}"), Instant::now());
 }
 unsafe extern "C" fn no_mount(_: *const c_char, _: Context) -> Handle {
     std::ptr::null_mut()

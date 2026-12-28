@@ -963,6 +963,9 @@ code {
 .dialog.preferences-dialog {
   width: min(480px, 94vw);
 }
+.dialog.mapping-dialog {
+  width: min(650px, 92vw);
+}
 .dialog.wide {
   width: min(760px, 92vw);
 }

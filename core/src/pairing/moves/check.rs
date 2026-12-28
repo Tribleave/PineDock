@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use super::*;
+use crate::i18n::tr;
 
 const EXTRA: &str = "目录含有未核对的文件、隐藏项目或链接，已停止移动。";
 const UNCERTAIN: &str = "移动结果未确认，已冻结新旧路径。请重新核对两端，不会自动重发。";
@@ -33,7 +34,7 @@ impl Plan {
                     return Err(CHANGED.into());
                 }
                 let Member::Entry(n) = member else {
-                    return Err(EXTRA.into());
+                    return Err(tr(EXTRA).into());
                 };
                 found = Some(n);
             }
@@ -62,11 +63,11 @@ impl Plan {
             let absolute = join(&self.pair.path, &dir);
             for member in remote.members(&absolute)? {
                 let Member::Entry(n) = member else {
-                    return Err(EXTRA.into());
+                    return Err(tr(EXTRA).into());
                 };
                 leaf(&n.name)?;
                 if hidden(&n.name) {
-                    return Err(EXTRA.into());
+                    return Err(tr(EXTRA).into());
                 }
                 let p = relative(&dir, &n.name);
                 if p.split('/').count() > MAX_DEPTH + 1 {
@@ -144,7 +145,7 @@ impl Plan {
             .transpose()?
             .unwrap_or_default();
         if cloud.is_some() && live.len() != c.count {
-            return Err(EXTRA.into());
+            return Err(tr(EXTRA).into());
         }
 
         let mut members: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
@@ -168,7 +169,7 @@ impl Plan {
                 if base.dir
                     && self.tree.members(&p)? != members.remove(path.as_str()).unwrap_or_default()
                 {
-                    return Err(EXTRA.into());
+                    return Err(tr(EXTRA).into());
                 }
             }
             if let Some(dir) = cloud {
@@ -191,7 +192,7 @@ impl Plan {
                     if remote.get(&join(&self.pair.path, &p), n, &staged)? != base.hash
                         || disk::digest(&staged, None)?.hash() != Some(&base.hash)
                     {
-                        return Err("移动时文件内容已改变，保留两端原件。".into());
+                        return Err(tr("移动时文件内容已改变，保留两端原件。").into());
                     }
                 }
                 if after && !c.action.recycle() {
@@ -225,7 +226,7 @@ impl Plan {
                 || n.dir != current.dir
                 || n.version == current.version
             {
-                return Err(UNCERTAIN.into());
+                return Err(tr(UNCERTAIN).into());
             }
         } else {
             self.tree

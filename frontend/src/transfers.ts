@@ -1,9 +1,10 @@
+import { t } from './i18n';
 // SPDX-License-Identifier: MIT
 import { computed, onScopeDispose, ref, watch } from 'vue';
 import { command, type SyncStatus, type useDrive } from './drive';
 
 type Kind = 'upload' | 'sync';
-type Pair = { local: string; path: string };
+type Pair = { spaceName?: string; local: string; path: string };
 export type ReviewedMove = {
   path: string;
   to: string;
@@ -79,7 +80,7 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
         );
       });
       if (warnings.length && !modal.value && !drive.toast.value && !drive.error.value) {
-        notify('同步任务需要检查 · ' + warnings[0].path);
+        notify(t('同步任务需要检查 · ') + warnings[0].path);
       }
       s.tasks = result.tasks;
       s.background = result.background;
@@ -93,7 +94,7 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
         try {
           await drive.refreshAfterSync();
         } catch {
-          if (s === state.value && !busy.value) notify('目录刷新失败，请手动刷新');
+          if (s === state.value && !busy.value) notify(t('目录刷新失败，请手动刷新'));
         }
       }
     } catch {
@@ -103,7 +104,7 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     }
   }
   watch(
-    () => !!writable.value && active.value > 0,
+    () => !!state.value?.online && active.value > 0,
     (enabled) => {
       window.clearInterval(timer);
       stale.value = false;
@@ -117,7 +118,7 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
 
   function choose(kind: Kind) {
     if (!writable.value || place.value.section !== 'all' || busy.value) return;
-    return run(kind === 'sync' ? '正在对比本机与远端目录' : '正在检查文件和目标目录', async () => {
+    return run(kind === 'sync' ? t('正在对比本机与远端目录') : t('正在检查文件和目标目录'), async () => {
       const plan = await command<Plan | { cancelled: true }>(kind + '_plan', { path: place.value.path });
       if ('cancelled' in plan) return;
       panel.value = { kind, local: plan.local, path: plan.path, plan };
@@ -127,32 +128,39 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
 
   function review(id: string) {
     const task = tasks.value.find((t) => t.id === id);
-    if (!task || busy.value || !writable.value) return;
-    return run('正在重新核对两端的变更', async () => {
+    if (!task || busy.value || !state.value?.online) return;
+    return run(t('正在重新核对两端的变更'), async () => {
       const plan = await command<Plan>('sync_review', { id });
       if (plan.task !== id || plan.local !== task.local || plan.path !== task.path)
-        throw new Error('同步任务已变化，请刷新后重新核对。');
-      panel.value = { kind: 'sync', local: plan.local, path: plan.path, plan };
+        throw new Error(t('同步任务已变化，请刷新后重新核对。'));
+      panel.value = {
+        kind: 'sync',
+        spaceName: plan.spaceName || task.spaceName,
+        local: plan.local,
+        path: plan.path,
+        plan,
+      };
       dialog('transfer');
     });
   }
 
   function apply(auto: boolean, reviews: number[] = []) {
     const p = panel.value;
-    if (!p?.plan || !writable.value || modal.value !== 'transfer' || busy.value) return;
-    const { kind, path, local } = p;
+    if (!p?.plan || (!p.plan.task && !writable.value) || modal.value !== 'transfer' || busy.value)
+      return;
+    const { kind, path, local, spaceName } = p;
     const id = p.plan.id;
-    return run(kind === 'sync' ? '正在双向同步' : '正在上传并校验文件', async () => {
+    return run(kind === 'sync' ? t('正在双向同步') : t('正在上传并校验文件'), async () => {
       try {
         const result = await command<Outcome>('sync_apply', {
           id,
           auto: kind === 'sync' && auto,
           ...(reviews.length ? { reviews } : {}),
         });
-        panel.value = { kind, path, local, result };
+        panel.value = { kind, path, local, spaceName, result };
       } catch (e) {
         // The write could already have succeeded. Never resubmit a consumed plan.
-        panel.value = { kind, path, local, failure: String(e) };
+        panel.value = { kind, path, local, spaceName, failure: String(e) };
         await update();
         return;
       }
@@ -160,7 +168,7 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
         await load(place.value, true);
       } catch (e) {
         await update();
-        throw new Error('传输已结束，刷新目录失败。' + String(e));
+        throw new Error(t('传输已结束，刷新目录失败。') + String(e));
       }
     });
   }
@@ -169,11 +177,11 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     if (busy.value || !tasks.value.length) return;
     const selected = tasks.value.find((task) => task.id === id);
     if (id !== undefined && !selected) return;
-    return run('正在更新同步任务', async () => {
+    return run(t('正在更新同步任务'), async () => {
       await command('sync_stop', selected ? { id: selected.id } : {});
       await update();
       if (!tasks.value.length) dialog();
-      notify(selected && !selected.active ? '已移除任务记录' : '已停止同步，两端文件均已保留');
+      notify(selected && !selected.active ? t('已移除任务记录') : t('已停止同步，两端文件均已保留'));
     });
   }
 

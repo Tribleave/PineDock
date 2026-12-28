@@ -4,15 +4,15 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 source packaging/paths.sh
 for path in "$app" "${links[@]}"; do
-    [[ ! -e $path && ! -L $path ]] || die "目标已存在，未覆盖 $path。更新前请先卸载旧版本。"
+    [[ ! -e $path && ! -L $path ]] || die "目标已存在，未覆盖 $path。更新前请先卸载旧版本。" "Path already exists at $path. Uninstall the previous version before updating."
 done
 # Exec supports double quoting, but desktop launchers also interpret field codes.
 case "$launcher" in
-    *[$'\n\r\t"\\`$%=']*) die "主目录中含桌面启动器无法安全识别的字符，请直接运行程序。" ;;
+    *[$'\n\r\t"\\`$%=']*) die "主目录中含桌面启动器无法安全识别的字符，请直接运行程序。" "The desktop launcher cannot safely use this home path. Run the program directly." ;;
 esac
 for file in pinedock-linux bin/pinedock-desktop bin/pinedock-tui assets/pinedock.svg \
             packaging/pinedock.desktop LICENSE sproto/LICENSE sproto/LICENSE-drive-native; do
-    [[ -f $file && ! -L $file ]] || die "缺少 $file，请使用完整的发行包或先构建。"
+    [[ -f $file && ! -L $file ]] || die "缺少 $file，请使用完整的发行包或先构建。" "Missing $file. Download a complete release or build the project first."
 done
 mkdir -p -- "$local_base/lib"
 # Only this private staging directory is removed on failure.
@@ -27,7 +27,7 @@ for dir in notices licenses docs; do
     if [[ -d $dir ]]; then payload+=("$dir"); fi
 done
 cp -R --no-dereference --parents -- "${payload[@]}" "$tree/"
-[[ -z $(find "$tree" ! -type f ! -type d -print -quit) ]] || die "安装包内含符号链接或特殊文件，安装已取消。"
+[[ -z $(find "$tree" ! -type f ! -type d -print -quit) ]] || die "安装包内含符号链接或特殊文件，安装已取消。" "Installation stopped because the package contains symbolic links or special files."
 find "$tree" -depth -mindepth 1 -type d -empty -delete
 chmod 755 "$tree"/{pinedock-linux,bin/pinedock-desktop,bin/pinedock-tui,packaging/install.sh,packaging/uninstall.sh}
 while IFS= read -r line; do
@@ -39,18 +39,18 @@ while IFS= read -r line; do
 done < "$tree/packaging/pinedock.desktop" > "$tree/pinedock.desktop"
 (
     cd -- "$tree"
-    printf 'PineDock-0.6\0%s\0' "$data"
+    printf 'PineDock-0.7\0%s\0' "$data"
     find . -type f -print0 | xargs -0 -r sha256sum --zero --
 ) > "$stage/manifest"
 mv -- "$stage/manifest" "$tree/.pinedock-files"
 for link in "${links[@]}"; do mkdir -p -- "$(dirname -- "$link")"; done
 mv -T -n -- "$tree" "$app"
-[[ ! -e $tree ]] || die "安装目录已存在，未覆盖 $app。"
+[[ ! -e $tree ]] || die "安装目录已存在，未覆盖 $app。" "Installation directory already exists at $app."
 for i in "${!links[@]}"; do
     if ! ln -sT -- "${targets[i]}" "${links[i]}"; then
-        printf '创建启动入口失败，正在撤销安装。\n' >&2
+        pinedock_message '创建启动入口失败，正在撤销安装。' 'Could not create launcher. Rolling back installation.' >&2
         "$app/packaging/uninstall.sh"
         exit 1
     fi
 done
-printf '已安装 PineDock。可从应用菜单启动，或运行 "%s" --gui\n' "$launcher"
+pinedock_message "已安装 PineDock。可从应用菜单启动，或运行 \"$launcher\" --gui" "PineDock installed. Launch from the app menu or run \"$launcher\" --gui"

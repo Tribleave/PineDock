@@ -2,6 +2,7 @@
 //! Linux directory descriptors anchor all I/O below the folder the user chose.
 //! Symlinks, special files and entries on a different device are skipped.
 use super::*;
+use crate::i18n::tr;
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -63,7 +64,7 @@ pub(super) fn digest(path: &Path, mut copy: Option<&mut File>) -> Result<Local> 
     let mut file = local(no_links().open(path))?;
     let meta = local(file.metadata())?;
     if !meta.is_file() {
-        return Err("仅支持普通文件。".into());
+        return Err(tr("仅支持普通文件。").into());
     }
     let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
     let mut hash = Sha256::new();
@@ -107,7 +108,7 @@ fn rename_checked(a: &Path, b: &Path, flags: u32) -> Result<()> {
         )
     };
     if r != 0 {
-        return Err("本地文件系统不支持安全移动、目标已存在或文件已变化。已停止操作。".into());
+        return Err(tr("本地文件系统不支持安全移动、目标已存在或文件已变化。已停止操作。").into());
     }
     Ok(())
 }
@@ -219,7 +220,7 @@ pub(super) struct Tree {
 impl Tree {
     pub fn open(path: &Path) -> Result<Self> {
         if path.canonicalize().as_deref().ok() != Some(path) {
-            return Err("同步路径必须是真实目录，不能经过符号链接。".into());
+            return Err(tr("同步路径必须是真实目录，不能经过符号链接。").into());
         }
         let root = directory(path)?;
         let device = local(root.metadata())?.dev();
@@ -385,7 +386,7 @@ impl Tree {
                 let name = entry
                     .file_name()
                     .into_string()
-                    .map_err(|_| "发现非 UTF-8 文件名，请先改名。")?;
+                    .map_err(|_| tr("发现非 UTF-8 文件名，请先改名。"))?;
                 leaf(&name)?;
                 if hidden(&name) {
                     continue;
@@ -543,7 +544,7 @@ impl Tree {
         };
         let got = remote.get_update(path, node, &dest, basis)?;
         if got != base.hash || digest(&dest, None)?.hash() != Some(&base.hash) {
-            return Err("远端原件与上次同步不符，已取消上传。".into());
+            return Err(tr("远端原件与上次同步不符，已取消上传。").into());
         }
         let backup = local(no_links().open(&dest))?;
         local(backup.sync_all())?;
@@ -578,7 +579,7 @@ impl Tree {
         let got = remote.get_update(path, node, &staged, basis)?;
         let received = digest(&staged, None)?;
         if !matches!(&received,Local::File{hash,size,..} if *hash==got && *size==node.size as u64) {
-            return Err("下载校验失败，未更改本地文件。".into());
+            return Err(tr("下载校验失败，未更改本地文件。").into());
         }
         let ino = received.inode().ok_or(CHANGED)?;
         let file = local(no_links().open(&staged))?;
@@ -597,9 +598,10 @@ impl Tree {
             rename_checked(&prev, &target, libc::RENAME_EXCHANGE)?;
             local(prevdir.sync_all())?;
             if &digest(&prev, None)? != old {
-                return Err(
-                    "替换时本地文件发生变化，两份内容均已保留。请核对 .pinedock-history。".into(),
-                );
+                return Err(tr(
+                    "替换时本地文件发生变化，两份内容均已保留。请核对 .pinedock-history。",
+                )
+                .into());
             }
         } else {
             local(file.sync_all())?;

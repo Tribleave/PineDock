@@ -6,6 +6,7 @@ use super::{
     Result, Source, check_path, field, local,
     source::{Member, Node},
 };
+use crate::i18n::tr;
 use disk::{Local, ScanCache, Tree};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -39,7 +40,7 @@ const EXPIRED: &str = "预览已失效，请重新选择文件或同步目录。
 
 fn leaf(s: &str) -> Result<()> {
     if matches!(s, "" | "." | "..") || s.contains('/') || s.chars().any(char::is_control) {
-        return Err("名称无效，已停止。".into());
+        return Err(tr("名称无效，已停止。").into());
     }
     Ok(())
 }
@@ -67,7 +68,7 @@ fn join(root: &str, rel: &str) -> String {
 fn hash(input: &impl Serialize) -> Result<String> {
     Ok(format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(input).map_err(|_| "无法识别路径或文件信息。")?)
+        Sha256::digest(serde_json::to_vec(input).map_err(|_| tr("无法识别路径或文件信息。"))?)
     ))
 }
 
@@ -87,7 +88,7 @@ trait Remote {
         Ok(self.list(path)?.into_iter().map(Member::Entry).collect())
     }
     fn rename(&self, _target: RenameTarget<'_>) -> Result<Node> {
-        Err("当前连接不支持移动。".into())
+        Err(tr("当前连接不支持移动。").into())
     }
     fn get(&self, path: &str, node: &Node, dest: &Path) -> Result<String>;
     fn get_update(
@@ -113,7 +114,9 @@ trait Remote {
     fn mkdir(&self, path: &str, parent: Option<&str>) -> Result<Node>;
 }
 
+#[derive(Clone)]
 pub(super) struct Session {
+    pub name: String,
     pub source: Source,
     pub space: String,
     pub scope: String,
@@ -204,7 +207,7 @@ impl Pair {
             || local.file_name().is_none()
             || local.canonicalize().as_deref().ok() != Some(&local)
         {
-            return Err("请选择已存在的本机绝对路径，不能使用根目录或符号链接。".into());
+            return Err(tr("请选择已存在的本机绝对路径，不能使用根目录或符号链接。").into());
         }
         if [root, mount]
             .iter()
@@ -213,20 +216,20 @@ impl Pair {
                 .components()
                 .any(|s| s.as_os_str() == ".pinedock-history")
         {
-            return Err("不能使用 PineDock 的缓存、历史、挂载目录或其父目录。".into());
+            return Err(tr("不能使用 PineDock 的缓存、历史、挂载目录或其父目录。").into());
         }
         if single {
             if !local.is_file() {
-                return Err("请选择普通文件。".into());
+                return Err(tr("请选择普通文件。").into());
             }
             leaf(
                 local
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .ok_or("文件名无效。")?,
+                    .ok_or(tr("文件名无效。"))?,
             )?;
         } else if !local.is_dir() {
-            return Err("请选择本地目录。".into());
+            return Err(tr("请选择本地目录。").into());
         }
         let mut pair = Self {
             local,
@@ -248,12 +251,12 @@ fn anchor(remote: &impl Remote, path: &str) -> Result<String> {
     if path == "/" {
         return Ok("/".into());
     }
-    let (parent, name) = path.rsplit_once('/').ok_or(CHANGED)?;
+    let (parent, name) = path.rsplit_once('/').ok_or(tr(CHANGED))?;
     let rows = remote.list(if parent.is_empty() { "/" } else { parent })?;
     let mut matching = rows.iter().filter(|n| n.name == name);
-    let node = matching.next().ok_or(CHANGED)?;
+    let node = matching.next().ok_or(tr(CHANGED))?;
     if !node.dir || node.id.is_empty() || matching.next().is_some() {
-        return Err(CHANGED.into());
+        return Err(tr(CHANGED).into());
     }
     Ok(node.id.clone())
 }
@@ -264,7 +267,7 @@ fn scan_remote(
     region: &Region,
 ) -> Result<BTreeMap<String, Node>> {
     if anchor(remote, &pair.path)? != pair.remote_root {
-        return Err(CHANGED.into());
+        return Err(tr(CHANGED).into());
     }
     let mut out = BTreeMap::new();
     let mut pending = vec![(String::new(), 0)];
@@ -276,7 +279,7 @@ fn scan_remote(
             }
             leaf(&n.name)?;
             if n.id.is_empty() || n.version.is_empty() || n.size < 0 || !ids.insert(n.id.clone()) {
-                return Err("远端标识无效或重复，已停止。".into());
+                return Err(tr("远端标识无效或重复，已停止。").into());
             }
             let rel = relative(&prefix, &n.name);
             if !region.includes(&prefix, &rel) {
@@ -284,12 +287,12 @@ fn scan_remote(
             }
             if n.dir && !pair.single && region.descends(&rel) {
                 if depth >= MAX_DEPTH {
-                    return Err(TOO_DEEP.into());
+                    return Err(tr(TOO_DEEP).into());
                 }
                 pending.push((rel.clone(), depth + 1));
             }
             if out.insert(rel, n).is_some() {
-                return Err("远端存在重名项目，已停止。".into());
+                return Err(tr("远端存在重名项目，已停止。").into());
             }
         }
     }
@@ -343,7 +346,7 @@ impl Base {
     }
 }
 fn sql<T>(r: rusqlite::Result<T>) -> Result<T> {
-    r.map_err(|_| "无法读取或保存同步记录，请检查数据目录。".into())
+    r.map_err(|_| tr("无法读取或保存同步记录，请检查数据目录。").into())
 }
 struct Journal {
     db: Connection,
@@ -363,10 +366,10 @@ impl Journal {
     fn open(root: &Path, pair: &Pair, automatic: bool) -> Result<Self> {
         let path = root.join("pairs.sqlite3");
         if path.is_symlink() {
-            return Err("同步记录不能是符号链接。".into());
+            return Err(tr("同步记录不能是符号链接。").into());
         }
         if automatic && !path.is_file() {
-            return Err("同步记录丢失，已暂停。请核对两端后重新预览。".into());
+            return Err(tr("同步记录丢失，已暂停。请核对两端后重新预览。").into());
         }
         let db = sql(Connection::open(path))?;
         sql(db.execute_batch(
@@ -395,12 +398,12 @@ impl Journal {
             )
             .optional())?;
         if automatic && binding.is_none() {
-            return Err("同步配对记录丢失，已暂停。请核对两端后重新预览。".into());
+            return Err(tr("同步配对记录丢失，已暂停。请核对两端后重新预览。").into());
         }
         if let Some((device, remote)) = binding
             && (device != pair.device || remote != pair.remote_root)
         {
-            return Err("同步目录已被替换，请核实后选择新的本地目录。".into());
+            return Err(tr("同步目录已被替换，请核实后选择新的本地目录。").into());
         }
         Ok(Self { db, key })
     }
@@ -577,7 +580,7 @@ fn same_bytes(
     let staged = tmp.path().join("received");
     let got = remote.get(path, n, &staged)?;
     if disk::digest(&staged, None)?.hash() != Some(&got) {
-        return Err("下载校验未通过。".into());
+        return Err(tr("下载校验未通过。").into());
     }
     Ok(&got == hash)
 }
@@ -592,7 +595,7 @@ impl Plan {
     ) -> Result<Self> {
         let tree = Tree::open(pair.dir())?;
         if tree.identity()? != pair.device {
-            return Err(CHANGED.into());
+            return Err(tr(CHANGED).into());
         }
         let journal = if pair.single {
             None
@@ -687,29 +690,31 @@ impl Plan {
             let mut settled = None;
             let decision = match (here, there) {
                 (_, Some(_)) if self.pair.single => {
-                    Some((Conflict, "同名项目已存在，单文件上传不会覆盖"))
+                    Some((Conflict, tr("同名项目已存在，单文件上传不会覆盖")))
                 }
-                (Some(Local::Skip), _) => Some((Conflict, "跳过符号链接、特殊文件或其他文件系统")),
+                (Some(Local::Skip), _) => {
+                    Some((Conflict, tr("跳过符号链接、特殊文件或其他文件系统")))
+                }
                 (Some(_), None) | (None, Some(_)) if hold.is_some() => {
-                    Some((Conflict, "上次冲突或传输结果未确认，一端缺失，保留现状"))
+                    Some((Conflict, tr("上次冲突或传输结果未确认，一端缺失，保留现状")))
                 }
                 (Some(_), None) | (None, Some(_)) if base.is_some() => {
-                    Some((Conflict, "一端已移除，保留另一端"))
+                    Some((Conflict, tr("一端已移除，保留另一端")))
                 }
-                (Some(Local::Directory(_)), None) => Some((MkdirRemote, "本地新增目录")),
-                (Some(_), None) => Some((Upload, "本地新增文件")),
-                (None, Some(n)) if n.dir => Some((MkdirLocal, "远端新增目录")),
-                (None, Some(_)) => Some((Download, "远端新增文件")),
+                (Some(Local::Directory(_)), None) => Some((MkdirRemote, tr("本地新增目录"))),
+                (Some(_), None) => Some((Upload, tr("本地新增文件"))),
+                (None, Some(n)) if n.dir => Some((MkdirLocal, tr("远端新增目录"))),
+                (None, Some(_)) => Some((Download, tr("远端新增文件"))),
                 (Some(Local::Directory(ino)), Some(n)) if n.dir => {
                     let bound = Base::directory(n, *ino);
                     if base.is_some_and(|b| {
                         !b.dir || b.id != n.id || (!b.hash.is_empty() && b.hash != bound.hash)
                     }) {
-                        Some((Conflict, "本地或远端目录已被替换，跳过整棵子目录"))
+                        Some((Conflict, tr("本地或远端目录已被替换，跳过整棵子目录")))
                     } else if hold.is_some_and(|h| h.pending) {
-                        Some((Conflict, "上次建目录结果未确认，请手动核对目录身份"))
+                        Some((Conflict, tr("上次建目录结果未确认，请手动核对目录身份")))
                     } else if base.is_none() && hold.is_some() {
-                        Some((Conflict, "上次目录类型冲突，请核对后使用新的配对目录"))
+                        Some((Conflict, tr("上次目录类型冲突，请核对后使用新的配对目录")))
                     } else {
                         if base.is_none_or(|b| b.hash.is_empty() || b.inode.is_none())
                             || hold.is_some()
@@ -722,16 +727,16 @@ impl Plan {
                 (Some(file @ Local::File { hash, .. }), Some(n)) if !n.dir => {
                     let mut matched = false;
                     let choice = match base {
-                        Some(b) if b.dir => Some((Conflict, "上次同步时为目录")),
+                        Some(b) if b.dir => Some((Conflict, tr("上次同步时为目录"))),
                         Some(b) if b.id != n.id => {
-                            Some((Conflict, "远端同名文件已被替换，请核对文件身份"))
+                            Some((Conflict, tr("远端同名文件已被替换，请核对文件身份")))
                         }
                         _ if hold.is_some() => {
                             let h = &holds[rel];
                             if h.pending && h.signature != *hash {
-                                Some((Conflict, "上次上传结果未确认，本地内容又有变化"))
+                                Some((Conflict, tr("上次上传结果未确认，本地内容又有变化")))
                             } else if !h.pending && h.signature == signature(here, there)? {
-                                Some((Conflict, "两端内容仍不同，等待手动处理"))
+                                Some((Conflict, tr("两端内容仍不同，等待手动处理")))
                             } else if same_bytes(
                                 remote,
                                 root,
@@ -742,9 +747,9 @@ impl Plan {
                                 matched = true;
                                 None
                             } else if h.pending {
-                                Some((Conflict, "上次上传结果未确认，未重新发送"))
+                                Some((Conflict, tr("上次上传结果未确认，未重新发送")))
                             } else {
-                                Some((Conflict, "两端内容仍不同，等待手动处理"))
+                                Some((Conflict, tr("两端内容仍不同，等待手动处理")))
                             }
                         }
                         Some(b) if b.id == n.id && b.version == n.version => {
@@ -752,11 +757,11 @@ impl Plan {
                                 matched = b.inode != file.inode() || b.native != n.native;
                                 None
                             } else {
-                                Some((Upload, "仅本地内容有变化"))
+                                Some((Upload, tr("仅本地内容有变化")))
                             }
                         }
                         Some(b) if b.id == n.id && *hash == b.hash => {
-                            Some((Download, "仅远端版本有变化"))
+                            Some((Download, tr("仅远端版本有变化")))
                         }
                         _ => {
                             if same_bytes(remote, root, &join(&self.pair.path, rel), n, file)? {
@@ -766,9 +771,9 @@ impl Plan {
                                 Some((
                                     Conflict,
                                     if base.is_some() {
-                                        "两端都已修改或文件被替换"
+                                        tr("两端都已修改或文件被替换")
                                     } else {
-                                        "首次同名但内容不同"
+                                        tr("首次同名但内容不同")
                                     },
                                 ))
                             }
@@ -779,7 +784,7 @@ impl Plan {
                     }
                     choice
                 }
-                _ => Some((Conflict, "文件与目录类型不同")),
+                _ => Some((Conflict, tr("文件与目录类型不同"))),
             };
             if let Some((action, reason)) = decision {
                 if action == Conflict {
@@ -829,7 +834,7 @@ impl Plan {
         self.recheck_intents()?;
         let tree = Tree::open(self.pair.dir())?;
         if tree.identity()? != self.pair.device {
-            return Err(CHANGED.into());
+            return Err(tr(CHANGED).into());
         }
         let disk = tree.scan(self.pair.name(), cache)?;
         let cloud = scan_remote(remote, &self.pair, &Region::all())?;
@@ -838,14 +843,18 @@ impl Plan {
             None => BTreeMap::new(),
         };
         if hash(&(&self.pair, &disk, &cloud, &previous))? != self.fingerprint {
-            return Err(CHANGED.into());
+            return Err(tr(CHANGED).into());
         }
         Ok(())
     }
 
     fn parent_id(&self, rel: &str) -> Result<Option<&str>> {
         if let Some((prefix, _)) = rel.rsplit_once('/') {
-            let n = self.cloud.get(prefix).filter(|n| n.dir).ok_or(CHANGED)?;
+            let n = self
+                .cloud
+                .get(prefix)
+                .filter(|n| n.dir)
+                .ok_or(tr(CHANGED))?;
             Ok(Some(&n.id))
         } else if self.pair.path != "/" {
             Ok(Some(&self.pair.remote_root))
@@ -858,10 +867,10 @@ impl Plan {
         use Action::*;
         if let Some((prefix, _)) = rel.rsplit_once('/') {
             let Some(Local::Directory(expected)) = self.disk.get(prefix) else {
-                return Err(CHANGED.into());
+                return Err(tr(CHANGED).into());
             };
             if self.tree.directory_id(prefix)? != *expected {
-                return Err(CHANGED.into());
+                return Err(tr(CHANGED).into());
             }
         }
         let path = join(&self.pair.path, rel);
@@ -870,17 +879,17 @@ impl Plan {
         let had_both = here.is_some() && there.is_some();
         let mut baseline = match action {
             Upload => {
-                let file = here.ok_or(CHANGED)?;
+                let file = here.ok_or(tr(CHANGED))?;
                 let tmp = self.tree.snapshot(rel, file, work)?;
                 let basis = if let Some(n) = there {
-                    let prev = self.previous.get(rel).ok_or(CHANGED)?;
+                    let prev = self.previous.get(rel).ok_or(tr(CHANGED))?;
                     let old = self.tree.backup_remote(rel, prev, remote, &path, n)?;
                     prev.basis(old)
                 } else {
                     None
                 };
                 if let Some(j) = &self.journal {
-                    j.intent(rel, file.hash().ok_or(CHANGED)?)?;
+                    j.intent(rel, file.hash().ok_or(tr(CHANGED))?)?;
                 }
                 let n = remote.put(&path, there, tmp.path(), self.parent_id(rel)?, basis)?;
                 if n.dir
@@ -890,12 +899,12 @@ impl Plan {
                     || there.is_some_and(|old| old.id != n.id)
                     || n.size as u64 != local(tmp.as_file().metadata())?.len()
                 {
-                    return Err("远端写入结果未确认，已停止。请刷新后核对。".into());
+                    return Err(tr("远端写入结果未确认，已停止。请刷新后核对。").into());
                 }
-                Base::new(&n, file.hash().ok_or(CHANGED)?, file.inode())
+                Base::new(&n, file.hash().ok_or(tr(CHANGED))?, file.inode())
             }
             Download => {
-                let n = there.ok_or(CHANGED)?;
+                let n = there.ok_or(tr(CHANGED))?;
                 let (got, ino) =
                     self.tree
                         .receive(rel, here, remote, &path, n, self.previous.get(rel))?;
@@ -905,29 +914,29 @@ impl Plan {
                 self.tree.mkdir(rel)?;
                 let ino = self.tree.directory_id(rel)?;
                 self.disk.insert(rel.into(), Local::Directory(ino));
-                Base::directory(there.ok_or(CHANGED)?, ino)
+                Base::directory(there.ok_or(tr(CHANGED))?, ino)
             }
             MkdirRemote => {
                 // Bind children to the identity in the verified receipt, even
                 // if another client replaces the directory immediately after.
                 let Some(Local::Directory(ino)) = here else {
-                    return Err(CHANGED.into());
+                    return Err(tr(CHANGED).into());
                 };
                 if self.tree.directory_id(rel)? != *ino {
-                    return Err(CHANGED.into());
+                    return Err(tr(CHANGED).into());
                 }
                 if let Some(j) = &self.journal {
                     j.intent(rel, &format!("dir:{ino}"))?;
                 }
                 let n = remote.mkdir(&path, self.parent_id(rel)?)?;
                 if !n.dir || n.id.is_empty() || path.rsplit('/').next() != Some(&n.name) {
-                    return Err(CHANGED.into());
+                    return Err(tr(CHANGED).into());
                 }
                 let base = Base::directory(&n, *ino);
                 self.cloud.insert(rel.into(), n);
                 base
             }
-            Conflict => return Err(CHANGED.into()),
+            Conflict => return Err(tr(CHANGED).into()),
         };
         if !baseline.dir
             && had_both
@@ -959,9 +968,12 @@ impl Plan {
             }
             // Ordered paths ensure directory creation precedes child actions.
             if let Err(e) = self.step(&item.path, item.action, remote, root) {
-                return Err(format!(
+                return Err(trf!(
                     "已完成上传 {uploaded} 项、下载 {downloaded} 项。处理「{}」时停止。{e} 请先核对两端，不会自动重发。",
-                    item.path
+                    item.path,
+                    downloaded = downloaded,
+                    e = e,
+                    uploaded = uploaded
                 ));
             }
             if matches!(item.action, Action::Upload | Action::MkdirRemote) {
@@ -992,10 +1004,17 @@ struct Review {
 pub(super) struct Coordinator {
     pending: Option<Review>,
     tasks: Vec<Job>,
+    // One shared transport, with immutable view bindings per approved scope.
+    origins: BTreeMap<String, Session>,
+    affected: Option<String>,
     sequence: u64,
     turn: usize,
 }
 impl Coordinator {
+    pub fn affected(&self) -> Option<&str> {
+        self.affected.as_deref()
+    }
+
     pub fn state(&self) -> Value {
         self.tasks
             .iter()
@@ -1004,7 +1023,18 @@ impl Coordinator {
             .unwrap_or(Value::Null)
     }
     pub fn status(&self) -> Value {
-        let tasks: Vec<_> = self.tasks.iter().map(Job::status).collect();
+        let tasks: Vec<_> = self
+            .tasks
+            .iter()
+            .map(|job| {
+                let mut status = job.status();
+                if let Some(origin) = self.origins.get(&job.pair.scope) {
+                    status["space"] = json!(origin.space);
+                    status["spaceName"] = json!(origin.name);
+                }
+                status
+            })
+            .collect();
         json!({"sync":self.state(),"tasks":tasks,"background":false})
     }
     pub fn attention(&mut self) -> (bool, usize, usize) {
@@ -1023,6 +1053,8 @@ impl Coordinator {
     pub fn stop(&mut self) {
         self.detach();
         self.tasks.clear();
+        self.origins.clear();
+        self.affected = None;
         self.turn = 0;
     }
     fn remove(&mut self, kw: &Value) -> Result<Value> {
@@ -1032,17 +1064,16 @@ impl Coordinator {
                 .tasks
                 .iter()
                 .position(|j| j.id == id)
-                .ok_or("没有这个同步任务。")?;
+                .ok_or(tr("没有这个同步任务。"))?;
             self.tasks.remove(i);
         } else {
             self.stop();
         }
         Ok(json!({}))
     }
-    fn scope(&mut self, session: &Session) -> Result<String> {
+    fn scope(session: &Session) -> Result<String> {
         if !session.source.writable(&session.space) || session.source.restore_id().is_empty() {
-            self.stop();
-            return Err("当前空间不支持写入。请连接可写的 Drive 空间。".into());
+            return Err(tr("当前空间不支持写入。请连接可写的 Drive 空间。").into());
         }
         hash(&(&session.scope, session.source.restore_id()))
     }
@@ -1054,19 +1085,65 @@ impl Coordinator {
         root: &Path,
         mount: &Path,
     ) -> Result<Value> {
+        self.affected = None;
         if action == "sync_stop" {
             return self.remove(kw);
         }
-        let scope = self.scope(session)?;
-        self.handle(action, kw, &scope, session, (root, mount))
+        let bound = match action {
+            "sync_review" | "sync_tick" => {
+                let id = kw.get("id").and_then(Value::as_str);
+                self.tasks
+                    .iter()
+                    .find(|job| {
+                        (action != "sync_tick" || job.active())
+                            && id.map_or(action == "sync_tick", |v| v == job.id)
+                    })
+                    .and_then(|job| self.origins.get(&job.pair.scope))
+            }
+            "sync_apply" => self
+                .pending
+                .as_ref()
+                .and_then(|r| self.origins.get(&r.plan.pair.scope)),
+            _ => None,
+        };
+        let origin = bound.unwrap_or(session).clone();
+        let scope = Self::scope(&origin)?;
+        self.affected = Some(origin.scope.clone());
+        self.origins.insert(scope.clone(), origin.clone());
+        let mut response = self.handle(action, kw, &scope, &origin, (root, mount))?;
+        response["space"] = json!(origin.space);
+        response["spaceName"] = json!(origin.name);
+        Ok(response)
     }
-    pub fn pulse(&mut self, session: &Session, root: &Path) -> Result<Option<Value>> {
-        if !self.tasks.iter().any(Job::active) {
+
+    // The browser may now be showing a completely different, even read-only,
+    // view. Resolve each scheduled job using its own original session.
+    pub fn pulse(&mut self, root: &Path) -> Result<Option<Value>> {
+        self.affected = None;
+        let now = Instant::now();
+        let Some(index) = self.ready(now) else {
             return Ok(None);
-        }
-        let scope = self.scope(session)?;
-        self.advance(&scope, session, root, Instant::now())
+        };
+        let job = &mut self.tasks[index];
+        let Some(origin) = self.origins.get(&job.pair.scope) else {
+            job.pause(tr(CHANGED));
+            return Err(tr(CHANGED).into());
+        };
+        self.affected = Some(origin.scope.clone());
+        let scope = Self::scope(origin)?;
+        job.tick(&scope, origin, root, now, false)
     }
+    fn ready(&mut self, now: Instant) -> Option<usize> {
+        for _ in 0..self.tasks.len() {
+            let index = self.turn % self.tasks.len();
+            self.turn = index + 1;
+            if self.tasks[index].due(now) {
+                return Some(index);
+            }
+        }
+        None
+    }
+    #[cfg(test)]
     fn advance(
         &mut self,
         scope: &str,
@@ -1074,17 +1151,10 @@ impl Coordinator {
         root: &Path,
         now: Instant,
     ) -> Result<Option<Value>> {
-        // Bound each wakeup to one pair. Failed jobs remain visible but do
-        // not block scheduling, confirmation or stopping the other pairs.
-        for _ in 0..self.tasks.len() {
-            let index = self.turn % self.tasks.len();
-            self.turn = index + 1;
-            let job = &mut self.tasks[index];
-            if job.due(now) {
-                return job.tick(scope, remote, root, now, false);
-            }
-        }
-        Ok(None)
+        let Some(index) = self.ready(now) else {
+            return Ok(None);
+        };
+        self.tasks[index].tick(scope, remote, root, now, false)
     }
     fn handle(
         &mut self,
@@ -1104,7 +1174,7 @@ impl Coordinator {
                         .tasks
                         .iter()
                         .find(|j| j.id == id && j.pair.scope == scope)
-                        .ok_or(EXPIRED)?;
+                        .ok_or(tr(EXPIRED))?;
                     (job.pair.clone(), Some(job.id.clone()))
                 } else {
                     (
@@ -1118,9 +1188,10 @@ impl Coordinator {
                         .iter()
                         .any(|j| task.as_ref() != Some(&j.id) && j.active() && j.overlaps(&pair))
                 {
-                    return Err(
-                        "与已有任务的本地或远端目录重叠，请选择独立目录或先移除对应任务。".into(),
-                    );
+                    return Err(tr(
+                        "与已有任务的本地或远端目录重叠，请选择独立目录或先移除对应任务。",
+                    )
+                    .into());
                 }
                 let plan = Plan::build(pair, remote, root, None, &mut Region::all())?;
                 self.sequence = self.sequence.wrapping_add(1);
@@ -1142,16 +1213,16 @@ impl Coordinator {
                 Ok(result)
             }
             "sync_apply" => {
-                let mut review = self.pending.take().ok_or(EXPIRED)?;
+                let mut review = self.pending.take().ok_or(tr(EXPIRED))?;
                 if review.id != field(kw, "id")?
                     || review.created.elapsed() > Duration::from_secs(900)
                     || scope != review.plan.pair.scope
                 {
-                    return Err(EXPIRED.into());
+                    return Err(tr(EXPIRED).into());
                 }
-                let auto = kw["auto"].as_bool().ok_or("请选择单次或自动同步。")?;
+                let auto = kw["auto"].as_bool().ok_or(tr("请选择单次或自动同步。"))?;
                 if auto && review.plan.pair.single {
-                    return Err("单次上传不能开启自动同步。".into());
+                    return Err(tr("单次上传不能开启自动同步。").into());
                 }
                 if let Some(task) = &review.task
                     && (!auto
@@ -1160,7 +1231,7 @@ impl Coordinator {
                             .iter()
                             .any(|j| &j.id == task && j.pair.scope == scope))
                 {
-                    return Err(EXPIRED.into());
+                    return Err(tr(EXPIRED).into());
                 }
                 review.plan.select_moves(kw)?;
                 let mut checked = ScanCache::default();
@@ -1173,7 +1244,7 @@ impl Coordinator {
                             .tasks
                             .iter()
                             .position(|j| &j.id == task)
-                            .ok_or(EXPIRED)?;
+                            .ok_or(tr(EXPIRED))?;
                         let (mut job, mut result) =
                             match Job::start(review.id, &mut review.plan, checked, remote, root) {
                                 Ok(started) => started,
@@ -1191,7 +1262,10 @@ impl Coordinator {
                         Job::start(review.id, &mut review.plan, checked, remote, root)?;
                     result["id"] = json!(job.id);
                     self.tasks.retain(|j| {
-                        j.active() || j.pair.local != job.pair.local || j.pair.path != job.pair.path
+                        j.active()
+                            || j.pair.scope != job.pair.scope
+                            || j.pair.local != job.pair.local
+                            || j.pair.path != job.pair.path
                     });
                     self.tasks.push(job);
                     Ok(result)
@@ -1206,11 +1280,11 @@ impl Coordinator {
                     .tasks
                     .iter_mut()
                     .find(|j| j.active() && id.is_none_or(|id| j.id == id))
-                    .ok_or("没有运行中的同步任务。")?;
+                    .ok_or(tr("没有运行中的同步任务。"))?;
                 job.tick(scope, remote, root, Instant::now(), true)?
-                    .ok_or_else(|| CHANGED.into())
+                    .ok_or_else(|| tr(CHANGED).into())
             }
-            _ => Err("不支持此操作。".into()),
+            _ => Err(tr("不支持此操作。").into()),
         }
     }
 }

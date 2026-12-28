@@ -24,6 +24,7 @@ jobs:
           persist-credentials: false
       - run: rustup default stable
       - run: cargo fmt --all --check
+      - run: python3 scripts/check-locales.py
       - run: make test
       - run: cargo build --locked -p pinedock-tui && target/debug/pinedock-tui --version
   desktop:
@@ -62,7 +63,7 @@ jobs:
           bin/pinedock-desktop --version
           scripts/smoke-install.sh
       - name: Exercise the daemon with a local TLS peer and stock rdiff
-        run: make check-sync
+        run: make check-connect check-sync
       - name: Verify desktop notification delivery on a private user bus
         timeout-minutes: 2
         run: /usr/bin/python3 scripts/check-notifications.py

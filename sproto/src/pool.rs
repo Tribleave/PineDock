@@ -31,6 +31,7 @@ pub struct Config {
     /// Maximum time a caller may wait for a shared channel permit.
     pub queue_wait_timeout: Duration,
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
+    pub expected_signature: Option<Vec<u8>>,
 }
 
 pub struct Pool {
@@ -373,6 +374,7 @@ async fn connect_channel(config: &Config) -> Result<Channel> {
             config.tls_server_name.as_deref(),
             config.tls,
             config.tls_config.as_ref(),
+            config.expected_signature.as_deref(),
         )
         .await?;
         handshake(&mut ch, config).await?;
@@ -425,6 +427,7 @@ mod tests {
             max_waiters: max_channels.saturating_mul(8).max(1),
             queue_wait_timeout: Duration::from_millis(200),
             tls_config: None,
+            expected_signature: None,
             tls: TlsMode::None,
             host: String::new(),
             tls_server_name: None,

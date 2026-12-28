@@ -5,6 +5,7 @@
 //! successful reconciliation may clear the work and advance the second cursor.
 use super::{CHANGED, Journal, MAX_DEPTH, Pair, Remote, check_path, hidden, sql};
 use crate::Result;
+use crate::i18n::tr;
 pub(super) use crate::source::EVENT_UNAVAILABLE as UNAVAILABLE;
 use rusqlite::params;
 use sproto::actions::{
@@ -65,11 +66,11 @@ impl Changes {
                 ))
             },
         ))?;
-        let committed = committed.parse::<u64>().map_err(|_| CORRUPT)?;
-        let received = received.parse::<u64>().map_err(|_| CORRUPT)?;
-        let dirs: BTreeSet<String> = serde_json::from_str(&dirs).map_err(|_| CORRUPT)?;
+        let committed = committed.parse::<u64>().map_err(|_| tr(CORRUPT))?;
+        let received = received.parse::<u64>().map_err(|_| tr(CORRUPT))?;
+        let dirs: BTreeSet<String> = serde_json::from_str(&dirs).map_err(|_| tr(CORRUPT))?;
         if (received < committed && !full) || dirs.iter().any(|d| !valid_dir(d)) {
-            return Err(CORRUPT.into());
+            return Err(tr(CORRUPT).into());
         }
         Ok(Self {
             full: full || received == 0,
@@ -86,7 +87,7 @@ impl Changes {
         if self.full {
             self.dirs.clear();
         }
-        let dirs = serde_json::to_string(&self.dirs).map_err(|_| CORRUPT)?;
+        let dirs = serde_json::to_string(&self.dirs).map_err(|_| tr(CORRUPT))?;
         let changed = sql(j.db.execute(
             "UPDATE event_checkpoints SET received=?,full=?,dirs=?,generation=generation+1
              WHERE key=? AND generation=?",

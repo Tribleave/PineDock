@@ -1,4 +1,6 @@
 use crate::transfers;
+use pinedock_core::i18n::tr;
+use pinedock_core::trf;
 use std::time::{Duration, Instant};
 
 const STATUS_INTERVAL: Duration = Duration::from_secs(4);
@@ -108,22 +110,22 @@ pub struct Reply {
 impl Job {
     pub fn label(&self) -> &'static str {
         match self.action {
-            "upload_plan" => "正在检查上传目标",
-            "sync_plan" => "正在比较本机与云端目录",
-            "sync_review" => "正在核对同步任务",
-            "sync_apply" => "正在执行传输计划",
-            "sync_status" => "正在查询同步状态",
-            "sync_stop" => "正在关闭自动同步",
-            "notification_settings" => "正在保存通知偏好",
-            "notification_test" => "正在发送测试通知",
-            "check_update" => "正在检查 GitHub 正式版",
-            "connect" => "正在连接群晖 Drive",
-            "export" => "正在另存副本",
-            "pin" => "正在固定文件",
-            "preview" => "正在读取预览",
-            "mount" => "正在挂载",
-            "unmount" => "正在卸载",
-            _ => "正在读取",
+            "upload_plan" => tr("正在检查上传目标"),
+            "sync_plan" => tr("正在比较本机与云端目录"),
+            "sync_review" => tr("正在核对同步任务"),
+            "sync_apply" => tr("正在执行传输计划"),
+            "sync_status" => tr("正在查询同步状态"),
+            "sync_stop" => tr("正在关闭自动同步"),
+            "notification_settings" => tr("正在保存通知偏好"),
+            "notification_test" => tr("正在发送测试通知"),
+            "check_update" => tr("正在检查 GitHub 正式版"),
+            "connect" => tr("正在连接群晖 Drive"),
+            "export" => tr("正在另存副本"),
+            "pin" => tr("正在固定文件"),
+            "preview" => tr("正在读取预览"),
+            "mount" => tr("正在挂载"),
+            "unmount" => tr("正在卸载"),
+            _ => tr("正在读取"),
         }
     }
 
@@ -131,6 +133,28 @@ impl Job {
         self,
         mut call: impl FnMut(&str, Value) -> Result<Value, String>,
     ) -> Result<Reply, String> {
+        if self.action == "connect" {
+            // The password goes only to the second request, over the
+            // connection established by the checked endpoint.
+            let kw = self.kw;
+            call(
+                "connection_check",
+                json!({"host":kw["host"],"port":kw["port"],"server_name":kw["server_name"]}),
+            )?;
+            let result = call(
+                "authorize",
+                json!({"username":kw["username"],"password":kw["password"],"otp":kw["otp"]}),
+            )?;
+            return Ok(Reply {
+                action: "authorize",
+                result,
+                state: None,
+                listing: Ok(Listing::Keep),
+                path: self.path,
+                view: self.view,
+                operation_error: None,
+            });
+        }
         let preview_path = if self.action == "preview" {
             Some(clean(text(&self.kw["path"])))
         } else {
@@ -151,7 +175,7 @@ impl Job {
                     operation_error = Some(e);
                     Value::Null
                 }
-                Err(e) if matches!(self.action, "connect" | "space" | "offline" | "demo") => {
+                Err(e) if matches!(self.action, "choose_spaces" | "space" | "offline" | "demo") => {
                     // A rejected switch can still have stopped the previous pairs.
                     let Ok(state) = call("state", json!({})) else {
                         return Err(e);
@@ -200,6 +224,10 @@ impl Job {
             self.action,
             "sync_stop"
                 | "activity"
+                | "channels"
+                | "language"
+                | "links_save"
+                | "cancel_login"
                 | "notification_settings"
                 | "notification_test"
                 | "check_update"
@@ -230,7 +258,7 @@ impl Job {
                     .iter()
                     .any(|k| !result[*k].is_u64())
             {
-                return Err("计划不完整或目标已变化，请重新生成。".into());
+                return Err(tr("计划不完整或目标已变化，请重新生成。").into());
             }
             return Ok(Reply {
                 action: self.action,
@@ -312,6 +340,8 @@ pub enum Purpose {
     Upload,
     Sync,
     Login,
+    Channels,
+    Link(usize),
     Filter,
     Limit,
     Export,
@@ -429,7 +459,7 @@ impl Review {
     pub fn move_header(&self) -> Option<String> {
         let item = self.moves.get(self.cursor)?;
         let selected = self.moves.iter().filter(|m| m.selected).count();
-        Some(format!(
+        Some(trf!(
             "改名与回收  {}/{}  ·  已选 {} 组\n[{}] {}\n\n",
             self.cursor + 1,
             self.moves.len(),
@@ -445,6 +475,12 @@ pub enum Dialog {
     Form(Form),
     Confirm(String, Job),
     Choose(usize),
+    Enroll {
+        spaces: Vec<Value>,
+        index: usize,
+        write: bool,
+    },
+    Links(usize),
     Tasks {
         id: String,
         scroll: usize,
@@ -517,7 +553,7 @@ impl Browser {
     pub fn stop_after_current(&mut self) {
         if self.automatic() && self.busy.is_some() {
             self.stop_pending = true;
-            self.busy = Some("当前操作结束后停止自动同步");
+            self.busy = Some(tr("当前操作结束后停止自动同步"));
         }
     }
 
@@ -642,8 +678,9 @@ impl Browser {
                 return;
             }
         };
+        let startup = self.state.is_null();
         let reset = r.operation_error.is_none()
-            && matches!(r.action, "connect" | "demo" | "space" | "offline");
+            && matches!(r.action, "choose_spaces" | "demo" | "space" | "offline");
         let status = r.action == "sync_status";
         if status {
             let current = r.state.as_ref().unwrap_or(&r.result);
@@ -683,7 +720,7 @@ impl Browser {
                 let task = r.action == "sync_review";
                 if moved
                     || (self.view != View::Files && !task)
-                    || !self.writable()
+                    || (!self.writable() && !task)
                     || (task
                         && !rows(&self.state["tasks"]).iter().any(|entry| {
                             entry["id"] == r.result["task"]
@@ -691,17 +728,17 @@ impl Browser {
                                 && entry["path"] == r.result["path"]
                         }))
                 {
-                    self.fail("目录或连接已变化，请重新生成计划。");
+                    self.fail(tr("目录或连接已变化，请重新生成计划。"));
                     return;
                 }
                 let sync = r.action == "sync_plan" || task;
                 self.dialog = Some(Dialog::Article {
                     title: if task {
-                        "核对同步变更"
+                        tr("核对同步变更")
                     } else if sync {
-                        "双向同步计划"
+                        tr("双向同步计划")
                     } else {
-                        "上传计划"
+                        tr("上传计划")
                     }
                     .into(),
                     body: transfers::plan(&r.result, sync, &self.state),
@@ -729,7 +766,7 @@ impl Browser {
                         .is_some_and(|e| e["path"] == item["path"] && e["rev"] == item["rev"])
                 {
                     self.listing_current = false;
-                    warn = Some("文件列表已变化，请按 r 刷新。".to_owned());
+                    warn = Some(tr("文件列表已变化，请按 r 刷新。").to_owned());
                 } else if yes(&item["removed"])
                     || (self.view != View::Files && !yes(&item["cached"]))
                     || (self.view == View::Pins && !yes(&item["pinned"]))
@@ -797,8 +834,23 @@ impl Browser {
             return;
         }
         self.message = match r.action {
-            "notification_settings" => "已保存通知与更新设置".into(),
-            "notification_test" => "已交给桌面通知服务".into(),
+            "authorize" => {
+                let mut spaces = rows(&r.result["spaces"]).to_vec();
+                if spaces.len() == 1 {
+                    spaces[0]["selected"] = json!(true);
+                }
+                self.dialog = Some(Dialog::Enroll {
+                    spaces,
+                    index: 0,
+                    write: false,
+                });
+                clean(text(&r.result["warning"]))
+            }
+            "links_save" => tr("已保存挂载目录").into(),
+            "channels" => tr("常规连接数已保存，下次连接生效").into(),
+            "language" => tr("语言已更新").into(),
+            "notification_settings" => tr("已保存通知与更新设置").into(),
+            "notification_test" => tr("已交给桌面通知服务").into(),
             "check_update" => {
                 self.error = yes(&r.result["failed"]);
                 clean(text(&r.result["message"]))
@@ -807,7 +859,7 @@ impl Browser {
                 if matches!(self.dialog, Some(Dialog::Tasks { .. })) {
                     self.dialog = None;
                 }
-                "任务已移除，保留两端文件".into()
+                tr("任务已移除，保留两端文件").into()
             }
             "sync_apply" => {
                 let mut summary = transfers::summary(&r.result);
@@ -822,51 +874,51 @@ impl Browser {
                         .iter()
                         .any(|m| text(&m["action"]).starts_with("recycle_"))
                     {
-                        "\n\n在原目录显示隐藏文件即可查看回收项。"
+                        tr("\n\n在原目录显示隐藏文件即可查看回收项。")
                     } else {
                         ""
                     };
                     self.article(
-                        "移动与回收结果",
+                        tr("移动与回收结果"),
                         format!("{summary}\n\n{moved}{recovery}\n{detail}"),
                     );
                 } else if yes(&r.result["auto"]) {
                     if !detail.is_empty() {
-                        summary.push_str("  ·  t 查看详情");
+                        summary.push_str(tr("  ·  t 查看详情"));
                     }
                 } else if !detail.is_empty() {
-                    self.article("传输结果", format!("{summary}\n\n{detail}"));
+                    self.article(tr("传输结果"), format!("{summary}\n\n{detail}"));
                 }
                 summary
             }
-            "pin" => "已固定到本机".into(),
-            "unpin" => "已取消固定".into(),
-            "evict" => "已移除本地副本".into(),
-            "limit" => "已更新缓存总上限".into(),
-            "release" => format!("已清理 {}", bytes(num(&r.result["bytes"]))),
-            "mount" => format!("已挂载 {}", clean(text(&self.state["mountpoint"]))),
-            "unmount" => "已卸载".into(),
-            "export" => "已另存副本".into(),
-            "connect" => "已成功连接".into(),
+            "pin" => tr("已固定到本机").into(),
+            "unpin" => tr("已取消固定").into(),
+            "evict" => tr("已移除本地副本").into(),
+            "limit" => tr("已更新缓存总上限").into(),
+            "release" => trf!("已清理 {}", bytes(num(&r.result["bytes"]))),
+            "mount" => trf!("已挂载 {}", clean(text(&self.state["mountpoint"]))),
+            "unmount" => tr("已卸载").into(),
+            "export" => tr("已另存副本").into(),
+            "choose_spaces" => tr("已成功连接").into(),
             "preview" => {
                 let mut body = match text(&r.result["kind"]) {
                     "text" => text(&r.result["text"]).replace('\t', "    "),
-                    "image" => "图片文件。按 Esc 返回，再按 x 另存副本后查看。".into(),
-                    _ => "此格式暂不支持终端预览。按 Esc 返回，再按 x 另存副本。".into(),
+                    "image" => tr("图片文件。按 Esc 返回，再按 x 另存副本后查看。").into(),
+                    _ => tr("此格式暂不支持终端预览。按 Esc 返回，再按 x 另存副本。").into(),
                 };
                 if yes(&r.result["truncated"]) {
-                    body.push_str("\n\n… 内容已截断，另存副本后可查看完整文件。");
+                    body.push_str(tr("\n\n… 内容已截断，另存副本后可查看完整文件。"));
                 }
                 if body.is_empty() {
-                    body.push_str("空文件");
+                    body.push_str(tr("空文件"));
                 }
                 let path = text(&r.result["path"]);
                 let name = path.rsplit('/').next().unwrap_or(path);
-                self.article(format!("文件预览   /   {name}"), body);
+                self.article(trf!("文件预览   /   {name}", name = name), body);
                 String::new()
             }
             "activity" => {
-                let mut body = format!(
+                let mut body = trf!(
                     "挂载目录  {}\n{}\n{}\n近期操作\n",
                     clean(text(&self.state["mountpoint"])),
                     clean(text(&self.state["mountReason"])),
@@ -879,11 +931,18 @@ impl Browser {
                         clean(text(&e["message"]))
                     ));
                 }
-                self.article("活动记录", body);
+                self.article(tr("活动记录"), body);
                 String::new()
             }
             _ => String::new(),
         };
+        if startup
+            && self.state["hasSaved"] == false
+            && self.state["demo"] == false
+            && self.state["online"] == false
+        {
+            self.open_form(Purpose::Login);
+        }
         if let Some(e) = warn {
             self.fail(e);
         }
@@ -892,29 +951,48 @@ impl Browser {
     fn open_form(&mut self, purpose: Purpose) {
         let last = &self.state["last"];
         let fields = match purpose {
-            Purpose::Sync => vec![Field::new("本机目录", "")],
-            Purpose::Upload => vec![Field::new("本机文件", "")],
-            Purpose::Filter => vec![Field::new("文件名", &self.query)],
+            Purpose::Sync => vec![Field::new(tr("本机目录"), "")],
+            Purpose::Upload => vec![Field::new(tr("本机文件"), "")],
+            Purpose::Filter => vec![Field::new(tr("文件名"), &self.query)],
             Purpose::Export => {
                 let name = self
                     .current()
                     .map(|e| clean(text(&e["name"])))
                     .unwrap_or_default();
-                vec![Field::new("目标路径", format!("~/{name}"))]
+                vec![Field::new(tr("目标路径"), format!("~/{name}"))]
             }
             Purpose::Limit => vec![Field::new(
-                "上限 MiB",
+                tr("上限 MiB"),
                 num(&self.state["stats"]["limit"])
                     .div_ceil(1048576)
                     .to_string(),
             )],
+            Purpose::Channels => vec![Field::new(
+                tr("连接数"),
+                self.state["channels"].as_u64().unwrap_or(5).to_string(),
+            )],
+            Purpose::Link(i) => {
+                let existing = rows(&self.state["links"]).get(i);
+                let path = existing.map_or(self.path.as_str(), |s| text(&s["path"]));
+                let name = existing.map_or_else(
+                    || path.rsplit('/').next().unwrap_or(""),
+                    |s| text(&s["name"]),
+                );
+                vec![
+                    Field::new(tr("远端目录"), path),
+                    Field::new(tr("本地目录名"), name),
+                ]
+            }
             Purpose::Login => vec![
-                Field::new("主机 / IP", text(&last["host"])),
-                Field::new("端口", last["port"].as_u64().unwrap_or(6690).to_string()),
-                Field::new("用户名", text(&last["username"])),
-                Field::secret("密码"),
-                Field::secret("动态码"),
-                Field::new("TLS 域名", text(&last["server_name"])),
+                Field::new(tr("主机 / IP"), text(&last["host"])),
+                Field::new(
+                    tr("端口"),
+                    last["port"].as_u64().unwrap_or(6690).to_string(),
+                ),
+                Field::new(tr("用户名"), text(&last["username"])),
+                Field::secret(tr("密码")),
+                Field::secret(tr("动态码")),
+                Field::new(tr("TLS 域名"), text(&last["server_name"])),
             ],
         };
         self.dialog = Some(Dialog::Form(Form::new(purpose, fields)));
@@ -941,14 +1019,33 @@ impl Browser {
                 self.filter();
                 None
             }
+            Purpose::Channels => {
+                let channels = v(0)
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (3..=16).contains(n))
+                    .ok_or(tr("常规连接数应在 3 到 16 之间。"))?;
+                Some(self.job("channels", json!({"channels":channels})))
+            }
+            Purpose::Link(i) => {
+                let mut links = rows(&self.state["links"]).to_vec();
+                let space = links.get(i).map_or(&self.state["space"], |l| &l["space"]);
+                let link = json!({"space":space,"path":v(0),"name":v(1)});
+                if i == links.len() {
+                    links.push(link)
+                } else {
+                    links[i] = link;
+                }
+                Some(self.job("links_save", json!({"links":links})))
+            }
             Purpose::Login => {
                 let port = v(1)
                     .parse::<u16>()
                     .ok()
                     .filter(|&p| p > 0)
-                    .ok_or("端口应为 1 至 65535。")?;
+                    .ok_or(tr("端口应为 1 至 65535。"))?;
                 if v(0).trim().is_empty() || v(2).trim().is_empty() || v(3).is_empty() {
-                    return Err("请填写主机、用户名和密码。".into());
+                    return Err(tr("请填写主机、用户名和密码。").into());
                 }
                 Some(self.reset("connect",json!({"host":v(0).trim(),"port":port,"username":v(2).trim(),"password":v(3),"otp":v(4).trim(),"server_name":v(5).trim()})))
             }
@@ -957,11 +1054,11 @@ impl Browser {
                     .parse::<u64>()
                     .ok()
                     .filter(|&n| (1..=1 << 40).contains(&n))
-                    .ok_or("请输入有效的正整数。")?;
+                    .ok_or(tr("请输入有效的正整数。"))?;
                 Some(self.job("limit", json!({"limit":limit*1048576})))
             }
             Purpose::Export => {
-                let mut kw = file_args(self.current().ok_or("请选择文件。")?);
+                let mut kw = file_args(self.current().ok_or(tr("请选择文件。"))?);
                 let dest = transfers::absolute(v(0))?;
                 kw["dest"] = Value::String(dest);
                 Some(self.job("export", kw))
@@ -980,9 +1077,62 @@ impl Browser {
         self.error = false;
         if let Some(mut dialog) = self.dialog.take() {
             if code == Esc {
+                if matches!(dialog, Dialog::Enroll { .. }) {
+                    return Some(self.job("cancel_login", json!({})));
+                }
                 return None;
             }
             match &mut dialog {
+                Dialog::Enroll {
+                    spaces,
+                    index,
+                    write,
+                } => {
+                    match code {
+                        Char(' ') => {
+                            if let Some(s) = spaces.get_mut(*index) {
+                                s["selected"] = json!(!yes(&s["selected"]));
+                            }
+                        }
+                        Char('w') => *write = !*write,
+                        Char('q') => return Some(self.job("cancel_login", json!({}))),
+                        Enter => {
+                            let ids: Vec<_> = spaces
+                                .iter()
+                                .filter(|s| yes(&s["selected"]))
+                                .map(|s| &s["id"])
+                                .collect();
+                            if ids.is_empty() {
+                                self.fail(tr("请选择空间。"));
+                            } else {
+                                return Some(self.reset("choose_spaces",json!({"ids":ids,"primary":self.state["space"],"readOnly":!*write})));
+                            }
+                        }
+                        _ => {
+                            *index = movement(code, *index, self.page)
+                                .min(spaces.len().saturating_sub(1))
+                        }
+                    }
+                }
+                Dialog::Links(i) => {
+                    let mut links = rows(&self.state["links"]).to_vec();
+                    match code {
+                        Char('q') => return None,
+                        Char('a') | Enter if !yes(&self.state["mounted"]) => {
+                            self.open_form(Purpose::Link(if code == Enter {
+                                *i
+                            } else {
+                                links.len()
+                            }));
+                            return None;
+                        }
+                        Char('x') if !yes(&self.state["mounted"]) && links.len() > 1 => {
+                            links.remove(*i);
+                            return Some(self.job("links_save", json!({"links":links})));
+                        }
+                        _ => *i = movement(code, *i, self.page).min(links.len().saturating_sub(1)),
+                    }
+                }
                 Dialog::Notifications(flags) => match code {
                     Char(digit @ '1'..='3') => {
                         let index = digit as usize - '1' as usize;
@@ -1058,17 +1208,17 @@ impl Browser {
                             *id = text(&tasks[(at + step) % tasks.len()]["id"]).to_owned();
                             *scroll = 0;
                         }
-                        Char('r') if !id.is_empty() && self.writable() => {
+                        Char('r') if !id.is_empty() && yes(&self.state["online"]) => {
                             return Some(self.job("sync_review", json!({"id":id})));
                         }
                         Char('x') if !id.is_empty() => {
                             let pair = &tasks[at];
                             let action = if yes(&pair["active"]) {
-                                "停止任务"
+                                tr("停止任务")
                             } else {
-                                "移除记录"
+                                tr("移除记录")
                             };
-                            let prompt = format!(
+                            let prompt = trf!(
                                 "{}  ·  保留两端文件\n{}  ↔  {}",
                                 action,
                                 clean(text(&pair["local"])),
@@ -1128,23 +1278,25 @@ impl Browser {
                                     .fold(0u64, |sum, m| sum.saturating_add(m.count));
                                 let warning =
                                     if plan.moves.iter().any(|m| m.selected && m.recycle_remote) {
-                                        "含回收 NAS 原件。"
+                                        tr("含回收 NAS 原件。")
                                     } else {
                                         ""
                                     };
-                                prompt = format!(
+                                prompt = trf!(
                                     "确认移动 {} 组，共 {count} 项。{warning}未勾选的变更保留原样。\n",
-                                    selected.len()
+                                    selected.len(),
+                                    count = count,
+                                    warning = warning
                                 );
                             }
                             let job = self.job("sync_apply", args);
                             if auto {
                                 let mode = if yes(&self.state["background"]) {
-                                    "退出终端后后台服务继续运行。"
+                                    tr("退出终端后后台服务继续运行。")
                                 } else {
-                                    "退出终端后停止。"
+                                    tr("退出终端后停止。")
                                 };
-                                prompt.push_str(&format!("现在同步，后续新增和单边修改将自动传输，改名和回收仍需核对。{mode}切换连接或空间后停止全部任务。"));
+                                prompt.push_str(&trf!("现在同步，后续新增和单边修改将自动传输，改名和回收仍需核对。{mode}切换服务器或断开连接后停止全部任务。", mode=mode));
                             }
                             if !prompt.is_empty() {
                                 self.dialog = Some(Dialog::Confirm(prompt, job));
@@ -1165,14 +1317,25 @@ impl Browser {
 
         match code {
             Char('q') => self.exit = true,
-            Char('?') => self.article("快捷键", HELP),
+            Char('?') => self.article(tr("快捷键"), tr(HELP)),
             Char('c') => self.open_form(Purpose::Login),
-            Char('d') => return Some(self.reset("demo", json!({}))),
+            Char('C') => self.open_form(Purpose::Channels),
+            Char('L') => {
+                let language = match text(&self.state["language"]) {
+                    "zh-CN" => "en",
+                    "en" => "system",
+                    _ => "zh-CN",
+                };
+                return Some(self.job("language", json!({"language":language})));
+            }
+            Char('M') if yes(&self.state["hasSaved"]) && !yes(&self.state["demo"]) => {
+                self.dialog = Some(Dialog::Links(0))
+            }
             Char('o') => {
                 if yes(&self.state["hasSaved"]) {
                     return Some(self.reset("offline", json!({})));
                 }
-                self.fail("还没有上次连接记录，按 c 登录。");
+                self.fail(tr("还没有上次连接记录，按 c 登录。"));
             }
             Char('s') => {
                 let spaces = rows(&self.state["spaces"]);
@@ -1193,7 +1356,7 @@ impl Browser {
                         scroll: 0,
                     });
                 } else {
-                    self.message = "暂无任务。在目标目录按 y 添加双向同步。".into();
+                    self.message = tr("暂无任务。在目标目录按 y 添加双向同步。").into();
                 }
             }
             Char('r') => {
@@ -1218,9 +1381,11 @@ impl Browser {
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
                 if self.view != View::Files {
-                    self.fail("请先按 1 回到文件列表，再选择目标目录。");
+                    self.fail(tr("请先按 1 回到文件列表，再选择目标目录。"));
                 } else if !self.writable() {
-                    self.fail("请按 c 登录可写的 Drive 空间。演示与离线模式不能上传或同步。");
+                    self.fail(tr(
+                        "请按 c 登录可写的 Drive 空间。演示与离线模式不能上传或同步。",
+                    ));
                 } else {
                     self.open_form(if code == Char('u') {
                         Purpose::Upload
@@ -1233,24 +1398,24 @@ impl Browser {
                 if !rows(&self.state["tasks"]).is_empty() {
                     return Some(self.job("sync_stop", json!({})));
                 }
-                self.fail("当前没有自动同步任务。");
+                self.fail(tr("当前没有自动同步任务。"));
             }
             Char('U') => {
                 self.dialog = Some(Dialog::Confirm(
-                    "仅清理当前空间未固定的缓存。离线时，这些文件将无法打开。".into(),
+                    tr("仅清理当前空间未固定的缓存。离线时，这些文件将无法打开。").into(),
                     self.job("release", json!({})),
                 ))
             }
             Char('m') => {
                 if yes(&self.state["mounted"]) {
                     self.dialog = Some(Dialog::Confirm(
-                        "卸载当前只读目录？".into(),
+                        tr("卸载当前只读目录？").into(),
                         self.job("unmount", json!({})),
                     ));
                 } else if !text(&self.state["mountReason"]).is_empty() {
-                    self.article("无法挂载", text(&self.state["mountReason"]).to_owned());
+                    self.article(tr("无法挂载"), text(&self.state["mountReason"]).to_owned());
                 } else {
-                    let msg = format!(
+                    let msg = trf!(
                         "只读挂载到 {}，首次读取文件时下载内容。",
                         clean(text(&self.state["mountpoint"]))
                     );
@@ -1284,7 +1449,7 @@ impl Browser {
                     if matches!(code, Enter | Right) {
                         return Some(self.navigate(View::Files, text(&e["path"]).into()));
                     }
-                    self.fail("请先选择一个文件。");
+                    self.fail(tr("请先选择一个文件。"));
                     return None;
                 }
                 let kw = file_args(e);
@@ -1294,17 +1459,17 @@ impl Browser {
                 match code {
                     Enter | Right => return Some(self.job("preview", kw)),
                     Char('x') => self.open_form(Purpose::Export),
-                    Char('p') if stale => self.fail("已保留旧版本，按 x 另存副本或按 e 删除。"),
+                    Char('p') if stale => self.fail(tr("已保留旧版本，按 x 另存副本或按 e 删除。")),
                     Char('p') => {
                         return Some(self.job(if pinned && cached { "unpin" } else { "pin" }, kw));
                     }
-                    Char('e') if pinned && !stale => self.fail("请先按 p 取消固定。"),
-                    Char('e') if !cached => self.fail("此文件还没有本地缓存。"),
+                    Char('e') if pinned && !stale => self.fail(tr("请先按 p 取消固定。")),
+                    Char('e') if !cached => self.fail(tr("此文件还没有本地缓存。")),
                     Char('e') => {
                         let verb = if stale {
-                            "此旧版可能只存在于本机。确认永久删除旧版？"
+                            tr("此旧版可能只存在于本机。确认永久删除旧版？")
                         } else {
-                            "清除此文件的本地缓存？"
+                            tr("清除此文件的本地缓存？")
                         };
                         let msg = format!("{verb}\n{}", clean(text(&e["path"])));
                         self.dialog = Some(Dialog::Confirm(msg, self.job("evict", kw)));
@@ -1367,14 +1532,16 @@ y               比较本机目录与当前 Drive 目录
 t               查看任务，左右切换，r 核对变更，x 停止任务\n改名与回收用左右键切换，空格勾选，y 确认。回收项保留在原目录。
 Shift+Y         停止全部自动同步，不会中断当前操作
 前台运行时退出终端会停止自动同步。后台服务会继续同步。
-切换连接或空间会停止全部任务。
+切换服务器或断开连接会停止全部任务。
 双向同步会跳过冲突。后续新增和单边修改自动传输，改名与回收仍需核对。
 
 连接
 c               连接 Synology Drive
 s               切换空间
 o               断开并打开上次连接的离线副本
-d               打开演示空间
+Shift+C         设置共享连接数（3–16）
+Shift+L         切换语言（系统、中文、英文）
+Shift+M         管理挂载映射，按 a 添加当前目录
 m               挂载或卸载只读目录
 a               查看挂载状态、自动同步目录及冲突记录
 q               退出 PineDock

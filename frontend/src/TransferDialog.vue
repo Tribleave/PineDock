@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t, locale } from './i18n';
 import { computed, ref } from 'vue';
 import {
   ArrowDownToLine,
@@ -29,11 +30,11 @@ const auto = ref(!!props.panel.plan?.task);
 const selection = ref<number[]>([]);
 const sync = computed(() => props.panel.kind === 'sync');
 const names = {
-  upload: '上传',
-  download: '下载',
-  mkdir_local: '本地建目录',
-  mkdir_remote: '远端建目录',
-  conflict: '跳过冲突',
+  upload: t('上传'),
+  download: t('下载'),
+  mkdir_local: t('本地建目录'),
+  mkdir_remote: t('远端建目录'),
+  conflict: t('跳过冲突'),
 };
 const pending = computed(() => props.panel.plan);
 const reviews = computed(() => pending.value?.reviews ?? []);
@@ -49,11 +50,11 @@ const partial = computed(
   () => !!result.value && (result.value.conflicts > 0 || result.value.issues.length > 0),
 );
 const title = computed(() => {
-  if (props.panel.failure) return sync.value ? '同步未完成' : '上传未完成';
-  if (pending.value?.task) return '核对同步变更';
-  if (pending.value) return sync.value ? '预览双向同步' : '确认上传文件';
-  if (partial.value) return '传输结束，部分项目需检查';
-  return sync.value ? '双向同步完成' : '上传完成';
+  if (props.panel.failure) return sync.value ? t('同步未完成') : t('上传未完成');
+  if (pending.value?.task) return t('核对同步变更');
+  if (pending.value) return sync.value ? t('预览双向同步') : t('确认上传文件');
+  if (partial.value) return t('传输结束，部分项目需检查');
+  return sync.value ? t('双向同步完成') : t('上传完成');
 });
 const summary = computed(() => {
   const plan = pending.value;
@@ -80,56 +81,65 @@ const summary = computed(() => {
       </div>
       <div>
         <h2 id="modal-title">{{ title }}</h2>
-        <small v-if="pending">尚未写入，请核对两端路径和变更</small>
-        <small v-else-if="result && sync">{{ result.auto ? '已开启自动同步' : '已执行一次同步' }}</small>
+        <small v-if="pending">{{ t('尚未写入，请核对两端路径和变更') }}</small>
+        <small v-else-if="result && sync">{{
+          result.auto ? t('已开启自动同步') : t('已执行一次同步')
+        }}</small>
       </div>
     </div>
 
     <div class="transfer-body" :key="panel.plan?.id ?? title">
       <div class="pair">
         <div>
-          <HardDrive /><span>本机</span><bdi>{{ panel.local }}</bdi>
+          <HardDrive /><span>{{ t('本机') }}</span
+          ><bdi>{{ panel.local }}</bdi>
         </div>
         <div>
-          <Cloud /><span>远端</span><bdi>{{ server }} · {{ space }} {{ panel.path }}</bdi>
+          <Cloud /><span>{{ t('远端') }}</span
+          ><bdi>{{ server }} · {{ space }} {{ panel.path }}</bdi>
         </div>
       </div>
 
       <template v-if="pending && summary">
         <div v-if="sync" class="counts">
           <span
-            ><ArrowUpFromLine />上传 <b>{{ summary.upload }}</b></span
+            ><ArrowUpFromLine />{{ t('上传') }} <b>{{ summary.upload }}</b></span
           >
           <span
-            ><ArrowDownToLine />下载 <b>{{ summary.download }}</b></span
+            ><ArrowDownToLine />{{ t('下载') }} <b>{{ summary.download }}</b></span
           >
           <span :class="{ trouble: summary.conflicts }"
-            ><TriangleAlert />待处理 <b>{{ summary.conflicts }}</b></span
+            ><TriangleAlert />{{ t('待处理') }} <b>{{ summary.conflicts }}</b></span
           >
           <span
-            >未变 <b>{{ summary.unchanged }}</b></span
+            >{{ t('未变') }} <b>{{ summary.unchanged }}</b></span
           >
         </div>
         <template v-if="reviews.length">
           <div class="review-title">
-            <b>改名与回收</b
-            ><small
-              >已选 {{ selection.length }} / {{ pending.reviewCount ?? reviews.length }} 组 · 影响
-              {{ affected }} 项</small
-            >
+            <b>{{ t('改名与回收') }}</b><small>{{
+              t(
+                '已选 {0} / {1} 组，影响 {2} 项',
+                selection.length,
+                pending.reviewCount ?? reviews.length,
+                affected,
+              )
+            }}</small>
           </div>
           <MoveList :entries="reviews" v-model="selection" :disabled="busy" />
           <p v-if="(pending.reviewCount ?? 0) > reviews.length">
-            本次可核对前 {{ reviews.length }} 组，其余项目将保留原样。
+            {{ t('本次可核对前 {0} 组，其余项目将保留原样。', reviews.length) }}
           </p>
-          <p class="fine">仅移动勾选项。回收后原件仍在原目录，名称隐藏。回收 NAS 原件前另存本地备份。</p>
+          <p class="fine">
+            {{ t('仅移动勾选项。回收后原件仍在原目录，名称隐藏。回收 NAS 原件前另存本地备份。') }}
+          </p>
         </template>
         <div
           v-if="ordinary.length"
           class="changes"
           :class="{ compact: reviews.length }"
           tabindex="0"
-          aria-label="传输计划"
+          :aria-label="t('传输计划')"
         >
           <div v-for="(entry, i) in ordinary" :key="i" :class="{ trouble: entry.action === 'conflict' }">
             <span>{{ names[entry.action] }}</span>
@@ -139,20 +149,20 @@ const summary = computed(() => {
             </div>
           </div>
         </div>
-        <p v-if="summary.truncated">常规传输清单已截断，确认后会执行全部可用的上传和下载。</p>
+        <p v-if="summary.truncated">{{ t('常规传输清单已截断，确认后会执行全部可用的上传和下载。') }}</p>
         <template v-if="sync">
-          <p class="fine">跳过冲突和隐藏项。旧版保存在本机的 .pinedock-history 目录。</p>
+          <p class="fine">{{ t('跳过冲突和隐藏项。旧版保存在本机的 .pinedock-history 目录。') }}</p>
           <p v-if="pending.task" class="preserve">
-            <FolderSync />确认后继续自动同步。之后的改名和回收仍需逐项确认。
+            <FolderSync />{{ t('确认后继续自动同步。之后的改名和回收仍需逐项确认。') }}
           </p>
           <label v-else class="opt-in">
             <input type="checkbox" v-model="auto" :disabled="busy" />
             <span
-              >自动同步
+              >{{ t('自动同步') }}
               <small
-                >自动传输新增和单边修改。改名与回收需确认。{{
-                  background ? '关闭窗口后后台继续运行。' : '退出客户端后停止。'
-                }}切换连接或空间即停止。</small
+                >{{ t('自动传输新增和单边修改。改名与回收需确认。')
+                }}{{ background ? t('关闭窗口后后台继续运行。') : t('退出客户端后停止。')
+                }}{{ t('断开连接即停止。') }}</small
               >
             </span>
           </label>
@@ -160,57 +170,63 @@ const summary = computed(() => {
         <p v-else>
           {{
             summary.upload
-              ? '仅上传所选文件，远端已有同名文件时跳过。'
-              : '没有可上传的变更，远端同名文件会保留。'
+              ? t('仅上传所选文件，远端已有同名文件时跳过。')
+              : t('没有可上传的变更，远端同名文件会保留。')
           }}
         </p>
       </template>
       <template v-else>
         <p v-if="panel.failure" class="trouble">
-          {{ panel.failure }}<br />请先刷新并检查两端文件，再重新预览变更。
+          {{ panel.failure }}<br />{{ t('请先刷新并检查两端文件，再重新预览变更。') }}
         </p>
         <template v-if="result">
           <div class="counts">
             <span
-              ><ArrowUpFromLine />已上传 <b>{{ result.uploaded }}</b></span
+              ><ArrowUpFromLine />{{ t('已上传') }} <b>{{ result.uploaded }}</b></span
             >
             <span v-if="sync"
-              ><ArrowDownToLine />已下载 <b>{{ result.downloaded }}</b></span
+              ><ArrowDownToLine />{{ t('已下载') }} <b>{{ result.downloaded }}</b></span
             >
             <span :class="{ trouble: result.conflicts }"
-              >已跳过 <b>{{ result.conflicts }}</b></span
+              >{{ t('已跳过') }} <b>{{ result.conflicts }}</b></span
             >
           </div>
           <p v-if="result.savedBytes" class="preserve">
-            <Gauge />差量上传 {{ result.deltaUploads || 0 }} 次，差量下载
-            {{ result.deltaDownloads || 0 }} 次，正文节省 {{ bytes(result.savedBytes) }}。
+            <Gauge />{{
+              t(
+                '差量上传 {0} 次，差量下载 {1} 次，节省 {2}。',
+                result.deltaUploads || 0,
+                result.deltaDownloads || 0,
+                bytes(result.savedBytes),
+              )
+            }}
           </p>
           <template v-if="result.moved?.length">
             <div class="review-title">
-              <b>已完成移动</b><small>{{ result.moved.length }} 组</small>
+              <b>{{ t('已完成移动') }}</b><small>{{ result.moved.length }} {{ t('组') }}</small>
             </div>
             <MoveList :entries="result.moved" completed />
             <p v-if="result.moved.some((m) => m.action.startsWith('recycle'))">
-              恢复时，在原目录显示隐藏文件，再将回收项改回原名。
+              {{ t('恢复时，在原目录显示隐藏文件，再将回收项改回原名。') }}
             </p>
           </template>
           <div
             v-if="result.issues.length"
             class="changes issues"
             tabindex="0"
-            aria-label="需要检查的项目"
+            :aria-label="t('需要检查的项目')"
           >
             <div v-for="(issue, i) in result.issues" :key="i">
               <CircleAlert /><bdi>{{ issue }}</bdi>
             </div>
           </div>
-          <p v-if="result.conflicts">未确认的变更保留原样，可在同步任务中重新核对。</p>
+          <p v-if="result.conflicts">{{ t('未确认的变更保留原样，可在同步任务中重新核对。') }}</p>
         </template>
       </template>
     </div>
     <div class="actions" v-if="pending && summary">
       <button class="btn" @click="emit('close')" :disabled="busy">
-        {{ sync || summary.upload ? '取消' : '关闭' }}
+        {{ sync || summary.upload ? t('取消') : t('关闭') }}
       </button>
       <button
         class="btn primary"
@@ -221,20 +237,20 @@ const summary = computed(() => {
         <component :is="sync ? ArrowUpDown : Upload" />
         {{
           pending.task
-            ? '确认并继续同步'
+            ? t('确认并继续同步')
             : sync
               ? auto
-                ? '同步并开启自动同步'
-                : '仅同步一次'
-              : '确认上传'
-        }}<span v-if="selection.length"> · {{ selection.length }} 组移动</span>
+                ? t('同步并开启自动同步')
+                : t('仅同步一次')
+              : t('确认上传')
+        }}<span v-if="selection.length"> · {{ selection.length }} {{ t('组移动') }}</span>
       </button>
     </div>
     <div class="actions" v-else>
       <button class="btn" v-if="result?.auto && sync" :disabled="busy" @click="emit('manage')">
-        <ArrowUpDown />管理任务
+        <ArrowUpDown />{{ t('管理任务') }}
       </button>
-      <button class="btn primary" :disabled="busy" @click="emit('close')">完成</button>
+      <button class="btn primary" :disabled="busy" @click="emit('close')">{{ t('完成') }}</button>
     </div>
   </div>
 </template>

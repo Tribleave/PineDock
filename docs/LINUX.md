@@ -2,7 +2,7 @@
 
 ## 运行条件
 
-两个客户端都可以直接从解压目录运行。终端版使用 Ratatui，不依赖 GTK、WebKit、Python 或 Node.js。图形界面使用 Tauri 2，Linux 下需 GTK 3、WebKitGTK 4.1 和可用的图形会话。0.6 的桌面端需要这一组接口，只有 GTK 4 + WebKitGTK 6 的环境需另外安装 4.1。安装了图形依赖也可以在 KDE、XFCE 等桌面使用。建议终端使用 UTF-8、真彩色与中文字体。
+两个客户端都可以直接从解压目录运行。终端版使用 Ratatui，不依赖 GTK、WebKit、Python 或 Node.js。图形界面使用 Tauri 2，Linux 下需 GTK 3、WebKitGTK 4.1 和可用的图形会话。本版桌面端需要这一组接口，只有 GTK 4 + WebKitGTK 6 的环境需另外安装 4.1。安装了图形依赖也可以在 KDE、XFCE 等桌面使用。建议终端使用 UTF-8、真彩色与中文字体。
 
 | 环境 | 运行或构建方式 | 当前验证情况 |
 | --- | --- | --- |
@@ -13,6 +13,18 @@
 | ARM64、musl、旧版 glibc | 目标系统自行构建 | 未验证，未提供预编译包 |
 
 本地预编译文件面向 x86_64 和 glibc，构建产物中最高的必需 glibc 符号版本为 2.34。其余动态库也需要兼容。安装前可运行 `uname -m`、`getconf GNU_LIBC_VERSION` 和 `./pinedock-linux --doctor`。启动器需要 Bash 与 GNU coreutils。挂载还需 FUSE 3.12+、fusermount3 及可用的 /dev/fuse。不同 NAS 型号和 Drive Server 版本的兼容性仍待实测。
+
+### 下载与校验
+
+从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.7.0-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
+
+```sh
+grep '  PineDock-0.7.0-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.7.0-linux-x86_64.tar.gz
+cd PineDock-0.7.0-linux-x86_64
+./pinedock-linux --doctor
+./pinedock-linux
+```
 
 ## 桌面通知
 
@@ -65,7 +77,7 @@ sudo dnf install gcc gcc-c++ make pkgconf-pkg-config gtk3-devel webkit2gtk4.1-de
 make all
 make test
 ./pinedock-linux --doctor
-./pinedock-linux --gui --demo
+./pinedock-linux --gui
 ```
 
 只构建终端用 `make tui`，单独构建桌面用 `make desktop`，可选挂载用 `make fuse`。启动器寻找同目录下 `bin/` 中的程序。它会优先打开桌面，没有图形会话时自动选择终端。退出后再切换界面。

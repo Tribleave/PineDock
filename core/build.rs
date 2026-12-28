@@ -35,4 +35,20 @@ fn main() {
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("notification.rgba"), rgba).unwrap();
+    println!("cargo:rerun-if-changed=../locales/en.json");
+    let catalog: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(include_str!("../locales/en.json")).unwrap();
+    let mut lookup = String::from("fn lookup(s:&str)->Option<&'static str>{match s{\n");
+    let mut format = String::from("#[macro_export] macro_rules! trf {\n");
+    for (key, english) in catalog {
+        assert!(!english.is_empty());
+        lookup.push_str(&format!("{key:?}=>Some({english:?}),\n"));
+        // Rust format strings are checked at compile time in both languages.
+        if key.contains('{') && !key.contains("{0}") {
+            format.push_str(&format!("({key:?} $($args:tt)*)=>{{if $crate::i18n::english(){{format!({english:?} $($args)*)}}else{{format!({key:?} $($args)*)}}}};\n"));
+        }
+    }
+    lookup.push_str("_=>None}}");
+    format.push('}');
+    fs::write(out.join("catalog.rs"), lookup + &format).unwrap();
 }

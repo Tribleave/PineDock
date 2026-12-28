@@ -2,6 +2,7 @@
 //! A transfer owns only the request and a private temporary directory. The
 //! network and staging writes require neither an engine lock nor a DB handle.
 use super::*;
+use crate::i18n::tr;
 
 pub(crate) enum Prepared {
     Hit(File),
@@ -26,10 +27,10 @@ pub(crate) struct Downloaded {
 impl Transfer {
     pub fn download(self, source: &Source, space: &str) -> Result<Downloaded> {
         if matches!(source, Source::Offline) {
-            return Err("离线期间只能读取已经完整缓存的文件。".into());
+            return Err(tr("离线期间只能读取已经完整缓存的文件。").into());
         }
         if local(fs2::available_space(&self.objects))? < self.node.size as u64 + 16 * 1024 * 1024 {
-            return Err("可用磁盘空间不足，无法下载文件。".into());
+            return Err(tr("可用磁盘空间不足，无法下载文件。").into());
         }
         let staging = local(
             tempfile::Builder::new()
@@ -47,7 +48,7 @@ impl Transfer {
         )?;
         let m = local(file.metadata())?;
         if !m.is_file() || m.len() != self.node.size as u64 {
-            return Err("下载文件的类型或大小不符，未写入缓存。".into());
+            return Err(tr("下载文件的类型或大小不符，未写入缓存。").into());
         }
         local(file.set_permissions(fs::Permissions::from_mode(0o600)))?;
         Ok(Downloaded {
@@ -62,10 +63,10 @@ impl Transfer {
 impl Cache {
     pub fn prepare(&mut self, e: &Entry, pin: bool) -> Result<Prepared> {
         if e.stale && pin {
-            return Err("旧版本只能读取、导出或移除。".into());
+            return Err(tr("旧版本只能读取、导出或移除。").into());
         }
         if let Some(file) = self.open_cached(e)? {
-            let name = e.obj.as_ref().ok_or("缓存对象无效。")?;
+            let name = e.obj.as_ref().ok_or(tr("缓存对象无效。"))?;
             let now = chrono::Utc::now().timestamp_micros();
             if pin && !e.pinned {
                 if sql(self.db.execute(
@@ -73,7 +74,7 @@ impl Cache {
                     params![now, name],
                 ))? != 1
                 {
-                    return Err("文件已更改，请刷新后重试。".into());
+                    return Err(tr("文件已更改，请刷新后重试。").into());
                 }
                 self.recent.remove(name);
             } else if !e.stale {
@@ -87,7 +88,7 @@ impl Cache {
             return Ok(Prepared::Hit(file));
         }
         if e.stale {
-            return Err("旧版本的本地副本已丢失或损坏。".into());
+            return Err(tr("旧版本的本地副本已丢失或损坏。").into());
         }
         Ok(Prepared::Miss(Box::new(Transfer {
             scope: e.scope.clone(),
@@ -107,7 +108,7 @@ impl Cache {
         } = downloaded;
         let e = self.lookup(&t.scope, &t.path, None)?;
         if t.objects != self.objects || e.rev != t.rev {
-            return Err("下载期间文件已更改，请刷新后重试。".into());
+            return Err(tr("下载期间文件已更改，请刷新后重试。").into());
         }
         // A second download might already have published this revision.
         if e.cached
@@ -130,9 +131,9 @@ impl Cache {
             .file_name()
             .and_then(|s| s.to_str())
             .and_then(|s| s.strip_prefix("part-"))
-            .ok_or("暂存目录无效。")?;
+            .ok_or(tr("暂存目录无效。"))?;
         let name = format!("data-{suffix}");
-        let dest = self.object(&name).ok_or("缓存对象无效。")?;
+        let dest = self.object(&name).ok_or(tr("缓存对象无效。"))?;
         let staged = staging.path().join("complete");
         let stamp = local(file.metadata())?;
         local(fs::hard_link(&staged, &dest))?;
@@ -145,7 +146,7 @@ impl Cache {
                 params![name, digest, pin, now, e.scope, e.path, e.rev],
             ))?;
             if changed != 1 {
-                return Err("下载期间文件已更改，请刷新后重试。".into());
+                return Err(tr("下载期间文件已更改，请刷新后重试。").into());
             }
             Ok(())
         })();

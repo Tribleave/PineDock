@@ -1,4 +1,6 @@
 //! PineDock's terminal client. The core lives entirely on one worker thread.
+use pinedock_core::i18n::tr;
+use pinedock_core::trf;
 mod model;
 mod transfers;
 mod ui;
@@ -58,7 +60,7 @@ fn options() -> Result<Option<Options>, String> {
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("-h" | "--help") => {
-                println!("{HELP}");
+                println!("{}", tr(HELP));
                 return Ok(None);
             }
             Some("-V" | "--version") => {
@@ -68,7 +70,7 @@ fn options() -> Result<Option<Options>, String> {
             Some("--demo") => demo = true,
             Some(m @ ("--daemon" | "--status" | "--stop-daemon")) => {
                 if mode.replace(m.to_owned()).is_some() {
-                    return Err("一次只能选择一个服务命令。".into());
+                    return Err(tr("一次只能选择一个服务命令。").into());
                 }
             }
             Some("--mountpoint") => {
@@ -76,16 +78,16 @@ fn options() -> Result<Option<Options>, String> {
                     .next()
                     .map(PathBuf::from)
                     .filter(|p| p.is_absolute())
-                    .ok_or("请指定挂载目录的绝对路径。")?;
+                    .ok_or(tr("请指定挂载目录的绝对路径。"))?;
                 mountpoint = Some(path);
             }
-            _ => return Err(format!("参数无效。\n{HELP}")),
+            _ => return Err(trf!("参数无效。\n{HELP}", HELP = tr(HELP))),
         }
     }
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or("请设置 HOME 为绝对路径。")?;
+        .ok_or(tr("请设置 HOME 为绝对路径。"))?;
     let data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -102,15 +104,15 @@ fn options() -> Result<Option<Options>, String> {
                 demo,
             }));
         }
-        Some(_) if demo => return Err("演示选项不能与服务命令一起使用。".into()),
+        Some(_) if demo => return Err(tr("演示选项不能与服务命令一起使用。").into()),
         Some("--daemon") => service::run(root, mountpoint)?,
-        Some(_) if custom_point => return Err("请在启动服务时设置挂载目录。".into()),
+        Some(_) if custom_point => return Err(tr("请在启动服务时设置挂载目录。").into()),
         Some("--status") => println!("{}", service::status(&root)?),
         Some("--stop-daemon") => {
             service::stop(&root)?;
-            println!("PineDock 后台服务已停止。");
+            println!("{}", tr("PineDock 后台服务已停止。"));
         }
-        _ => return Err(HELP.into()),
+        _ => return Err(tr(HELP).into()),
     }
     Ok(None)
 }
@@ -171,14 +173,14 @@ fn session(jobs: &Sender<Job>, replies: Receiver<Result<Reply, String>>) -> Resu
                     .recv()
                     .ok()
                     .and_then(Result::err)
-                    .unwrap_or_else(|| "后台服务已停止。".to_string()));
+                    .unwrap_or_else(|| tr("后台服务已停止。").to_string()));
             }
         }
         if browser.busy.is_some() {
             match replies.try_recv() {
                 Ok(Err(e)) if browser.state.is_null() => return Err(e),
                 Ok(reply) => browser.complete(reply),
-                Err(TryRecvError::Disconnected) => return Err("后台服务已停止。".into()),
+                Err(TryRecvError::Disconnected) => return Err(tr("后台服务已停止。").into()),
                 Err(TryRecvError::Empty) => browser.tick = browser.tick.wrapping_add(1),
             }
             dirty = true;
@@ -228,7 +230,7 @@ fn run() -> Result<(), String> {
         return Ok(());
     };
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err("请在交互式终端运行 pinedock-tui。".into());
+        return Err(tr("请在交互式终端运行 pinedock-tui。").into());
     }
     let (jobs, requests) = mpsc::channel();
     let (tx, replies) = mpsc::channel();
@@ -238,11 +240,12 @@ fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let result = session(&jobs, replies);
     drop(jobs);
-    worker.join().map_err(|_| "后台服务意外停止。")?;
+    worker.join().map_err(|_| tr("后台服务意外停止。"))?;
     result
 }
 
 fn main() {
+    pinedock_core::i18n::apply(pinedock_core::i18n::system());
     if let Err(e) = run() {
         let _ = writeln!(
             io::stderr(),

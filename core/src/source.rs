@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Direct Synology Drive transport and compile-time demonstration data.
+use crate::i18n::tr;
 use crate::{Result, check_path, local};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -24,8 +25,10 @@ use tokio::runtime::Runtime;
 pub(crate) struct Space {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub personal: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Profile {
     pub host: String,
     pub port: u16,
@@ -70,26 +73,29 @@ pub(crate) enum Source {
 pub(crate) struct Drive {
     session: ReadSession,
     writes: HashMap<String, WriteRoot>,
+    pub channels: usize,
+    pub discovery_warning: Option<&'static str>,
     runtime: Runtime,
 }
 
 const STALE: &str = "文件已更改或移动，请刷新目录后重试。";
 pub(crate) const EVENT_UNAVAILABLE: &str = "无法使用增量事件，请重新核对完整目录。";
 // Never forward protocol errors, which may include peer-controlled strings.
-fn safe(e: Error) -> &'static str {
+pub(crate) fn safe(e: Error) -> &'static str {
     match e {
-        Error::StaleFile => STALE,
-        Error::WriteRefused => "服务器未授予写入权限或无法确认目标身份，已停止。",
+        Error::IdentityChanged => tr("服务器身份或证书与记录不符。请核对地址和证书。"),
+        Error::StaleFile => tr(STALE),
+        Error::WriteRefused => tr("服务器未授予写入权限或无法确认目标身份，已停止。"),
         Error::WriteUnconfirmed => {
-            "服务器可能已经写入，但未能确认结果。请刷新并核对远端内容，勿直接重试。"
+            tr("服务器可能已经写入，但未能确认结果。请刷新并核对远端内容，勿直接重试。")
         }
-        Error::Timeout(_) => "连接或读取超时，请检查网络",
-        Error::Tls(_) | Error::InvalidConfig(_) => "请检查证书名称、系统信任链及连接参数",
-        Error::SessionInvalid => "会话失效，请重新登录",
-        Error::DownloadPermissionDenied { .. } => "服务器拒绝下载该文件",
-        Error::Server { .. } => "服务器拒绝请求，请检查账号、密码、动态验证码及访问权限",
+        Error::Timeout(_) => tr("连接或读取超时，请检查网络"),
+        Error::Tls(_) | Error::InvalidConfig(_) => tr("请检查证书名称、系统信任链及连接参数"),
+        Error::SessionInvalid => tr("会话失效，请重新登录"),
+        Error::DownloadPermissionDenied { .. } => tr("服务器拒绝下载该文件"),
+        Error::Server { .. } => tr("服务器拒绝请求，请检查账号、密码、动态验证码及访问权限"),
         Error::Io(e) if e.kind() == io::ErrorKind::InvalidData => {
-            "TLS 验证或数据校验失败，请检查证书和服务器地址"
+            tr("TLS 验证或数据校验失败，请检查证书和服务器地址")
         }
         Error::Io(e)
             if matches!(
@@ -99,14 +105,29 @@ fn safe(e: Error) -> &'static str {
                     | io::ErrorKind::StorageFull
             ) =>
         {
-            "无法保存文件，请检查缓存空间和权限"
+            tr("无法保存文件，请检查缓存空间和权限")
         }
-        Error::Io(_) | Error::ConnectionClosed => "连接或读写失败，请检查地址、端口和网络",
-        _ => "协议或内容校验失败，请刷新目录并检查 Drive Server 兼容性",
+        Error::Io(_) | Error::ConnectionClosed => tr("连接或读写失败，请检查地址、端口和网络"),
+        _ => tr("协议或内容校验失败，请刷新目录并检查 Drive Server 兼容性"),
     }
 }
 
 impl Drive {
+    pub(crate) fn restrict(&mut self, allowed: &[Space], read_only: bool) {
+        self.writes
+            .retain(|id, _| !read_only && allowed.iter().any(|s| &s.id == id));
+    }
+    pub(crate) fn granted(&self, id: &str) -> bool {
+        self.writes.contains_key(id)
+    }
+    pub(crate) fn listing(&self, space: &str, path: &str) -> Result<Vec<Node>> {
+        let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
+        let nodes = self
+            .runtime
+            .block_on(self.session.list_dir(view, path))
+            .map_err(safe)?;
+        nodes.into_iter().map(|n| self.node(view, n)).collect()
+    }
     fn node(&self, view: u64, n: NodeInfo) -> Result<Node> {
         Ok(Node {
             version: self.session.revision(view, &n),
@@ -114,34 +135,43 @@ impl Drive {
             id: n.file_id,
             name: n.name,
             dir: n.file_type == FileType::Dir,
-            size: n.file_size.try_into().map_err(|_| "文件过大。")?,
-            mtime: n.mtime.try_into().map_err(|_| "时间戳无效。")?,
+            size: n.file_size.try_into().map_err(|_| tr("文件过大。"))?,
+            mtime: n.mtime.try_into().map_err(|_| tr("时间戳无效。"))?,
         })
     }
 
     // Runtime::block_on accepts calls from separate synchronous worker
     // threads. The session is shared without holding the Engine lock in I/O.
-    pub fn connect(p: &Profile, password: String, otp: String) -> Result<(Self, Vec<Space>)> {
+    pub fn connect(
+        p: &Profile,
+        password: String,
+        otp: String,
+        channels: usize,
+        expected: Option<&sproto::client::KnownServer>,
+    ) -> Result<(Self, Vec<Space>)> {
         let runtime = local(
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build(),
         )?;
         let client = runtime
-            .block_on(Client::connect(Config {
-                host: p.host.clone(),
-                port: Port(p.port),
-                tls: TlsMode::Verified,
-                tls_server_name: (!p.server_name.is_empty()).then(|| p.server_name.clone()),
-                trusted_ca_der: vec![],
-                device_uuid: None,
-                max_channels: MaxChannels::default(),
-                credentials: Credentials::Password {
-                    username: p.username.clone(),
-                    password,
-                    otp: (!otp.is_empty()).then_some(otp),
+            .block_on(Client::connect_checked(
+                Config {
+                    host: p.host.clone(),
+                    port: Port(p.port),
+                    tls: TlsMode::Verified,
+                    tls_server_name: (!p.server_name.is_empty()).then(|| p.server_name.clone()),
+                    trusted_ca_der: vec![],
+                    device_uuid: None,
+                    max_channels: MaxChannels(channels),
+                    credentials: Credentials::Password {
+                        username: p.username.clone(),
+                        password,
+                        otp: (!otp.is_empty()).then_some(otp),
+                    },
                 },
-            }))
+                expected,
+            ))
             .map_err(safe)?;
         let mut spaces = Vec::new();
         let mut writes = HashMap::new();
@@ -155,6 +185,7 @@ impl Drive {
             spaces.push(Space {
                 id: root.view_id.to_string(),
                 name: "我的文件".into(),
+                personal: true,
             })
         }
         let teams = runtime.block_on(client.list_shares());
@@ -172,10 +203,18 @@ impl Drive {
                     spaces.push(Space {
                         id,
                         name: share.name.clone(),
+                        personal: false,
                     })
                 }
             }
         }
+        let discovery_warning = if teams.is_err() {
+            Some(tr("团队空间列表读取失败，请重新登录后再试。"))
+        } else if matches!(&home, Err(e) if !matches!(e, Error::InvalidConfig(_))) {
+            Some(tr("个人空间读取失败，请重新登录后再试。"))
+        } else {
+            None
+        };
         if spaces.is_empty() {
             teams.map_err(safe)?;
             if let Err(e) = home
@@ -183,12 +222,14 @@ impl Drive {
             {
                 return Err(safe(e).into());
             }
-            return Err("没有允许同步和下载的空间，请检查 Drive Server 权限。".into());
+            return Err(tr("没有允许同步和下载的空间，请检查 Drive Server 权限。").into());
         }
         Ok((
             Self {
                 session: ReadSession::new(client),
+                discovery_warning,
                 writes,
+                channels,
                 runtime,
             },
             spaces,
@@ -248,7 +289,7 @@ fn demo_listing(path: &str) -> Result<Vec<Node>> {
         });
     }
     if nodes.is_empty() {
-        return Err("演示目录不存在。".into());
+        return Err(tr("演示目录不存在。").into());
     }
     Ok(nodes)
 }
@@ -264,12 +305,12 @@ impl Source {
 
     fn write_target(&self, space: &str) -> Result<(&Drive, &WriteRoot)> {
         let Self::Drive(d) = self else {
-            return Err("演示或离线空间不支持上传。".into());
+            return Err(tr("演示或离线空间不支持上传。").into());
         };
         let root = d
             .writes
             .get(space)
-            .ok_or("当前空间缺少写入权限或可验证的根身份。")?;
+            .ok_or(tr("当前空间缺少写入权限或可验证的根身份。"))?;
         Ok((d, root))
     }
 
@@ -316,9 +357,9 @@ impl Source {
     ) -> Result<Node> {
         check_path(path)?;
         let (d, root) = self.write_target(space)?;
-        let view = space.parse().map_err(|_| "空间标识无效。")?;
+        let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
         if expected.is_some_and(|n| n.dir || path.rsplit('/').next() != Some(n.name.as_str())) {
-            return Err(STALE.into());
+            return Err(tr(STALE).into());
         }
         let base = expected.map(|n| (n.id.as_str(), n.version.as_str()));
         let file = local(
@@ -328,7 +369,7 @@ impl Source {
                 .open(staged),
         )?;
         if !local(file.metadata())?.is_file() {
-            return Err("只能上传普通文件。".into());
+            return Err(tr("只能上传普通文件。").into());
         }
         let n = d
             .runtime
@@ -348,7 +389,7 @@ impl Source {
         check_path(target.from)?;
         check_path(target.to)?;
         let (d, root) = self.write_target(space)?;
-        let view = space.parse().map_err(|_| "空间标识无效。")?;
+        let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
         let n = d
             .runtime
             .block_on(d.session.rename_at(root, target))
@@ -359,7 +400,7 @@ impl Source {
     pub fn members(&self, space: &str, path: &str) -> Result<Vec<Member>> {
         check_path(path)?;
         let (d, _) = self.write_target(space)?;
-        let view = space.parse().map_err(|_| "空间标识无效。")?;
+        let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
         d.runtime
             .block_on(d.session.members_at(view, path))
             .map_err(safe)?
@@ -374,7 +415,7 @@ impl Source {
     pub fn mkdir(&self, space: &str, path: &str, parent: Option<&str>) -> Result<Node> {
         check_path(path)?;
         let (d, root) = self.write_target(space)?;
-        let view = space.parse().map_err(|_| "空间标识无效。")?;
+        let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
         let n = d
             .runtime
             .block_on(d.session.mkdir_at(root, path, parent))
@@ -385,16 +426,9 @@ impl Source {
     pub fn listing(&self, space: &str, path: &str) -> Result<Vec<Node>> {
         check_path(path)?;
         match self {
-            Self::Offline => Err("这个目录还没有本地索引，请先连接 NAS。".into()),
+            Self::Offline => Err(tr("这个目录还没有本地索引，请先连接 NAS。").into()),
             Self::Demo => demo_listing(path),
-            Self::Drive(d) => {
-                let view = space.parse().map_err(|_| "空间标识无效。")?;
-                let nodes = d
-                    .runtime
-                    .block_on(d.session.list_dir(view, path))
-                    .map_err(safe)?;
-                nodes.into_iter().map(|n| d.node(view, n)).collect()
-            }
+            Self::Drive(d) => d.listing(space, path),
         }
     }
 
@@ -414,12 +448,15 @@ impl Source {
     ) -> Result<String> {
         check_path(path)?;
         match self {
-            Self::Offline => Err("离线期间只能读取已经缓存的文件。".into()),
+            Self::Offline => Err(tr("离线期间只能读取已经缓存的文件。").into()),
             Self::Demo => {
-                let (_, bytes) = FILES.iter().find(|(name, _)| *name == path).ok_or(STALE)?;
+                let (_, bytes) = FILES
+                    .iter()
+                    .find(|(name, _)| *name == path)
+                    .ok_or(tr(STALE))?;
                 let digest = format!("{:x}", Sha256::digest(bytes));
                 if digest != node.version {
-                    return Err(STALE.into());
+                    return Err(tr(STALE).into());
                 }
                 let mut file = local(OpenOptions::new().write(true).create_new(true).open(dest))?;
                 local(file.write_all(bytes))?;
@@ -428,10 +465,10 @@ impl Source {
             }
             Self::Drive(d) => {
                 if node.dir || path.rsplit('/').next() != Some(node.name.as_str()) {
-                    return Err(STALE.into());
+                    return Err(tr(STALE).into());
                 }
-                let view = space.parse().map_err(|_| "空间标识无效。")?;
-                let size = node.size.try_into().map_err(|_| STALE)?;
+                let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
+                let size = node.size.try_into().map_err(|_| tr(STALE))?;
                 let content = d
                     .runtime
                     .block_on(d.session.download_version_at(
@@ -485,6 +522,9 @@ mod tests {
         ] {
             assert!(!safe(error).contains("private"));
         }
-        assert_eq!(safe(Error::StaleFile), STALE);
+        assert!(matches!(
+            safe(Error::StaleFile),
+            STALE | "File changed or moved. Refresh and try again."
+        ));
     }
 }
