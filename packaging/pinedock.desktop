@@ -12,3 +12,4 @@ Categories=Network;FileTransfer;
 Keywords=Synology;Drive;NAS;
 Keywords[zh_CN]=群晖;云盘;按需下载;NAS;
 StartupWMClass=pinedock-desktop
+X-GNOME-UsesNotifications=true

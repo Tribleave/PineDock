@@ -60,6 +60,30 @@ impl Lab {
 }
 
 #[test]
+fn attention_is_once_per_new_issue_even_if_the_total_stays_the_same() {
+    let mut l = Lab::new();
+    l.write("old", "left");
+    l.peer.set("/old", "right");
+    l.start();
+    assert_eq!(l.controller.attention(), (true, 0, 1));
+    assert_eq!(l.controller.attention(), (false, 0, 1));
+    l.tick().unwrap();
+    assert_eq!(l.controller.attention(), (false, 0, 1));
+    l.write("old", "right");
+    l.write("new", "left");
+    l.peer.set("/new", "right");
+    l.tick().unwrap();
+    assert_eq!(l.controller.attention(), (true, 0, 1));
+    l.write("new", "right");
+    l.tick().unwrap();
+    assert_eq!(l.controller.attention(), (false, 0, 0));
+    fs::rename(&l.dir, l.dir.with_file_name("detached")).unwrap();
+    assert!(l.tick().is_err());
+    assert_eq!(l.controller.attention(), (true, 1, 0));
+    assert_eq!(l.controller.attention(), (false, 1, 0));
+}
+
+#[test]
 fn idle_event_poll_does_not_scan_and_one_change_skips_unrelated_subtrees() {
     let mut l = Lab::new();
     for d in ["src", "src/code", "src/vendor", "photos"] {

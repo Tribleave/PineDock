@@ -45,7 +45,6 @@ import {
   FileBox,
   FolderTree,
   Archive,
-  Palette,
   Database,
 } from '@lucide/vue';
 import logo from '../../assets/pinedock.svg';
@@ -54,6 +53,7 @@ import lake from './illustrations/lake.svg';
 import coast from './illustrations/coast.svg';
 import { useDrive, stamp, bytes, type Section, type FileItem } from './drive';
 import { categories, kind, type Category } from './filetypes';
+import PreferencesDialog from './PreferencesDialog.vue';
 import TransferDialog from './TransferDialog.vue';
 import TaskDialog from './TaskDialog.vue';
 import { useTransfers } from './transfers';
@@ -624,6 +624,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
           class="dialog"
           :class="{
             wide: modal === 'preview',
+            'preferences-dialog': modal === 'prefs',
             'transfer-dialog': modal === 'transfer' || modal === 'tasks',
           }"
           role="dialog"
@@ -740,34 +741,19 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
               </button>
             </div>
           </template>
-          <template v-else-if="modal === 'prefs'">
-            <div class="medal"><Settings2 /></div>
-            <h2 id="modal-title">偏好设置</h2>
-            <p>两个界面共用缓存和离线副本。固定的文件会一直保留。</p>
-            <form @submit.prevent="setting('limit')">
-              <label
-                >缓存上限（GiB）<input
-                  v-model.number="limit"
-                  type="number"
-                  step="any"
-                  min="0.001"
-                  max="1048576"
-                  required
-              /></label>
-              <div class="pref">
-                <Palette />界面外观
-                <div class="spacer"></div>
-                <button type="button" class="btn" @click="night = !night">
-                  <component :is="night ? Moon : Sun" />{{ night ? '深色' : '浅色' }}
-                </button>
-              </div>
-              <p>PineDock 0.6.0 · Linux 开发预览版</p>
-              <div class="actions">
-                <button type="button" class="btn" @click="dialog()">关闭</button
-                ><button class="btn primary">保存设置</button>
-              </div>
-            </form>
-          </template>
+          <PreferencesDialog
+            v-else-if="modal === 'prefs'"
+            v-model:limit="limit"
+            v-model:night="night"
+            :notifications="state.notifications"
+            :update="state.update"
+            :busy="busy"
+            @check="drive.check"
+            @save="drive.saveNotifications"
+            @limit="setting('limit')"
+            @refreshed="state.update = $event"
+            @close="dialog()"
+          />
           <template v-else-if="modal === 'mount'">
             <div class="medal"><HardDrive /></div>
             <h2 id="modal-title">{{ state.mounted ? '卸载本机目录' : '挂载到本机' }}</h2>

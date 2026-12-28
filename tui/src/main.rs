@@ -41,7 +41,7 @@ const HELP: &str = "PineDock · 群晖 Drive 终端客户端
   --version, -V   查看版本
 
 按 c 登录，u 上传，y 添加双向同步，t 管理任务，Shift+Y 停止全部任务。
-按 ? 查看全部快捷键，按 q 退出。";
+按 n 设置通知与更新，按 ? 查看全部快捷键，按 q 退出。";
 
 struct Options {
     root: PathBuf,

@@ -9,7 +9,7 @@ An on-demand Synology Drive client for Linux. Browse folders, pin files for offl
 In 0.3, opening several files from a recent directory listing reuses the same metadata for up to 25 seconds. Downloads still require matching file identity, version, size and checksum. Slow transfers no longer hold the shared database lock. [Regression tests and upgrade notes (Chinese)](../CHANGELOG.md)
 
 > [!IMPORTANT]
-> This development preview can write to your NAS. The offline demo and FUSE mount remain read-only. Real NAS compatibility and kernel mounts still need hardware testing. Begin with backed-up test files. Never point two sync clients at the same local folder.
+> This development preview can write to your NAS. The offline demo and FUSE mount remain read-only. Kernel mounting was tested on Ubuntu 24.04 with a loopback TLS peer. Compatibility with real Synology hardware still needs testing. Begin with backed-up test files. Never point two sync clients at the same local folder.
 
 ## Upload and two-way sync in 0.6
 
@@ -37,6 +37,14 @@ A verified older copy can serve as the basis for a versioned download of files a
 
 For optional background sync, close any existing UI, run `./pinedock-linux --daemon` in one terminal and launch the GUI or TUI in another. The daemon uses the terminal binary. The UI attaches automatically. Closing the UI keeps approved tasks running while the service is alive. Use `--status` to inspect jobs and `--stop-daemon` to stop the service. Restarting the service requires login and confirmation. Without a daemon, closing the app ends all tasks. See the [sync guide in Chinese](SYNC.md).
 
+### Desktop notifications
+
+Choose **偏好设置 → 通知与更新** or press `n` in the terminal. Press `1`, `2` or `3` to toggle an option, Enter to save and Esc to discard. Press `t` to send a test, or `u` for a manual version check. The same settings apply to both clients and the optional daemon.
+
+By default PineDock alerts you about paused jobs and new unresolved paths. Transfer summaries are opt-in. The freedesktop user bus receives counts without filenames, paths, credentials or NAS addresses. Use `gdbus` or `notify-send` in a desktop session. Headless sync continues without either helper. Run `./pinedock-linux --doctor` to identify the current notification service.
+
+Version checks use `curl` to read the public [GitHub releases API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) on request or, with explicit opt-in, once a day while running. A newer stable release can trigger a notification. Installation is manual. [Settings screenshot](notifications.png)
+
 ## Build
 
 Install Rust 1.89 or newer, Cargo, a C toolchain and Make. The desktop build also needs Node.js 22.12 or newer, npm, GTK 3 and WebKitGTK 4.1 development headers. [Linux dependencies](LINUX.md) lists packages for Arch, Debian, Ubuntu and Fedora.
@@ -49,6 +57,8 @@ make tui
 ```
 
 Press `q` to quit. The terminal has no graphical runtime dependency. Use `make desktop` and `./pinedock-linux --gui --demo` for the desktop client. Both interfaces currently use Chinese labels. For optional read-only mounts, install FUSE 3.12+ and run `make fuse`. Run `make test` for synthetic tests and `./pinedock-linux --doctor` to inspect runtime dependencies. After `make tui`, run `make check-sync` for an isolated loopback TLS test with Python 3.9+, OpenSSL 3 and `rdiff`.
+
+Use `make check-notifications` to test delivery on a private session bus with Python GI, dbus-daemon, gdbus and notify-send. After building the FUSE bridge, `make check-mount` exercises a temporary read-only mount on systems with a working FUSE device and permissions. Both tests use synthetic data.
 
 ![Terminal client](terminal.png)
 

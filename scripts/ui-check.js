@@ -19,6 +19,8 @@ data[2780].path = '/高山.JPG';
 data[2781].name = '文档.pdf';
 data[2781].path = '/文档.pdf';
 const report = {};
+let notifications = {alerts:true,summary:false,updates:false};
+let release = {current:'0.6.1',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
 const reviewItems = [
   {
     path: 'previous.cpp',
@@ -94,9 +96,25 @@ window.onerror = (m) => {
 window.__TAURI_INTERNALS__ = {
   invoke: async (cmd, { action, kw }) => {
     ops.push(action);
+    if (action === 'notification_settings') {
+      if (Object.keys(kw).sort().join(',') !== 'alerts,summary,updates') throw Error('unexpected flags');
+      notifications = copy(kw);
+      return copy(kw);
+    }
+    if (action === 'update_status') return copy(release);
+    if (action === 'notification_test' || action === 'open_releases') {
+      if (Object.keys(kw).length) throw Error('unexpected destination');
+      return {};
+    }
+    if (action === 'check_update') {
+      release = {...release,checked:1780000000,available:true,message:'发现新版本 2.0.0'};
+      return copy(release);
+    }
     if (action === 'state')
       return {
         demo: !writable,
+        notifications:copy(notifications),
+        update:copy(release),
         writable,
         ...status(),
         online: true,
@@ -323,8 +341,40 @@ async function exercise() {
   $('.row.entry .status').click();
   await until(() => $('.status.pinned'), 'fallback after eviction');
   expectCalls('eviction', ['pin', 'cached', 'state']);
+  await notificationSettings();
   await transfers();
   document.title = 'OK ' + JSON.stringify(report);
+}
+async function notificationSettings() {
+  async function open() {
+    $('button[title="偏好设置"]').click();
+    await until(() => $('.setting-tabs'), 'settings', true);
+    $('.setting-tabs button:last-child').click();
+    await until(() => $('.notice-option') && ops.includes('update_status'), 'notifications', true);
+  }
+  await open();
+  expectCalls('openNotifications', ['update_status']);
+  const toggles = () => Array.from(document.querySelectorAll('.notice-option'));
+  const values = () => toggles().map(b => b.getAttribute('aria-checked')).join();
+  if (values() !== 'true,false,false') throw Error('unexpected defaults');
+  toggles()[1].click();
+  $('.notice-tools button').click();
+  await until(() => $('.toast')?.innerText.includes('桌面通知服务') && !$('.busy'), 'test notice',true);
+  $('.release-info button').click();
+  await until(() => $('.release-info .newer')?.innerText.includes('2.0.0') && !$('.busy'),'new version',true);
+  $('.notice-tools button:last-child').click();
+  await until(() => ops.includes('open_releases') && !$('.busy'), 'release link',true);
+  await sleep(60);
+  $('.preferences form:last-child .primary').click();
+  await until(() => !$('.dialog'), 'saved');
+  expectCalls('notifyAndCheck',['notification_test','check_update','open_releases','notification_settings']);
+  await open();
+  if (values() !== 'true,true,false' || notifications.updates) throw Error('preferences lost');
+  toggles()[2].click();
+  $('.preferences form:last-child .actions button').click();
+  await until(() => !$('.dialog'), 'discarded changes');
+  if (notifications.updates) throw Error('opted in without saving');
+  expectCalls('cancelNotifications',['update_status']);
 }
 async function transfers() {
   const button = (parent, text) =>

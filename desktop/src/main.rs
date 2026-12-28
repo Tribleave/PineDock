@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::{
     env,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::mpsc::{self, Sender},
 };
 use tauri::State;
@@ -64,6 +65,26 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
         return Err("请求格式无效".into());
     }
     let op = match action.as_str() {
+        "open_releases" => {
+            // The renderer cannot choose the destination, a local file or
+            // command arguments. Only an explicit button opens a browser.
+            if kw != json!({}) {
+                return Err("发布页参数无效。".into());
+            }
+            let mut child = Command::new("xdg-open")
+                .arg("https://github.com/Tribleave/PineDock/releases")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| "未能打开发布页，请检查 xdg-open。")?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(json!({}));
+        }
+        "notification_test" | "check_update" | "update_status" if kw == json!({}) => &action,
+        "notification_settings" => &action,
         "save" => {
             let file = kw["path"]
                 .as_str()

@@ -1,0 +1,276 @@
+<script setup lang="ts">
+import { onBeforeUnmount, ref } from 'vue';
+import {
+  Bell,
+  BellRing,
+  CloudCheck,
+  ExternalLink,
+  Moon,
+  Palette,
+  RefreshCw,
+  Settings2,
+  ShieldAlert,
+  Sun,
+} from '@lucide/vue';
+import { command, stamp, type Notifications, type ReleaseInfo } from './drive';
+const props = defineProps<{ notifications: Notifications; update: ReleaseInfo; busy: string }>();
+const emit = defineEmits<{
+  close: [];
+  limit: [];
+  save: [prefs: Notifications];
+  check: [action: 'notification_test' | 'open_releases' | 'check_update'];
+  refreshed: [update: ReleaseInfo];
+}>();
+const night = defineModel<boolean>('night', { required: true });
+const limit = defineModel<number>('limit', { required: true });
+const alerts = ref(false);
+const draft = ref({ ...props.notifications });
+const rows = [
+  {
+    key: 'alerts',
+    icon: ShieldAlert,
+    title: '同步需要处理',
+    note: '自动任务暂停或出现新的待核对项时提醒。',
+  },
+  {
+    key: 'summary',
+    icon: CloudCheck,
+    title: '传输摘要',
+    note: '合并近期上传、下载和移动，只显示数量。',
+  },
+  {
+    key: 'updates',
+    icon: RefreshCw,
+    title: '新版本提醒',
+    note: '每天检查一次 GitHub 正式版，不自动下载。',
+  },
+] as const;
+let generation = 0;
+let timer: number | undefined;
+function cancel() {
+  ++generation;
+  window.clearTimeout(timer);
+}
+onBeforeUnmount(cancel);
+async function refresh() {
+  const id = ++generation;
+  try {
+    // Read the daemon's last result. Only the explicit check button or a
+    // saved opt-in may initiate an online request.
+    const result = await command<ReleaseInfo>('update_status');
+    if (id !== generation || props.busy) return;
+    emit('refreshed', result);
+    if (result.checking) timer = window.setTimeout(refresh, 1200);
+  } catch {
+    // A manual check surfaces any connection error through the main dialog.
+  }
+}
+function select(show: boolean) {
+  cancel();
+  alerts.value = show;
+  if (show) void refresh();
+}
+function checkNow() {
+  cancel();
+  emit('check', 'check_update');
+}
+</script>
+
+<template>
+  <div class="preferences">
+    <h2 id="modal-title">偏好设置</h2>
+    <div class="setting-tabs">
+      <button :aria-pressed="!alerts" @click="select(false)"><Settings2 />常规</button>
+      <button :aria-pressed="alerts" @click="select(true)"><Bell />通知与更新</button>
+    </div>
+    <form v-show="!alerts" @submit.prevent="emit('limit')">
+      <label
+        >缓存上限（GiB）<input
+          v-model.number="limit"
+          type="number"
+          step="any"
+          min="0.001"
+          max="1048576"
+          required
+      /></label>
+      <p>桌面和终端共用缓存。清理空间时会保留固定的文件。</p>
+      <div class="pref">
+        <Palette />界面外观
+        <div class="spacer"></div>
+        <button type="button" class="btn" @click="night = !night">
+          <component :is="night ? Moon : Sun" />{{ night ? '深色' : '浅色' }}
+        </button>
+      </div>
+      <p>PineDock {{ update.current }} · Linux 开发预览版</p>
+      <div class="actions">
+        <button type="button" class="btn" @click="emit('close')">关闭</button>
+        <button class="btn primary">保存设置</button>
+      </div>
+    </form>
+    <form v-if="alerts" @submit.prevent="emit('save', draft)">
+      <button
+        v-for="row in rows"
+        :key="row.key"
+        class="notice-option"
+        type="button"
+        role="switch"
+        :aria-checked="draft[row.key]"
+        :aria-label="row.title"
+        @click="draft[row.key] = !draft[row.key]"
+      >
+        <component :is="row.icon" />
+        <span
+          ><b>{{ row.title }}</b
+          ><small>{{ row.note }}</small></span
+        >
+        <i aria-hidden="true"></i>
+      </button>
+      <div class="release-info">
+        <div>
+          <b>PineDock {{ update.current }}</b>
+          <small role="status" :class="{ warn: update.failed, newer: update.available }">
+            {{ update.message }}
+          </small>
+          <small v-if="update.checked">上次成功检查 {{ stamp(update.checked, true) }}</small>
+        </div>
+        <button type="button" class="btn" :disabled="update.checking" @click="checkNow">检查更新</button>
+      </div>
+      <div class="notice-tools">
+        <button type="button" @click="emit('check', 'notification_test')">
+          <BellRing />发送测试通知
+        </button>
+        <button type="button" @click="emit('check', 'open_releases')">
+          GitHub 发布页<ExternalLink />
+        </button>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn" @click="emit('close')">取消</button>
+        <button class="btn primary">保存设置</button>
+      </div>
+    </form>
+  </div>
+</template>
+
+<style scoped>
+.setting-tabs,
+.notice-tools,
+.release-info,
+.notice-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.setting-tabs {
+  margin: 18px 0 10px;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--tint);
+}
+.setting-tabs button {
+  flex: 1;
+  height: 34px;
+  justify-content: center;
+  color: var(--secondary);
+  font-weight: 550;
+}
+.setting-tabs button[aria-pressed='true'] {
+  background: var(--base);
+  box-shadow: 0 2px 6px #17264814;
+  color: var(--accent);
+}
+.notice-option {
+  width: 100%;
+  text-align: left;
+  white-space: normal;
+  padding: 13px 2px;
+  gap: 13px;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+}
+.notice-option:nth-child(3) {
+  border: 0;
+}
+.notice-option svg {
+  color: var(--accent);
+  width: 20px;
+  height: 20px;
+}
+.notice-option span {
+  flex: 1;
+}
+.preferences b {
+  font-size: 14px;
+  font-weight: 600;
+}
+.preferences small {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--secondary);
+  line-height: 1.5;
+}
+.notice-option i {
+  width: 35px;
+  height: 21px;
+  border-radius: 16px;
+  background: var(--dim);
+  padding: 3px;
+  transition: background 0.12s;
+}
+.notice-option i::after {
+  content: '';
+  display: block;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px #24345733;
+  transition: transform 0.12s;
+}
+.notice-option[aria-checked='true'] i {
+  background: var(--brand);
+}
+.notice-option[aria-checked='true'] i::after {
+  transform: translateX(14px);
+}
+.release-info {
+  background: var(--tint);
+  border-radius: 13px;
+  gap: 12px;
+  padding: 14px;
+  margin: 6px 0 14px;
+}
+.release-info .newer {
+  color: var(--good);
+}
+.release-info .warn {
+  color: var(--warn);
+}
+.notice-tools button {
+  color: var(--accent);
+  padding: 3px;
+  font-size: 13px;
+  gap: 6px;
+}
+.notice-tools svg,
+.setting-tabs svg {
+  width: 16px;
+  height: 16px;
+}
+@media (max-height: 650px) {
+  .notice-option {
+    padding: 9px 2px;
+  }
+  .setting-tabs {
+    margin: 12px 0 4px;
+  }
+  .release-info {
+    padding: 10px 12px;
+    margin: 4px 0 9px;
+  }
+  .actions {
+    margin-top: 14px;
+  }
+}
+</style>

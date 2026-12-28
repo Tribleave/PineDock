@@ -1007,6 +1007,16 @@ impl Coordinator {
         let tasks: Vec<_> = self.tasks.iter().map(Job::status).collect();
         json!({"sync":self.state(),"tasks":tasks,"background":false})
     }
+    pub fn attention(&mut self) -> (bool, usize, usize) {
+        let (mut changed, mut paused, mut issues) = (false, 0, 0);
+        for job in &mut self.tasks {
+            let (new, stopped, count) = job.attention();
+            changed |= new;
+            paused += usize::from(stopped);
+            issues += count;
+        }
+        (changed, paused, issues)
+    }
     pub fn detach(&mut self) {
         self.pending = None;
     }
@@ -1164,7 +1174,7 @@ impl Coordinator {
                             .iter()
                             .position(|j| &j.id == task)
                             .ok_or(EXPIRED)?;
-                        let (job, mut result) =
+                        let (mut job, mut result) =
                             match Job::start(review.id, &mut review.plan, checked, remote, root) {
                                 Ok(started) => started,
                                 Err(e) => {
@@ -1172,6 +1182,7 @@ impl Coordinator {
                                     return Err(e);
                                 }
                             };
+                        job.continue_alerts(&self.tasks[index]);
                         result["id"] = json!(job.id);
                         self.tasks[index] = job;
                         return Ok(result);

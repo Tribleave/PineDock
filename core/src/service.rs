@@ -227,6 +227,20 @@ impl Client {
     }
 
     pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
+        let mut value = self.request(action, kw)?;
+        if action == "check_update" {
+            // Wait only in the requesting UI worker. The daemon or local
+            // scheduler continues to advance transfers and collect results.
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while value["checking"] == true && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(200));
+                value = self.request("update_status", json!({}))?;
+            }
+        }
+        Ok(value)
+    }
+
+    fn request(&mut self, action: &str, kw: Value) -> Result<Value> {
         match &mut self.0 {
             Backend::Local(app, deadline) => {
                 // A queued stop or a session switch gets priority over a
@@ -316,7 +330,7 @@ fn accept(
             Mode::Stop => return Ok(Some(stream)),
             Mode::Status => command(app, "sync_status", json!({})).and_then(|mut status| {
                 let state = app.call("state", json!({}))?;
-                for key in ["online", "demo", "mounted"] {
+                for key in ["online", "demo", "mounted", "notifications", "update"] {
                     status[key] = state[key].clone();
                 }
                 status["version"] = json!(VERSION);

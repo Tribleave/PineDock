@@ -89,6 +89,9 @@ pub(super) struct Job {
     incremental: bool,
     error: Option<String>,
     issues: BTreeMap<String, &'static str>,
+    // The first scan may say "initial mismatch" and the next "unresolved".
+    // A reason change on the same unresolved path is not a new incident.
+    attention: bool,
     last: i64,
     revision: u64,
     uploaded: u64,
@@ -120,6 +123,7 @@ impl Job {
             incremental: false,
             error: None,
             issues: BTreeMap::new(),
+            attention: false,
             last: 0,
             revision: 0,
             uploaded: 0,
@@ -135,6 +139,18 @@ impl Job {
 
     pub(super) fn active(&self) -> bool {
         self.error.is_none()
+    }
+
+    pub(super) fn attention(&mut self) -> (bool, bool, usize) {
+        (
+            std::mem::take(&mut self.attention),
+            !self.active(),
+            self.issues.len(),
+        )
+    }
+
+    pub(super) fn continue_alerts(&mut self, previous: &Self) {
+        self.attention = self.issues.keys().any(|p| !previous.issues.contains_key(p));
     }
 
     pub(super) fn status(&self) -> Value {
@@ -201,6 +217,10 @@ impl Job {
             }
         }
         let result = plan.run(remote, root, true)?;
+        self.attention |= self
+            .issues
+            .keys()
+            .any(|path| !previous_issues.contains_key(path));
         let now = Instant::now();
         if region.full {
             // Arm the replacement first, then collect any hints from the old
@@ -302,6 +322,7 @@ impl Job {
     }
 
     pub(super) fn pause(&mut self, msg: &str) {
+        self.attention |= self.active();
         self.watch = None;
         self.incremental = false;
         self.scan = ScanCache::default();

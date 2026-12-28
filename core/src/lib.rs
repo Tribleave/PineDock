@@ -2,6 +2,7 @@
 //! Shared synchronous command surface for desktop, terminal and FUSE.
 mod cache;
 mod mount;
+mod notifications;
 mod pairing;
 pub mod service;
 mod shared;
@@ -60,6 +61,10 @@ fn number(v: &Value) -> Result<i64> {
 // protocol responses are never part of either settings or activity records.
 #[derive(Clone, Serialize, Deserialize)]
 struct Settings {
+    #[serde(default)]
+    notifications: notifications::Preferences,
+    #[serde(default)]
+    releases: notifications::History,
     last: Option<Profile>,
     spaces: Vec<Space>,
     space: String,
@@ -69,6 +74,8 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            notifications: notifications::Preferences::default(),
+            releases: notifications::History::default(),
             last: None,
             spaces: vec![],
             space: String::new(),
@@ -332,6 +339,7 @@ fn location(path: &Path) -> Result<PathBuf> {
 }
 
 pub struct App {
+    notices: notifications::Center,
     pairing: pairing::Coordinator,
     mount: Mount,
     engine: Arc<Mutex<Engine>>,
@@ -371,6 +379,7 @@ impl App {
         engine.select(source)?;
         let engine = Arc::new(Mutex::new(engine));
         Ok(Self {
+            notices: notifications::Center::default(),
             pairing: pairing::Coordinator::default(),
             mount: Mount::new(),
             shared: Arc::new(Shared::new(engine.clone())),
@@ -523,8 +532,20 @@ impl App {
     /// Advance at most one automatic job. No polling thread touches SQLite
     /// concurrently with interactive commands.
     pub fn pulse(&mut self) -> Result<()> {
+        if let Ok(mut engine) = self.engine.lock() {
+            self.notices.pulse(&mut engine);
+        }
         let session = self.session()?;
-        match self.pairing.pulse(&session, &self.root) {
+        let advanced = self.pairing.pulse(&session, &self.root);
+        if !matches!(advanced, Ok(None)) {
+            let prefs = self.lock()?.settings.notifications;
+            self.notices.sync(
+                prefs,
+                self.pairing.attention(),
+                advanced.as_ref().ok().and_then(Option::as_ref),
+            );
+        }
+        match advanced {
             Ok(None) => Ok(()),
             Ok(Some(v)) => {
                 if v["uploaded"] != 0
@@ -555,14 +576,34 @@ impl App {
         }
         if matches!(action, "connect" | "demo" | "offline" | "space") {
             self.pairing.stop();
+            self.notices.stop();
         }
         match action {
+            "notification_settings" => {
+                let mut engine = self
+                    .engine
+                    .lock()
+                    .map_err(|_| "本地服务异常，请重新启动。")?;
+                self.notices.configure(&mut engine, kw)
+            }
+            "notification_test" => notifications::Center::test(),
+            "check_update" | "update_status" => {
+                if action == "check_update" {
+                    self.notices.start_check();
+                }
+                Ok(self.notices.status(&self.lock()?.settings.releases))
+            }
             "upload_plan" | "sync_plan" | "sync_review" | "sync_apply" | "sync_tick"
             | "sync_stop" => {
                 let session = self.session()?;
                 let result =
                     self.pairing
                         .command(action, &kw, &session, &self.root, &self.mountpoint);
+                if matches!(action, "sync_apply" | "sync_tick" | "sync_stop") {
+                    let prefs = self.lock()?.settings.notifications;
+                    self.notices
+                        .sync(prefs, self.pairing.attention(), result.as_ref().ok());
+                }
                 if matches!(action, "sync_apply" | "sync_tick") {
                     let mut engine = self.lock()?;
                     // A lost reply can follow a successful commit. Even a failed
@@ -586,6 +627,8 @@ impl App {
                 let mut value = {
                     let engine = self.lock()?;
                     let mut value = engine.state()?;
+                    value["notifications"] = json!(engine.settings.notifications);
+                    value["update"] = self.notices.status(&engine.settings.releases);
                     value["writable"] = json!(engine.source.writable(engine.space()));
                     let mut status = self.pairing.status();
                     for key in ["sync", "tasks", "background"] {

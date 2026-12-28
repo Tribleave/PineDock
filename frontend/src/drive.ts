@@ -38,7 +38,18 @@ export type SyncStatus = {
   tasks: SyncTask[];
   background: boolean;
 };
+export type Notifications = { alerts: boolean; summary: boolean; updates: boolean };
+export type ReleaseInfo = {
+  current: string;
+  checked: number;
+  checking: boolean;
+  available: boolean;
+  failed: boolean;
+  message: string;
+};
 type State = SyncStatus & {
+  notifications: Notifications;
+  update: ReleaseInfo;
   demo: boolean;
   online: boolean;
   profile: string;
@@ -302,6 +313,30 @@ export function useDrive() {
       );
     });
   }
+  function saveNotifications(prefs: Notifications) {
+    return run('正在保存通知偏好', async () => {
+      const saved = await command<Notifications>('notification_settings', { ...prefs });
+      if (state.value) state.value.notifications = saved;
+      dialog();
+      notify('已保存通知与更新设置');
+    });
+  }
+  function check(action: 'notification_test' | 'check_update' | 'open_releases') {
+    const labels = {
+      notification_test: '正在发送测试通知',
+      check_update: '正在检查 GitHub 正式版',
+      open_releases: '正在打开发布页',
+    };
+    return run(labels[action], async () => {
+      if (action === 'check_update') {
+        const result = await command<ReleaseInfo>(action);
+        if (state.value) state.value.update = result;
+      } else {
+        await command(action);
+        if (action === 'notification_test') notify('已交给桌面通知服务，显示方式由系统设置决定');
+      }
+    });
+  }
   return {
     state,
     entries,
@@ -326,6 +361,8 @@ export function useDrive() {
     switchTo,
     fileAction,
     setting,
+    check,
+    saveNotifications,
     run,
     notify,
     load,

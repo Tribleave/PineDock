@@ -1,4 +1,4 @@
-.PHONY: all frontend desktop tui fuse check test check-sync check-mount install uninstall
+.PHONY: all frontend desktop tui fuse check test check-sync check-mount check-notifications install uninstall
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 
@@ -28,6 +28,9 @@ test:
 check-sync:
 	cargo test --locked -p sproto --lib delta::tests::rdiff_interop -- --ignored --nocapture
 	python3 scripts/check-sync.py
+
+check-notifications:
+	python3 scripts/check-notifications.py
 
 check-mount:
 	python3 scripts/check-mount.py

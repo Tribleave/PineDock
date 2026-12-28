@@ -123,6 +123,38 @@ fn export_never_overwrites_or_writes_into_managed_paths() {
 }
 
 #[test]
+fn old_settings_upgrade_and_save_only_explicit_notification_flags() {
+    let (tmp, app) = fixture();
+    let path = app.root.join("preferences.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("notifications");
+    old.as_object_mut().unwrap().remove("releases");
+    drop(app);
+    fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    let mut app = app_at(&tmp);
+    let state = app.call("state", json!({})).unwrap();
+    assert_eq!(
+        state["notifications"],
+        json!({"alerts":true,"summary":false,"updates":false})
+    );
+    assert_eq!(state["update"]["checked"], 0);
+    for bad in [
+        json!({"alerts":true}),
+        json!({"alerts":"yes","summary":false,"updates":false}),
+        json!({"alerts":true,"summary":false,"updates":false,"url":"injected"}),
+    ] {
+        assert!(app.call("notification_settings", bad).is_err());
+    }
+    let flags = json!({"alerts":false,"summary":true,"updates":false});
+    app.call("notification_settings", flags.clone()).unwrap();
+    drop(app);
+    let state = app_at(&tmp).call("state", json!({})).unwrap();
+    assert_eq!(state["notifications"], flags);
+    assert_eq!(state["stats"]["limit"], old["limit"]);
+    assert!(!fs::read_to_string(&path).unwrap().contains("injected"));
+}
+
+#[test]
 fn owner_lock_paths_and_private_settings() {
     let (tmp, mut app) = fixture();
     assert!(App::new(app.root.clone(), app.mountpoint.clone(), false).is_err());

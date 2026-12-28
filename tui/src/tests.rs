@@ -742,3 +742,41 @@ fn wrong_task_or_unrecognized_move_cannot_be_approved_in_terminal() {
         assert!(output.is_err());
     }
 }
+
+#[test]
+fn notification_preferences_can_be_tested_without_saving_or_accessing_the_nas() {
+    let mut b = browser();
+    b.state["notifications"] = json!({"alerts":true,"summary":false,"updates":false});
+    assert!(
+        screen(&mut b, 110, 27)
+            .replace(' ', "")
+            .contains("n通知与更新")
+    );
+    key(&mut b, Char('n'));
+    for (w, h) in [(26, 9), (42, 14), (90, 38)] {
+        assert!(screen(&mut b, w, h).replace(' ', "").contains("通知与更新"));
+    }
+    key(&mut b, Char('3'));
+    key(&mut b, Esc);
+    assert_eq!(b.state["notifications"]["updates"], false);
+    key(&mut b, Char('n'));
+    key(&mut b, Char('2'));
+    let test = key(&mut b, Char('t')).unwrap();
+    assert_eq!(test.action, "notification_test");
+    let previous = b.state.clone();
+    b.complete(test.execute(|a, _| match a {
+        "notification_test" => Ok(json!({})),
+        "state" => Ok(previous.clone()),
+        _ => panic!("unexpected {a}"),
+    }));
+    assert!(b.dialog.is_some());
+    let check = key(&mut b, Char('u')).unwrap();
+    assert_eq!(check.action, "check_update");
+    assert_eq!(check.kw, json!({}));
+    let save = key(&mut b, Enter).unwrap();
+    assert_eq!(save.action, "notification_settings");
+    assert_eq!(
+        save.kw,
+        json!({"alerts":true,"summary":true,"updates":false})
+    );
+}

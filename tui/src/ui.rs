@@ -472,6 +472,7 @@ fn draw_sidebar(f: &mut Frame, b: &Browser, top: u16, bottom: u16) {
             "s   切换空间",
             "a   活动记录",
             "l   缓存上限",
+            "n   通知与更新",
         ]
         .iter()
         .enumerate()
@@ -549,6 +550,7 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
     let desired = match dialog {
         Dialog::Article { .. } | Dialog::Tasks { .. } => area.height.saturating_sub(2),
         Dialog::Choose(_) => rows(&b.state["spaces"]).len().min(20) as u16 + 6,
+        Dialog::Notifications(_) => 15,
         Dialog::Confirm(..) => 11,
         Dialog::Form(form) => {
             if form.purpose == Purpose::Login {
@@ -576,6 +578,75 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
     let cap = usize::from(h - 5);
     b.page = cap;
     match dialog {
+        Dialog::Notifications(flags) => {
+            let info = &b.state["update"];
+            let title = format!("通知与更新   {}", text(&info["current"]));
+            put(f, x, y, width, &title, strong(MINT));
+            let big = h >= 13;
+            let options = if width >= 46 {
+                [
+                    "任务暂停或新冲突时提醒",
+                    "合并上传、下载和移动数量",
+                    "每日检查 GitHub 正式版，仅提醒",
+                ]
+            } else {
+                ["同步异常", "传输摘要", "每日查新"]
+            };
+            for (i, name) in options.into_iter().enumerate() {
+                let enabled = flags[i];
+                let line = format!("{}  [{}]  {name}", i + 1, if enabled { "✓" } else { " " });
+                put(
+                    f,
+                    x,
+                    y + 1 + u16::from(big) + i as u16,
+                    width,
+                    &line,
+                    fg(if enabled { MINT } else { INK }),
+                );
+            }
+            let message = b.busy.unwrap_or_else(|| {
+                if b.message.is_empty() {
+                    text(&info["message"])
+                } else {
+                    &b.message
+                }
+            });
+            let row = y + if big { 6 } else { 4 };
+            put(
+                f,
+                x,
+                row,
+                width,
+                &clean(message),
+                fg(if b.error || yes(&info["failed"]) {
+                    AMBER
+                } else {
+                    SKY
+                }),
+            );
+            if big {
+                put(
+                    f,
+                    x,
+                    row + 1,
+                    width,
+                    "https://github.com/Tribleave/PineDock/releases",
+                    fg(DIM),
+                );
+            }
+            let tools = if width >= 36 {
+                "t 测试通知   u 手动检查更新"
+            } else {
+                "t 测试  u 查新"
+            };
+            put(f, x, base - 1, width, tools, fg(INK));
+            let keys = if width >= 40 {
+                "1–3 切换开关   Enter 保存   Esc 取消"
+            } else {
+                "Enter保存 Esc取消"
+            };
+            put(f, x, base, width, keys, fg(DIM));
+        }
         Dialog::Article {
             title,
             body,

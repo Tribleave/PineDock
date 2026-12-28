@@ -114,6 +114,9 @@ impl Job {
             "sync_apply" => "正在执行传输计划",
             "sync_status" => "正在查询同步状态",
             "sync_stop" => "正在关闭自动同步",
+            "notification_settings" => "正在保存通知偏好",
+            "notification_test" => "正在发送测试通知",
+            "check_update" => "正在检查 GitHub 正式版",
             "connect" => "正在连接群晖 Drive",
             "export" => "正在另存副本",
             "pin" => "正在固定文件",
@@ -193,7 +196,14 @@ impl Job {
                 operation_error: None,
             });
         }
-        if matches!(self.action, "sync_stop" | "activity") {
+        if matches!(
+            self.action,
+            "sync_stop"
+                | "activity"
+                | "notification_settings"
+                | "notification_test"
+                | "check_update"
+        ) {
             return Ok(Reply {
                 action: self.action,
                 result,
@@ -431,6 +441,7 @@ impl Review {
 }
 
 pub enum Dialog {
+    Notifications([bool; 3]),
     Form(Form),
     Confirm(String, Job),
     Choose(usize),
@@ -786,6 +797,12 @@ impl Browser {
             return;
         }
         self.message = match r.action {
+            "notification_settings" => "已保存通知与更新设置".into(),
+            "notification_test" => "已交给桌面通知服务".into(),
+            "check_update" => {
+                self.error = yes(&r.result["failed"]);
+                clean(text(&r.result["message"]))
+            }
             "sync_stop" => {
                 if matches!(self.dialog, Some(Dialog::Tasks { .. })) {
                     self.dialog = None;
@@ -966,6 +983,30 @@ impl Browser {
                 return None;
             }
             match &mut dialog {
+                Dialog::Notifications(flags) => match code {
+                    Char(digit @ '1'..='3') => {
+                        let index = digit as usize - '1' as usize;
+                        flags[index] = !flags[index];
+                    }
+                    Char('q') | Backspace => return None,
+                    Enter => {
+                        let [alerts, summary, updates] = *flags;
+                        return Some(self.job(
+                            "notification_settings",
+                            json!({ "alerts":alerts,"summary":summary,"updates":updates }),
+                        ));
+                    }
+                    Char('t' | 'u') if key.kind == crossterm::event::KeyEventKind::Press => {
+                        self.dialog = Some(dialog);
+                        let name = if code == Char('t') {
+                            "notification_test"
+                        } else {
+                            "check_update"
+                        };
+                        return Some(self.job(name, json!({})));
+                    }
+                    _ => {}
+                },
                 Dialog::Form(f) => {
                     if code == Enter
                         && (f.active + 1 == f.fields.len()
@@ -1163,6 +1204,14 @@ impl Browser {
             }
             Char('/') => self.open_form(Purpose::Filter),
             Char('l') => self.open_form(Purpose::Limit),
+            Char('n') => {
+                let prefs = &self.state["notifications"];
+                self.dialog = Some(Dialog::Notifications([
+                    prefs["alerts"].as_bool().unwrap_or(true),
+                    yes(&prefs["summary"]),
+                    yes(&prefs["updates"]),
+                ]));
+            }
             Char('u' | 'y')
                 if !key
                     .modifiers
@@ -1309,6 +1358,7 @@ x               另存副本到新文件
 e               清除此文件的缓存或删除旧版
 Shift+U         清理当前空间未固定的缓存
 l               设置所有空间的缓存总上限
+n               通知与更新，t 测试通知，u 检查正式版
 
 上传与同步
 u               上传本机文件到当前 Drive 目录，跳过同名文件

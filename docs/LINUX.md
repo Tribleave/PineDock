@@ -6,13 +6,31 @@
 
 | 环境 | 运行或构建方式 | 当前验证情况 |
 | --- | --- | --- |
-| Arch Linux x86_64 | 使用本机版本或源码构建 | 已在 Xvfb 的 X11 会话测试 Tauri、VTE 下的 Ratatui、临时用户安装与卸载 |
-| Ubuntu 24.04 x86_64 | 源码构建或匹配运行库的二进制包 | 配置了 [GitHub Actions](https://github.com/Tribleave/PineDock/actions)，图形会话仍需实机测试 |
+| Arch Linux x86_64 | 使用本机版本或源码构建 | 已测 Tauri 的 X11 与嵌套 Wayland 窗口、VTE 下的 Ratatui、Quickshell 与 Xfce 通知、临时用户安装与卸载 |
+| Ubuntu 24.04 x86_64 | 源码构建或匹配运行库的二进制包 | [GitHub Actions](https://github.com/Tribleave/PineDock/actions) 已覆盖 WebKitGTK、模拟 NAS 和真实内核 FUSE 只读挂载。完整桌面仍待实测 |
 | Debian 12 x86_64 | 终端版可在较旧的 glibc 下运行 | 在 Arch 内核上使用 Debian 12 的 glibc 2.36 和 libgcc 运行终端、后台与本机 TLS 联调。完整 Debian 桌面尚待验证 |
 | Fedora | 优先在目标系统构建 | 尚未验证完整桌面 |
 | ARM64、musl、旧版 glibc | 目标系统自行构建 | 未验证，未提供预编译包 |
 
-本地预编译文件面向 x86_64 和 glibc，构建产物中最高的必需 glibc 符号版本为 2.34。其余动态库也需要兼容。安装前可运行 `uname -m`、`getconf GNU_LIBC_VERSION` 和 `./pinedock-linux --doctor`。启动器需要 Bash 与 GNU coreutils。挂载还需 FUSE 3.12+、fusermount3 及可用的 /dev/fuse。真实内核挂载、Wayland 和真实 NAS 连接均待验证。
+本地预编译文件面向 x86_64 和 glibc，构建产物中最高的必需 glibc 符号版本为 2.34。其余动态库也需要兼容。安装前可运行 `uname -m`、`getconf GNU_LIBC_VERSION` 和 `./pinedock-linux --doctor`。启动器需要 Bash 与 GNU coreutils。挂载还需 FUSE 3.12+、fusermount3 及可用的 /dev/fuse。不同 NAS 型号和 Drive Server 版本的兼容性仍待实测。
+
+## 桌面通知
+
+PineDock 通过用户会话 D-Bus 的 [freedesktop 通知接口](https://specifications.freedesktop.org/notification/latest/protocol.html)发送提醒。X11 和 Wayland 都能使用。先运行 `./pinedock-linux --doctor` 查看桌面和现有通知服务，再到「偏好设置 → 通知与更新」发送测试。终端按 `n` 打开，按 `t` 测试。在未安装桌面入口的解压目录中运行时，部分桌面可能显示通用图标。
+
+- **Hyprland 和 Caelestia** 可直接使用 [Quickshell 的通知服务](https://quickshell.org/docs/v0.2.1/types/Quickshell.Services.Notifications/NotificationServer/)。如果诊断已显示 `quickshell`，无需另启通知守护进程。勿扰模式或打开的侧栏可能抑制横幅，可在通知历史中查找。独立配置的合成器需要一个实现通用接口的[通知服务](https://wiki.hypr.land/useful-utilities/must-have/)。
+- **GNOME、KDE Plasma、Xfce** 使用当前会话的通知服务。先检查系统通知设置和勿扰模式。已测试 Quickshell 和 Xfce，其他桌面依据标准接口适配，尚未逐一实测。
+- **后台模式**下由 `--daemon` 所在会话发送，服务与界面请使用同一桌面用户。关闭界面后要继续接收提醒，需保留服务进程。没有会话总线时仍可同步，用 `t` 或 `--status` 查看任务。请勿用 sudo 启动桌面或服务。
+
+发送通知优先使用 `gdbus`，找不到时调用 `notify-send`，任选其一即可。Debian 和 Ubuntu 分别由 `libglib2.0-bin`、`libnotify-bin` 提供。当前版本只推送提示，操作和确认仍在客户端内完成。桌面决定显示时长、声音和历史留存。
+
+默认只提醒自动任务暂停与新的未解决路径。传输摘要开启后合并上传、下载和移动数量，连续变化通常在安静 5 秒后汇总，持续传输时最多累计约 30 秒再发送。同步正忙时提醒可能延迟。通知不包含路径、账号或错误原文，具体原因请在同步任务内查看。
+
+检查版本使用 `curl` 匿名访问 [GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)。默认关闭每日检查，手动检查不会改变开关。开启后程序运行期间每 24 小时检查一次，成功通知过的同一版本不会每天再发。只识别正式版号，忽略预发布版和普通提交。网络故障和访问限制不影响同步。点击发布页才通过 `xdg-open` 打开项目的固定网址，更新由用户自行安装。
+
+### 独立验证
+
+先运行 `make tui`。用 `make check-notifications` 在独立用户总线上测试真实进程，包含关闭界面、合并保存、重复冲突、暂停、版本源异常、无桌面以及备用通知命令。需要 Python 3.9+、PyGObject、OpenSSL 3、dbus-daemon、gdbus 和 notify-send。版本源与 NAS 均为本机测试数据，不向当前桌面发送通知。内核挂载另见[挂载测试](../fuse/README.md#验证范围)。
 
 ## 开发依赖
 

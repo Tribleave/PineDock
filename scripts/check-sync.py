@@ -565,7 +565,7 @@ def exercise_tree(conn, peer, directory, _initial):
           "four full rescans, zero retransmissions", flush=True)
 
 
-def run(peer_type, scenario, initial):
+def run(peer_type, scenario, initial, setup=None):
     version = subprocess.check_output([APP, "--version"], text=True).split()[-1]
     with tempfile.TemporaryDirectory(prefix="pd-") as tmp:
         root = Path(tmp)
@@ -577,6 +577,8 @@ def run(peer_type, scenario, initial):
             env = dict(os.environ, HOME=tmp, DBUS_SESSION_BUS_ADDRESS="", XDG_DATA_HOME=str(root / "data"),
                        XDG_CACHE_HOME=str(root / "cache"), XDG_CONFIG_HOME=str(root / "config"),
                        SSL_CERT_FILE=str(root / "ca.crt"), SSL_CERT_DIR=str(root / "empty"))
+            if setup:
+                setup(root, env)
             daemon = subprocess.Popen([APP, "--daemon"], env=env)
             try:
                 path = root / "data/pinedock-v2/service.sock"

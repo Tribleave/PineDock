@@ -960,6 +960,9 @@ code {
   gap: 10px;
   justify-content: flex-end;
 }
+.dialog.preferences-dialog {
+  width: min(480px, 94vw);
+}
 .dialog.wide {
   width: min(760px, 92vw);
 }
