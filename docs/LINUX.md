@@ -2,13 +2,14 @@
 
 ## 运行条件
 
-两个客户端都可以直接从解压目录运行。终端版使用 Ratatui，不依赖 GTK、WebKit、Python 或 Node.js。图形界面使用 Tauri 2，Linux 下需 GTK 3、WebKitGTK 4.1 和可用的图形会话。0.5 的桌面端需要这一组接口，只有 GTK 4 + WebKitGTK 6 的环境需另外安装 4.1。安装了图形依赖也可以在 KDE、XFCE 等桌面使用。建议终端使用 UTF-8、真彩色与中文字体。
+两个客户端都可以直接从解压目录运行。终端版使用 Ratatui，不依赖 GTK、WebKit、Python 或 Node.js。图形界面使用 Tauri 2，Linux 下需 GTK 3、WebKitGTK 4.1 和可用的图形会话。0.6 的桌面端需要这一组接口，只有 GTK 4 + WebKitGTK 6 的环境需另外安装 4.1。安装了图形依赖也可以在 KDE、XFCE 等桌面使用。建议终端使用 UTF-8、真彩色与中文字体。
 
 | 环境 | 运行或构建方式 | 当前验证情况 |
 | --- | --- | --- |
 | Arch Linux x86_64 | 使用本机版本或源码构建 | 已在 Xvfb 的 X11 会话测试 Tauri、VTE 下的 Ratatui、临时用户安装与卸载 |
 | Ubuntu 24.04 x86_64 | 源码构建或匹配运行库的二进制包 | 配置了 [GitHub Actions](https://github.com/Tribleave/PineDock/actions)，图形会话仍需实机测试 |
-| Debian 12、Fedora | 优先在目标系统构建 | 已单独验证两种 FUSE 共享库的回调，尚未验证完整桌面 |
+| Debian 12 x86_64 | 终端版可在较旧的 glibc 下运行 | 在 Arch 内核上使用 Debian 12 的 glibc 2.36 和 libgcc 运行终端、后台与本机 TLS 联调。完整 Debian 桌面尚待验证 |
+| Fedora | 优先在目标系统构建 | 尚未验证完整桌面 |
 | ARM64、musl、旧版 glibc | 目标系统自行构建 | 未验证，未提供预编译包 |
 
 本地预编译文件面向 x86_64 和 glibc，构建产物中最高的必需 glibc 符号版本为 2.34。其余动态库也需要兼容。安装前可运行 `uname -m`、`getconf GNU_LIBC_VERSION` 和 `./pinedock-linux --doctor`。启动器需要 Bash 与 GNU coreutils。挂载还需 FUSE 3.12+、fusermount3 及可用的 /dev/fuse。真实内核挂载、Wayland 和真实 NAS 连接均待验证。
