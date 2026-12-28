@@ -437,10 +437,7 @@ async function transfers() {
   writable = true;
   $('nav button').click();
   await until(() => button('.headline', '上传文件'), 'writable space');
-  await until(
-    () => $('.cover img')?.complete && $('.cover img').naturalWidth > 0,
-    'folder artwork',
-  );
+  await until(() => $('.folder-row .branch-toggle'), 'folder tree');
   expectCalls('writable', ['list', 'state']);
   const header = $('.headline');
   if (
@@ -448,8 +445,18 @@ async function transfers() {
     !button('.headline', '双向同步')
   )
     throw Error('Transfer toolbar clipped');
-  $('.cover').click();
-  await until(() => !$('.cover') && count() === 100, 'open folder');
+  const rootToggle = $('.branch-toggle');
+  if (rootToggle.getAttribute('aria-expanded') !== 'false') throw Error('directory eagerly expanded');
+  rootToggle.click();
+  await until(() => count() === 100 && $('.tree-note button'), 'expand one level');
+  expectCalls('treeExpand', ['list']);
+  $('.tree-note button').click();
+  await until(() => count() === 200, 'page expanded folder');
+  rootToggle.click();
+  await until(() => count() === 0 && !$('.tree-note'), 'collapse directory');
+  expectCalls('treeCollapse', []);
+  $('.folder-enter').click();
+  await until(() => !$('.folder-row') && count() === 100, 'open folder');
   expectCalls('folder', ['list', 'state']);
   button('.headline', '上传文件').click();
   await ready(() => button('.transfer', '确认上传'), 'upload confirmation');

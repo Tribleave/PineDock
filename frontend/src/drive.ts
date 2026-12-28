@@ -318,7 +318,8 @@ export function useDrive() {
           // A preview can outlive the row it came from after a quota eviction.
           const row = entries.value.find(matches);
           if (row) Object.assign(row, item);
-          else if (section !== 'all') await load();
+          else if (section === 'all') Object.assign(file, item);
+          else await load();
         }
       },
     );

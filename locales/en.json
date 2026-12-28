@@ -737,5 +737,8 @@
   "当前空间缺少写入权限或可验证的根身份。": "Missing write access or an unverified root folder.",
   "空间标识无效。": "Invalid space ID.",
   "只能上传普通文件。": "Only regular files can be uploaded.",
-  "离线期间只能读取已经缓存的文件。": "Only cached files are available offline."
+  "离线期间只能读取已经缓存的文件。": "Only cached files are available offline.",
+  "进入文件夹": "Open folder",
+  "重试": "Retry",
+  "显示更多": "Show more"
 }

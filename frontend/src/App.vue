@@ -48,9 +48,8 @@ import {
   Database,
 } from '@lucide/vue';
 import logo from '../../assets/pinedock.svg';
-import moon from './illustrations/moon.svg';
-import lake from './illustrations/lake.svg';
-import coast from './illustrations/coast.svg';
+import { pageSize, useTree } from './tree';
+import TreeNotice from './TreeNotice.vue';
 import ConnectView from './ConnectView.vue';
 import MountDialog from './MountDialog.vue';
 import { useDrive, spaceTitle, stamp, bytes, type Section, type FileItem } from './drive';
@@ -166,8 +165,6 @@ const filtered = computed(() =>
     x.name.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase()),
   ),
 );
-const covers = [moon, coast, lake];
-const folders = computed(() => filtered.value.filter((x) => x.dir));
 const category = ref<Category>('all');
 const grouped = computed(() => {
   const groups = new Map<Category, FileItem[]>([['all', []]]);
@@ -192,24 +189,65 @@ watch(category, () => {
   page.value = 1;
   menu.value = '';
 });
-const files = computed(() => {
-  const { value: key } = sort;
-  const collator = new Intl.Collator(locale.value, { numeric: true });
-  return [...(grouped.value.get(category.value) ?? [])].sort(
-    (a, b) =>
-      (asc.value ? 1 : -1) * (key === 'name' ? collator.compare(a.name, b.name) : a[key] - b[key]),
+const collator = computed(() => new Intl.Collator(locale.value, { numeric: true }));
+function compare(a: FileItem, b: FileItem) {
+  if (a.dir !== b.dir) return a.dir ? -1 : 1;
+  if (a.dir && sort.value !== 'name') return collator.value.compare(a.name, b.name);
+  const key = sort.value;
+  return (
+    (asc.value ? 1 : -1) * (key === 'name' ? collator.value.compare(a.name, b.name) : a[key] - b[key])
   );
-});
+}
+const files = computed(() => grouped.value.get(category.value) ?? []);
+const folders = computed(() =>
+  category.value === 'all' ? filtered.value.filter((row) => row.dir) : [],
+);
+const roots = computed(() => [...folders.value, ...files.value].sort(compare));
+const tree = useTree(() => roots.value.slice(0, page.value * pageSize), compare);
+const treeRows = tree.rows;
+watch(
+  [entries, layout, query, category, tab, path, () => state.value?.space, () => state.value?.profile],
+  tree.clear,
+  { flush: 'sync' },
+);
+function browseTree(e: KeyboardEvent) {
+  if (
+    !['ArrowUp', 'ArrowDown', 'ArrowRight', 'ArrowLeft'].includes(e.key) ||
+    e.altKey ||
+    e.ctrlKey ||
+    e.metaKey
+  )
+    return;
+  const current = e.target as HTMLElement;
+  if (!current.matches('.branch-toggle, .filename')) return;
+  const rows = Array.from(
+    (e.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('.branch-toggle, .filename'),
+  );
+  const i = rows.indexOf(current);
+  if (i < 0) return;
+  const expanded = current.getAttribute('aria-expanded');
+  const level = Number(current.dataset.level);
+  e.preventDefault();
+  if (e.key === 'ArrowUp') rows[i - 1]?.focus();
+  else if (e.key === 'ArrowDown') rows[i + 1]?.focus();
+  else if (e.key === 'ArrowRight') {
+    if (expanded === 'false') current.click();
+    else if (Number(rows[i + 1]?.dataset.level) > level) rows[i + 1]?.focus();
+  } else if (expanded === 'true') current.click();
+  else if (level > 0)
+    rows
+      .slice(0, i)
+      .reverse()
+      .find((n) => Number(n.dataset.level) === level - 1)
+      ?.focus();
+}
 const logs = computed(
   () =>
     state.value?.activity.filter((a) => a.message.toLowerCase().includes(query.value.toLowerCase())) ||
     [],
 );
-const pageSize = 100;
-const folderPage = ref(1);
 watch([query, path, tab], () => {
   page.value = 1;
-  folderPage.value = 1;
 });
 const status = (f: FileItem) =>
   f.stale ? t('旧版副本') : f.pinned ? t('已固定') : f.cached ? t('已缓存') : t('按需读取');
@@ -493,33 +531,16 @@ onBeforeUnmount(() => {
             <div class="empty" v-if="!logs.length"><History />{{ t('没有匹配的活动') }}</div>
           </template>
           <template v-else>
-            <section v-if="folders.length" class="folderblock">
-              <h2>
-                {{ t('文件夹') }} <span>{{ folders.length }}</span>
-              </h2>
-              <div class="folders">
-                <button
-                  v-for="(f, i) in folders.slice(0, folderPage * 24)"
-                  :key="f.path"
-                  :title="f.name"
-                  @click="enter(f.path)"
-                  class="cover"
-                  :class="'c' + (i % 3)"
-                >
-                  <img alt="" :src="covers[i % 3]" />
-                  <span class="foldericon"><Folder /></span>
-                  <b class="cut">{{ f.name }}</b>
-                  <ArrowUpRight />
-                </button>
-              </div>
-              <button v-if="folders.length > 24 * folderPage" class="more" @click="folderPage++">
-                {{ t('显示更多文件夹') }}
-              </button>
-            </section>
-            <section v-if="grouped.get('all')!.length || category !== 'all'" class="file-section">
+            <section v-if="filtered.length || category !== 'all'" class="file-section">
               <div class="toolbar">
                 <h2>
-                  {{ tab === 'all' ? t('文件') : t('文件列表') }} <span>{{ files.length }}</span>
+                  <template v-if="folders.length"
+                    >{{ t('文件夹') }} <span>{{ folders.length }}</span></template
+                  >
+                  <template v-if="files.length || !folders.length"
+                    >{{ tab === 'all' ? t('文件') : t('文件列表') }}
+                    <span>{{ files.length }}</span></template
+                  >
                 </h2>
                 <div
                   v-if="filters.length > 2 || category !== 'all'"
@@ -559,11 +580,11 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </div>
-              <div class="empty filter-empty" v-if="!files.length">
+              <div class="empty filter-empty" v-if="!roots.length">
                 <Search /><b>{{ t('没有匹配的文件 · {0}', t(categories[category])) }}</b>
                 <button class="btn" @click="category = 'all'">{{ t('显示全部类型') }}</button>
               </div>
-              <div class="row columns" v-if="layout === 'list' && files.length">
+              <div class="row columns" v-if="layout === 'list' && roots.length">
                 <button @click="order('name')">
                   {{ t('名称') }}<component v-if="sort === 'name'" :is="asc ? ArrowUp : ArrowDown" />
                 </button>
@@ -575,71 +596,134 @@ onBeforeUnmount(() => {
                   }}<component v-if="sort === 'mtime'" :is="asc ? ArrowUp : ArrowDown" /></button
                 ><span></span>
               </div>
-              <div class="files" :class="layout">
-                <div
-                  class="row entry"
-                  v-for="f in files.slice(0, page * pageSize)"
-                  :key="f.rev + f.path"
-                  @click="fileAction('preview', f)"
-                  @contextmenu.stop.prevent="popup($event, 'file', f)"
-                >
-                  <div class="name-cell">
-                    <button class="filename" :title="f.path">
-                      <span class="type" :class="kind(f)[1]"><component :is="kind(f)[0]" /></span
-                      ><span class="cut"
-                        ><b>{{ f.name }}</b
-                        ><small v-if="tab !== 'all'">{{
-                          f.path.slice(0, f.path.lastIndexOf('/')) || '/'
-                        }}</small></span
-                      >
+              <div
+                class="files"
+                :class="[layout, { 'tree-list': folders.length && layout === 'list' }]"
+                @keydown="layout === 'list' && browseTree($event)"
+              >
+                <template v-for="row in treeRows" :key="row.key">
+                  <TreeNotice
+                    v-if="row.kind !== 'node'"
+                    :kind="row.kind"
+                    :error="row.branch.error"
+                    :style="{ '--level': row.level }"
+                    @retry="tree.expand(row.item.path)"
+                    @more="row.branch.limit += pageSize"
+                  />
+                  <div v-else-if="row.item.dir" class="row folder-row" :style="{ '--level': row.level }">
+                    <button
+                      class="branch-toggle"
+                      :title="row.item.path"
+                      :data-level="row.level"
+                      :aria-expanded="layout === 'list' ? !!row.branch : undefined"
+                      :aria-busy="row.branch?.pending"
+                      @click="layout === 'list' ? tree.toggle(row.item.path) : enter(row.item.path)"
+                    >
+                      <ChevronRight v-if="layout === 'list'" class="disclosure" />
+                      <component :is="row.branch ? FolderOpen : Folder" class="folder-symbol" />
+                      <span class="cut">{{ row.item.name }}</span>
                     </button>
-                    <div class="quick" @click.stop>
-                      <button
-                        class="icon quick-pin"
-                        v-if="!f.stale"
-                        :disabled="!state.online && !f.cached"
-                        :title="(f.pinned ? t('取消固定') : t('固定到本机')) + ' · ' + f.name"
-                        :aria-label="(f.pinned ? t('取消固定') : t('固定到本机')) + ' · ' + f.name"
-                        @click="togglePin(f)"
-                      >
-                        <component :is="f.pinned ? PinOff : Pin" />
-                      </button>
-                      <button
-                        class="icon quick-save"
-                        :disabled="!state.online && !f.cached"
-                        :title="t('另存副本 · ') + f.name"
-                        :aria-label="t('另存副本 · ') + f.name"
-                        @click="fileAction('save', f)"
-                      >
-                        <Download />
-                      </button>
-                    </div>
+                    <time v-if="layout === 'list'" :title="stamp(row.item.mtime, true)">{{
+                      stamp(row.item.mtime)
+                    }}</time>
+                    <button
+                      v-if="layout === 'list'"
+                      class="icon folder-enter"
+                      :title="t('进入文件夹') + ' · ' + row.item.name"
+                      @click="enter(row.item.path)"
+                    >
+                      <ArrowUpRight />
+                    </button>
                   </div>
-                  <button
-                    :disabled="f.stale || (!state.online && !f.cached)"
-                    :title="f.stale ? t('已保留的旧版本') : f.pinned ? t('取消固定') : t('固定到本机')"
-                    class="status"
-                    :class="{ pinned: f.pinned, cached: f.cached, stale: f.stale }"
-                    @click.stop="togglePin(f)"
+                  <div
+                    v-else
+                    class="row entry"
+                    :style="{ '--level': row.level }"
+                    @click="fileAction('preview', row.item)"
+                    @contextmenu.stop.prevent="popup($event, 'file', row.item)"
                   >
-                    <component
-                      :is="f.stale ? Archive : f.pinned ? Pin : f.cached ? CloudCheck : Cloud"
-                    />{{ status(f) }}
-                  </button>
-                  <span class="size">{{ bytes(f.size) }}</span><time :title="stamp(f.mtime, true)">{{
-                    stamp(f.mtime)
-                  }}</time>
-                  <button
-                    class="icon dots"
-                    :title="t('更多操作 · ') + f.name"
-                    @click.stop="popup($event, 'file', f)"
-                  >
-                    <Ellipsis />
-                  </button>
-                </div>
+                    <div class="name-cell">
+                      <button class="filename" :data-level="row.level" :title="row.item.path">
+                        <span class="type" :class="kind(row.item)[1]"
+                          ><component :is="kind(row.item)[0]" /></span
+                        ><span class="cut"
+                          ><b>{{ row.item.name }}</b
+                          ><small v-if="tab !== 'all'">{{
+                            row.item.path.slice(0, row.item.path.lastIndexOf('/')) || '/'
+                          }}</small></span
+                        >
+                      </button>
+                      <div class="quick" @click.stop>
+                        <button
+                          class="icon quick-pin"
+                          v-if="!row.item.stale"
+                          :disabled="!state.online && !row.item.cached"
+                          :title="
+                            (row.item.pinned ? t('取消固定') : t('固定到本机')) + ' · ' + row.item.name
+                          "
+                          :aria-label="
+                            (row.item.pinned ? t('取消固定') : t('固定到本机')) + ' · ' + row.item.name
+                          "
+                          @click="togglePin(row.item)"
+                        >
+                          <component :is="row.item.pinned ? PinOff : Pin" />
+                        </button>
+                        <button
+                          class="icon quick-save"
+                          :disabled="!state.online && !row.item.cached"
+                          :title="t('另存副本 · ') + row.item.name"
+                          :aria-label="t('另存副本 · ') + row.item.name"
+                          @click="fileAction('save', row.item)"
+                        >
+                          <Download />
+                        </button>
+                      </div>
+                    </div>
+                    <button
+                      :disabled="row.item.stale || (!state.online && !row.item.cached)"
+                      :title="
+                        row.item.stale
+                          ? t('已保留的旧版本')
+                          : row.item.pinned
+                            ? t('取消固定')
+                            : t('固定到本机')
+                      "
+                      class="status"
+                      :class="{
+                        pinned: row.item.pinned,
+                        cached: row.item.cached,
+                        stale: row.item.stale,
+                      }"
+                      @click.stop="togglePin(row.item)"
+                    >
+                      <component
+                        :is="
+                          row.item.stale
+                            ? Archive
+                            : row.item.pinned
+                              ? Pin
+                              : row.item.cached
+                                ? CloudCheck
+                                : Cloud
+                        "
+                      />{{ status(row.item) }}
+                    </button>
+                    <span class="size">{{ bytes(row.item.size) }}</span><time
+                      :title="stamp(row.item.mtime, true)"
+                      >{{ stamp(row.item.mtime) }}</time
+                    >
+                    <button
+                      class="icon dots"
+                      :title="t('更多操作 · ') + row.item.name"
+                      @click.stop="popup($event, 'file', row.item)"
+                    >
+                      <Ellipsis />
+                    </button>
+                  </div>
+                </template>
               </div>
-              <button v-if="files.length > page * pageSize" class="more" @click="page++">
-                {{ t('显示更多文件') }}
+              <button v-if="roots.length > page * pageSize" class="more" @click="page++">
+                {{ folders.length ? t('显示更多') : t('显示更多文件') }}
               </button>
             </section>
             <div class="empty" v-if="!filtered.length && category === 'all'">
