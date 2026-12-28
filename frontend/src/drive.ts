@@ -2,7 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { computed, ref } from 'vue';
 
 export type Section = 'all' | 'pins' | 'cache' | 'activity';
-export type Modal = '' | 'login' | 'prefs' | 'preview' | 'clear' | 'mount' | 'evict' | 'transfer';
+export type Modal =
+  '' | 'login' | 'prefs' | 'preview' | 'clear' | 'mount' | 'evict' | 'transfer' | 'tasks';
 export type FileItem = {
   name: string;
   path: string;
@@ -15,13 +16,31 @@ export type FileItem = {
   stale: boolean;
 };
 type Profile = { host: string; port: number; username: string; server_name: string };
-type State = {
+export type SyncTask = {
+  id: string;
+  local: string;
+  path: string;
+  active: boolean;
+  watching: boolean;
+  incremental: boolean;
+  last: number;
+  uploaded: number;
+  downloaded: number;
+  conflicts: number;
+  issues: string[];
+  error: string;
+  revision: number;
+};
+export type SyncStatus = {
+  tasks: SyncTask[];
+  background: boolean;
+};
+type State = SyncStatus & {
   demo: boolean;
   online: boolean;
   profile: string;
   mounted: boolean;
   writable?: boolean;
-  sync?: { local: string; path: string } | null;
   mountpoint: string;
   mountReason?: string;
   hasSaved: boolean;
@@ -94,8 +113,10 @@ export function useDrive() {
     if (next === 'prefs' && state.value) limit.value = state.value.stats.limit / gib;
     if (next !== 'preview') preview.value = undefined;
   }
+  let generation = 0;
   async function run(label: string, task: () => Promise<void>) {
     if (busy.value) return;
+    generation++;
     busy.value = label;
     error.value = '';
     toast.value = '';
@@ -122,6 +143,18 @@ export function useDrive() {
     }
     entries.value = rows;
     await update();
+  }
+  // A background response must never replace a newer selection, login or file action.
+  async function refreshAfterSync() {
+    const current = generation;
+    const { section, path } = place.value;
+    if (section === 'all') {
+      const result = await command<{ entries: FileItem[] }>('list', { path, refresh: true });
+      if (generation === current) entries.value = result.entries;
+    } else if (section === 'activity') {
+      const result = await command<State>('state');
+      if (generation === current && state.value) state.value.activity = result.activity;
+    }
   }
   function resetView() {
     query.value = '';
@@ -294,5 +327,6 @@ export function useDrive() {
     notify,
     load,
     update,
+    refreshAfterSync,
   };
 }

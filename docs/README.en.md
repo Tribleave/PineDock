@@ -11,15 +11,17 @@ In 0.3, opening several files from a recent directory listing reuses the same me
 > [!IMPORTANT]
 > This development preview can write to your NAS. The offline demo and FUSE mount remain read-only. Real NAS compatibility and kernel mounts still need hardware testing. Begin with backed-up test files. Never point two sync clients at the same local folder.
 
-## Upload and two-way sync in 0.4
+## Upload and two-way sync in 0.5
 
-Version 0.4.1 remembers unresolved conflicts and uncertain folder uploads across restarts. Automatic scans can reuse local hashes for unchanged files on supported filesystems. Both directory trees are still enumerated. See [design decisions and measurements in Chinese](SYNC-DESIGN.md).
+PineDock remembers unresolved conflicts and uncertain folder uploads across restarts. Automatic jobs monitor local edits with inotify, poll Drive events about every 30 seconds and check the affected directories. Periodic full checks reconcile missed changes. Modified files still transfer in full. See [design decisions and measurements in Chinese](SYNC-DESIGN.md).
 
 In a writable Drive folder, select **上传文件** or press `u` to upload a new file. A name collision skips the upload. Choose **双向同步** or press `y` to pair the current remote folder with a local folder. Check both paths and the preview before approving. The preview may download files to verify equal content.
 
 New files and one-sided edits propagate in either direction. Conflicting edits and one-sided deletions are skipped. Folder sync skips dotfiles. Old content is retained in `.pinedock-history` under the local folder. This history has no size limit. Uploads are read back for verification. An uncertain receipt stops the task, so check the server before retrying.
 
-The default is a single run. Opt in to checks every five minutes while the app is open. In the terminal press `t` and confirm with `y`, then Shift+Y to stop future checks. Only one automatic pair is active at a time. Switching accounts or spaces, exiting or a transfer error stops the task. See the [sync guide in Chinese](SYNC.md).
+The default is a single run. In the terminal press `t` on the preview and confirm with `y` for automatic sync. Add more pairs in the same space using disjoint local and remote folders. From the browser press `t` to manage jobs, use the arrow keys to select a job and press `x` then `y` to stop it. Shift+Y stops all jobs. Switching accounts or spaces ends all jobs.
+
+For optional background sync, close any existing UI, run `./pinedock-linux --daemon` in one terminal and launch the GUI or TUI in another. The daemon uses the terminal binary. The UI attaches automatically. Closing the UI keeps approved tasks running while the service is alive. Use `--status` to inspect jobs and `--stop-daemon` to stop the service. Restarting the service requires login and confirmation. Without a daemon, closing the app ends all tasks. See the [sync guide in Chinese](SYNC.md).
 
 ## Build
 
@@ -42,6 +44,6 @@ Select **连接 NAS** or press `c` in the terminal. Use a directly reachable add
 
 Folders are listed on demand. Reading a file fetches its full contents. Thumbnailers and indexers can trigger downloads through a mounted filesystem. Pin with `p`, export to a new file with `x`, search with `/`, and show help with `?`. Pinned versions survive cache cleanup and can exceed the default 2 GiB budget.
 
-Cache data, usernames and metadata live under `$XDG_DATA_HOME/pinedock-v2`, usually `~/.local/share/pinedock-v2`. Version 0.4 reuses the 0.2 and 0.3 data directory. Unindexed regular files found in the object directory are preserved and reported separately across all spaces, outside the limit. Cached content is unencrypted. Passwords and one-time codes are not persisted in the profile. Keep exported copies outside sync folders to avoid accidental uploads.
+Cache data, usernames and metadata live under `$XDG_DATA_HOME/pinedock-v2`, usually `~/.local/share/pinedock-v2`. Version 0.5 uses the same data directory as 0.2 through 0.4. Unindexed regular files found in the object directory are preserved and reported separately across all spaces, outside the limit. Cached content is unencrypted. Passwords and one-time codes are not persisted in the profile. Keep exported copies outside sync folders to avoid accidental uploads.
 
 Independent, AI-assisted software under the [MIT license](../LICENSE). PineDock adapts the native protocol from [Drive Native](https://github.com/Austrust/drive-native) and [sproto](https://github.com/m1guelpf/sproto). See [credits](../NOTICE.md) and [security reporting](../SECURITY.md).

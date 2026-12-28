@@ -1,0 +1,12 @@
+# Optional systemd user unit for the default per-user installation.
+[Unit]
+Description=PineDock sync service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/pinedock --daemon
+UMask=0077
+TimeoutStopSec=35min
+
+[Install]
+WantedBy=default.target

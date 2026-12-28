@@ -62,6 +62,7 @@ import lake from './illustrations/lake.svg';
 import coast from './illustrations/coast.svg';
 import { useDrive, stamp, bytes, type Section, type FileItem } from './drive';
 import TransferDialog from './TransferDialog.vue';
+import TaskDialog from './TaskDialog.vue';
 import { useTransfers } from './transfers';
 const drive = useDrive();
 const {
@@ -89,7 +90,8 @@ const {
   fileAction,
   setting,
 } = drive;
-const { panel, writable, scheduled, next, choose, showTask, apply, pause } = useTransfers(drive);
+const { panel, writable, tasks, activeCount, attention, stale, choose, apply, stop } =
+  useTransfers(drive);
 const sections = [
   { id: 'all', title: '全部文件', icon: FolderOpen },
   { id: 'pins', title: '已固定', icon: Pin },
@@ -236,7 +238,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                 ? '本地示例'
                 : state.online
                   ? writable
-                    ? '在线 · 读写'
+                    ? state.background
+                      ? '后台 · 读写'
+                      : '在线 · 读写'
                     : '在线 · 只读'
                   : '离线浏览'
             }}</small></span
@@ -255,12 +259,21 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
             <component :is="item.icon" /><span>{{ item.title }}</span>
           </button>
           <button
-            v-if="scheduled"
+            v-if="writable || tasks.length"
             class="sync-task"
-            :title="'查看或暂停自动同步 · ' + scheduled.path"
-            @click="showTask"
+            :class="{ attention: attention || stale }"
+            title="查看和管理同步任务"
+            @click="dialog('tasks')"
           >
-            <ArrowLeftRight /><span>自动同步<small>每 5 分钟 · 查看任务</small></span>
+            <ArrowLeftRight /><span
+              >同步任务<small>{{
+                stale
+                  ? '状态暂不可用'
+                  : attention
+                    ? attention + ' 个任务需检查'
+                    : activeCount + ' 个' + (state.background ? '后台' : '前台') + '任务'
+              }}</small></span
+            >
           </button>
         </nav>
         <div class="spacer"></div>
@@ -351,12 +364,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
               <button class="btn" @click="dialog('mount')" title="只读挂载">
                 <HardDrive />{{ state.mounted ? '已挂载' : '只读挂载' }}
               </button>
-              <button
-                class="btn"
-                @click="choose('sync')"
-                :title="scheduled ? '查看或暂停当前任务' : '选择一个本地目录，与当前目录双向同步'"
-              >
-                <ArrowLeftRight />{{ scheduled ? '同步任务' : '双向同步' }}
+              <button class="btn" @click="choose('sync')" title="选择一个本地目录，与当前目录双向同步">
+                <ArrowLeftRight />双向同步
               </button>
               <button class="btn primary" @click="choose('upload')" title="将文件上传到当前目录">
                 <Upload />上传文件
@@ -566,7 +575,10 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
       <div v-if="modal && state" class="backdrop" @mousedown.self="!busy && dialog()">
         <div
           class="dialog"
-          :class="{ wide: modal === 'preview', 'transfer-dialog': modal === 'transfer' }"
+          :class="{
+            wide: modal === 'preview',
+            'transfer-dialog': modal === 'transfer' || modal === 'tasks',
+          }"
           role="dialog"
           aria-modal="true"
           aria-labelledby="modal-title"
@@ -577,12 +589,21 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
             :panel="panel"
             :space="currentSpace"
             :server="state.profile"
-            :running="!!scheduled"
-            :next="next"
+            :background="state.background"
             :busy="!!busy"
             @apply="apply"
             @close="dialog()"
-            @pause="pause"
+            @manage="dialog('tasks')"
+          />
+          <TaskDialog
+            v-else-if="modal === 'tasks'"
+            :tasks="tasks"
+            :space="currentSpace"
+            :background="state.background"
+            :stale="stale"
+            :busy="!!busy"
+            @stop="stop"
+            @close="dialog()"
           />
           <template v-else-if="modal === 'login'">
             <div class="medal"><Server /></div>
@@ -692,7 +713,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                   <component :is="night ? Moon : Sun" />{{ night ? '深色' : '浅色' }}
                 </button>
               </div>
-              <p>PineDock 0.4.1 · Linux 开发预览版</p>
+              <p>PineDock 0.5.0 · Linux 开发预览版</p>
               <div class="actions">
                 <button type="button" class="btn" @click="dialog()">关闭</button
                 ><button class="btn primary">保存设置</button>

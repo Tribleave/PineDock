@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { computed, onScopeDispose, ref, watch } from 'vue';
-import { command, type useDrive } from './drive';
+import { command, type SyncStatus, type useDrive } from './drive';
 
 type Kind = 'upload' | 'sync';
 type Pair = { local: string; path: string };
@@ -28,61 +28,81 @@ export type Panel = Pair & {
   plan?: Plan;
   result?: Outcome;
   failure?: string;
-  task?: boolean;
 };
-const interval = 5 * 60_000;
-const details = (r: Outcome) =>
-  '上传 ' + r.uploaded + ' · 下载 ' + r.downloaded + ' · 冲突 ' + r.conflicts;
 
 export function useTransfers(drive: ReturnType<typeof useDrive>) {
   const { state, busy, modal, place, run, load, dialog, update, notify } = drive;
   const writable = computed(() => state.value?.online && state.value.writable === true);
   const panel = ref<Panel>();
-  const scheduled = computed(() => state.value?.sync);
-  const lastCycle = ref<Outcome>();
-  const next = ref('');
-  let timer: number | undefined;
+  const tasks = computed(() => state.value?.tasks ?? []);
+  const active = computed(() => tasks.value.filter((task) => task.active).length);
+  const attention = computed(() => tasks.value.filter((t) => t.error || t.conflicts).length);
+  const stale = ref(false);
 
-  // A task only lives in the current core session. The timer never stores
-  // or transmits a local path, and does not restore a previous task on boot.
-  function cancelTimer() {
-    window.clearTimeout(timer);
-    next.value = '';
-  }
-  function arm() {
-    cancelTimer();
-    if (!scheduled.value || !writable.value) return;
-    next.value = new Date(Date.now() + interval).toLocaleTimeString('zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    timer = window.setTimeout(tick, interval);
-  }
-  onScopeDispose(cancelTimer);
-  const taskKey = computed(() => {
+  // The engine schedules all transfers, even with no attached UI. Only fetch
+  // status here. Ignore replies from a superseded session or foreground action.
+  let timer: number | undefined;
+  let polling = false;
+  async function poll() {
     const s = state.value;
-    return s?.sync && writable.value
-      ? JSON.stringify([s.profile, s.last.username, s.space, s.sync.local, s.sync.path])
-      : '';
-  });
-  watch(taskKey, () => {
-    lastCycle.value = undefined;
-    arm();
-  });
+    if (!s || busy.value || polling || (modal.value && modal.value !== 'tasks')) return;
+    polling = true;
+    try {
+      const result = await command<SyncStatus>('sync_status');
+      if (busy.value || s !== state.value) return;
+      stale.value = false;
+      const previous = new Map(tasks.value.map((t) => [t.id, t]));
+      const changed = result.tasks.filter((t) => {
+        const old = previous.get(t.id);
+        return !old || old.revision !== t.revision || old.error !== t.error;
+      });
+      const warnings = changed.filter((t) => {
+        const old = previous.get(t.id);
+        return (
+          (t.error && t.error !== old?.error) ||
+          (t.conflicts &&
+            (old?.conflicts !== t.conflicts || t.issues.some((issue, i) => issue !== old.issues[i])))
+        );
+      });
+      if (warnings.length && !modal.value && !drive.toast.value && !drive.error.value) {
+        notify('同步任务需要检查 · ' + warnings[0].path);
+      }
+      s.tasks = result.tasks;
+      s.background = result.background;
+      if (
+        changed.some(
+          (t) =>
+            t.uploaded || t.downloaded || t.error || previous.get(t.id)?.revision !== t.revision - 1,
+        ) ||
+        (changed.length && place.value.section === 'activity')
+      ) {
+        try {
+          await drive.refreshAfterSync();
+        } catch {
+          if (s === state.value && !busy.value) notify('目录刷新失败，请手动刷新');
+        }
+      }
+    } catch {
+      if (!busy.value && s === state.value) stale.value = true;
+    } finally {
+      polling = false;
+    }
+  }
+  watch(
+    () => !!writable.value && active.value > 0,
+    (enabled) => {
+      window.clearInterval(timer);
+      stale.value = false;
+      if (enabled) timer = window.setInterval(poll, 4000);
+    },
+  );
+  onScopeDispose(() => window.clearInterval(timer));
   watch(modal, (m) => {
     if (m !== 'transfer') panel.value = undefined;
   });
 
-  function showTask() {
-    if (!scheduled.value || busy.value) return;
-    panel.value = { kind: 'sync', ...scheduled.value, task: true, result: lastCycle.value };
-    dialog('transfer');
-  }
-
   function choose(kind: Kind) {
     if (!writable.value || place.value.section !== 'all' || busy.value) return;
-    if (kind === 'sync' && scheduled.value) return showTask();
     return run(kind === 'sync' ? '正在对比本机与远端目录' : '正在检查文件和目标目录', async () => {
       const plan = await command<Plan | { cancelled: true }>(kind + '_plan', { path: place.value.path });
       if ('cancelled' in plan) return;
@@ -91,78 +111,41 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     });
   }
 
-  async function finish(pair: Pair, kind: Kind, execute: () => Promise<Outcome>, automatic: boolean) {
-    let result: Outcome;
-    try {
-      result = await execute();
-    } catch (e) {
-      // Some writes may already have succeeded. Never submit the same plan twice.
-      panel.value = { ...pair, kind, failure: String(e) };
-      dialog('transfer');
-      await update();
-      return;
-    }
-    if (!automatic || !result.auto || panel.value?.kind === 'sync') {
-      panel.value = { ...pair, kind, result, task: automatic && result.auto };
-      dialog('transfer');
-    } else {
-      notify((result.issues.length ? '请查看同步任务 · ' : '自动同步完成 · ') + details(result));
-    }
-    try {
-      await load(place.value, true);
-    } catch (e) {
-      // Do not turn a failed post-write refresh into a retry of the write.
-      await update();
-      throw new Error('传输已结束，刷新目录失败。' + String(e));
-    } finally {
-      if (kind === 'sync' && result.auto && scheduled.value) {
-        lastCycle.value = result;
-        arm();
-      }
-    }
-  }
-
   function apply(auto: boolean) {
     const p = panel.value;
     if (!p?.plan || !writable.value || modal.value !== 'transfer' || busy.value) return;
     const { kind, path, local } = p;
     const id = p.plan.id;
-    return run(kind === 'sync' ? '正在双向同步' : '正在上传并校验文件', () =>
-      finish(
-        { local, path },
-        kind,
-        () => command<Outcome>('sync_apply', { id, auto: kind === 'sync' && auto }),
-        false,
-      ),
-    );
-  }
-
-  function tick() {
-    if (!scheduled.value || !writable.value) return;
-    // A result or task left open should not block subsequent runs. Preserve
-    // outstanding confirmations and avoid interrupting other dialogs.
-    const inspectingTask =
-      modal.value === 'transfer' && panel.value?.kind === 'sync' && !panel.value.plan;
-    if (busy.value || (modal.value && !inspectingTask)) {
-      next.value = '待空闲';
-      timer = window.setTimeout(tick, 10_000);
-      return;
-    }
-    const pair = { ...scheduled.value };
-    next.value = '';
-    return run('正在自动同步', () => finish(pair, 'sync', () => command<Outcome>('sync_tick'), true));
-  }
-
-  function pause() {
-    if (!scheduled.value || busy.value) return;
-    return run('正在暂停自动同步', async () => {
-      await command('sync_stop');
-      cancelTimer();
-      dialog();
-      notify('已暂停自动同步，两端文件均已保留');
-      await update();
+    return run(kind === 'sync' ? '正在双向同步' : '正在上传并校验文件', async () => {
+      try {
+        const result = await command<Outcome>('sync_apply', { id, auto: kind === 'sync' && auto });
+        panel.value = { kind, path, local, result };
+      } catch (e) {
+        // The write could already have succeeded. Never resubmit a consumed plan.
+        panel.value = { kind, path, local, failure: String(e) };
+        await update();
+        return;
+      }
+      try {
+        await load(place.value, true);
+      } catch (e) {
+        await update();
+        throw new Error('传输已结束，刷新目录失败。' + String(e));
+      }
     });
   }
 
-  return { panel, writable, scheduled, next, choose, showTask, apply, pause };
+  function stop(id?: string) {
+    if (busy.value || !tasks.value.length) return;
+    const selected = tasks.value.find((task) => task.id === id);
+    if (id !== undefined && !selected) return;
+    return run('正在更新同步任务', async () => {
+      await command('sync_stop', selected ? { id: selected.id } : {});
+      await update();
+      if (!tasks.value.length) dialog();
+      notify(selected && !selected.active ? '已移除任务记录' : '已停止同步，两端文件均已保留');
+    });
+  }
+
+  return { panel, writable, tasks, activeCount: active, attention, stale, choose, apply, stop };
 }

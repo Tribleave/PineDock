@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The desktop owns all local path selectors and sends commands to one worker.
 //! The renderer can request a plan but cannot supply a local source or destination.
-use pinedock_core::App;
+use pinedock_core::service;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -38,7 +38,12 @@ fn transfer_args(action: &str, kw: &Value, picked: Option<&Path>) -> Response {
             let auto = kw["auto"].as_bool().ok_or("缺少自动同步选项。")?;
             Ok(json!({"id":id,"auto":auto}))
         }
-        "sync_stop" | "sync_tick" => Ok(json!({})),
+        "sync_stop" => match kw.get("id") {
+            None => Ok(json!({})),
+            Some(Value::String(id)) if !id.is_empty() => Ok(json!({"id":id})),
+            _ => Err("同步任务编号无效。".into()),
+        },
+        "sync_status" | "sync_tick" => Ok(json!({})),
         _ => Err("不支持此操作".into()),
     }
 }
@@ -85,7 +90,7 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             kw = transfer_args(&action, &kw, Some(picked.path()))?;
             &action
         }
-        "sync_apply" | "sync_stop" | "sync_tick" => {
+        "sync_apply" | "sync_stop" | "sync_tick" | "sync_status" => {
             kw = transfer_args(&action, &kw, None)?;
             &action
         }
@@ -109,12 +114,14 @@ fn run() -> Result<(), String> {
         .unwrap_or_else(|| home.join(".local/share"))
         .join("pinedock-v2");
     let mut point = home.join("PineDock");
+    let mut custom_point = false;
     let mut demo = false;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--demo") => demo = true,
             Some("--mountpoint") => {
+                custom_point = true;
                 point = PathBuf::from(args.next().ok_or("--mountpoint 需要目录")?);
                 if !point.is_absolute() {
                     return Err("请使用绝对路径".into());
@@ -134,7 +141,7 @@ fn run() -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<Job>();
     let (ready, wait) = mpsc::sync_channel(1);
     let handle = std::thread::spawn(move || {
-        let mut app = match App::new(root, point, demo) {
+        let mut app = match service::Client::new(root, point, demo, custom_point) {
             Ok(app) => app,
             Err(error) => {
                 let _ = ready.send(Err(error));
@@ -142,7 +149,7 @@ fn run() -> Result<(), String> {
             }
         };
         let _ = ready.send(Ok(()));
-        while let Ok(Job(action, kw, reply)) = rx.recv() {
+        while let Some(Job(action, kw, reply)) = app.receive(&rx) {
             if action == "quit" {
                 break;
             }
@@ -201,8 +208,19 @@ mod tests {
             json!({"id":"test","auto":false})
         );
         assert!(transfer_args("sync_apply", &json!({"id":"test","auto":"yes"}), None).is_err());
-        for action in ["sync_tick", "sync_stop"] {
+        for action in ["sync_tick", "sync_status"] {
             assert_eq!(transfer_args(action, &kw, None).unwrap(), json!({}));
+        }
+        assert_eq!(
+            transfer_args("sync_stop", &kw, None).unwrap(),
+            json!({"id":"test"})
+        );
+        assert_eq!(
+            transfer_args("sync_stop", &json!({}), None).unwrap(),
+            json!({})
+        );
+        for invalid in [json!(null), json!(""), json!(42)] {
+            assert!(transfer_args("sync_stop", &json!({"id":invalid}), None).is_err());
         }
     }
 }

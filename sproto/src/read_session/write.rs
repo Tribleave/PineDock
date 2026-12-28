@@ -7,7 +7,7 @@ use crate::{
     Client, Error, Result,
     actions::{
         list::ShareInfo,
-        native::{EventCursor, EventKind, PersonalRoot, Watch},
+        native::{EventBatch, EventCursor, EventKind, PersonalRoot, Watch},
         transfer::receipt,
     },
     frame,
@@ -295,6 +295,46 @@ fn upload_request(
 }
 
 impl ReadSession {
+    /// A recursive watch is scoped to the selected directory's node, not
+    /// its file ID or the view's root node. Resolve the exact reviewed identity
+    /// before asking the server for hints, even when reusing a cursor.
+    pub async fn events_at(
+        &self,
+        root: &WriteRoot,
+        path: &str,
+        expected_root: &str,
+        cursor: u64,
+    ) -> Result<EventBatch> {
+        validate_path(path)?;
+        let node_id = if path == "/" {
+            if expected_root != "/" {
+                return Err(Error::StaleFile);
+            }
+            root.node
+        } else {
+            let (parent, name) = split(path)?;
+            let rows = self.list_dir(root.view, parent).await?;
+            let mut matches = rows.iter().filter(|n| n.name == name);
+            let dir = matches.next().ok_or(Error::StaleFile)?;
+            if dir.file_type != FileType::Dir
+                || dir.file_id != expected_root
+                || dir.node_id == 0
+                || matches.next().is_some()
+            {
+                return Err(Error::StaleFile);
+            }
+            dir.node_id
+        };
+        self.client
+            .pull_events(&Watch {
+                view_id: root.view,
+                node_id,
+                path: path.into(),
+                cursor: EventCursor(cursor),
+            })
+            .await
+    }
+
     pub fn restore_identity(&self) -> &str {
         self.client.restore_identity()
     }

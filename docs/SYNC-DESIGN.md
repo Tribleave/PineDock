@@ -1,6 +1,6 @@
 # PineDock 的双向同步如何决定该传什么
 
-适用于 0.4.1 开发预览版。具体操作见[同步指南](SYNC.md)。本文区分当前行为、测试观察和后续设计。
+适用于 0.5.0 开发预览版。具体操作见[同步指南](SYNC.md)。本文区分当前行为、测试观察和后续设计。
 
 假设两边原来都有同一份 `main.cpp`。电脑离线改了它，NAS 上也有人改了它。电脑的时钟快了五分钟。取时间更新的一份会丢掉 NAS 的编辑。PineDock 要回答的是，两边各自和**上次已经确认一致的内容**相比，发生了什么变化？
 
@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | [Unison 的文件档案和指纹](https://github.com/bcpierce00/unison/blob/master/src/update.ml#L1460-L1510) | 用上次同步的文件档案识别后续修改 | 保留逐路径的共同基准。每成功一项就提交一项，断线后仍能分辨已经做完的工作 |
 | [Nextcloud 的变更判断](https://github.com/nextcloud/desktop/blob/master/src/libsync/discovery.cpp#L810-L891)与[冲突处理](https://docs.nextcloud.com/server/stable/user_manual/en/desktop/conflicts.html) | 比较数据库和服务端的版本、身份，冲突时保留本地编辑的副本 | 使用 Drive 自己的 ID 和版本条件。冲突时两端原件都留在原位。代码目录中突然多一个冲突副本可能会被编译器或下一轮同步选中 |
-| [Syncthing 的扫描与分块](https://docs.syncthing.net/users/syncing.html) | 先用便宜的元数据检测变化，合并文件系统通知，定期扫描补漏 | 已做本地摘要复用。后续可加入通知。块级去重还取决于 Drive 服务端能否安全复用旧块 |
+| [Syncthing 的扫描与分块](https://docs.syncthing.net/users/syncing.html) | 先用便宜的元数据检测变化，合并文件系统通知，定期扫描补漏 | 使用 inotify、摘要复用和定期完整核对。差量内容传输需要单独实现 Drive 补丁协议 |
 | [rclone bisync 的恢复](https://rclone.org/bisync/#recover) | 保留可信清单，区分中断恢复与重试 | 保留最后确认的基准和待核对的写入。配对记录丢失就暂停自动任务 |
 | [Drive Native 的上传结果核对](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/sproto/src/actions/mutations.rs#L15-L42)与[崩溃恢复](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/drive-core/src/state.rs#L1337-L1345) | 中断后区分内容已匹配、状态不明和明确冲突 | 发送前记录意图，回执不明时重新读取。相同内容可以证明两端已经一致，无法证明最后是谁写的 |
 
@@ -49,7 +49,7 @@ PineDock 连接一台中心服务器。其他设备可以用官方客户端直�
 
 要分别统计目录访问次数、本机读取正文的字节数、远端文件传输次数。目录显示“检查了 2,785 项”本身无法说明重传了多少文件。
 
-在本机 ext4、Rust release 构建、内存模拟远端上，两端事先放入相同文件，确认配对后连续做四轮无变化的自动检查。每个版本每组做三批，交替运行，表中是 12 轮的中位耗时。旧版为 [0.4.0](https://github.com/Tribleave/PineDock/tree/ab1ccb6b914843264132ff6bf7be8db38bd09baf)。
+以下是 0.4 系列的完整扫描基准。0.5 的事件路径另见下节。在本机 ext4、Rust release 构建、内存模拟远端上，两端事先放入相同文件，确认配对后连续做四轮无变化的自动检查。每个版本每组做三批，交替运行，表中是 12 轮的中位耗时。旧版为 [0.4.0](https://github.com/Tribleave/PineDock/tree/ab1ccb6b914843264132ff6bf7be8db38bd09baf)。
 
 | 单层根目录 | 0.4.0 每轮本地正文读取 | 0.4.1 每轮本地正文读取 | 0.4.0 耗时 | 0.4.1 耗时 |
 | --- | ---: | ---: | ---: | ---: |
@@ -67,8 +67,43 @@ cargo test --locked -p pinedock-core pairing
 cargo test --release --locked -p pinedock-core idle_scan_benchmark -- --ignored --nocapture
 ```
 
-## 下一步优先做什么
+## 0.5 的增量发现与断点恢复
 
-1. **验证写入语义。** 在独立样本目录中让另一客户端在预览后和提交中途修改同一对象，检查版本冲突、目录替换、回执丢失以及重启后的实际内容。未通过前不建议接管生产目录。
-2. **降低目录遍历开销。** 当前每五分钟检查一次，两边仍遍历全部元数据。先合并本机文件系统通知，标记待核对的路径。远端可参考 Drive Native 对[接收进度](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/drive-core/src/state.rs#L1837-L1908)和[处理进度](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/drive-core/src/state.rs#L2010-L2016)的分离。先持久化事件，再核对并提交结果。通知重复、队列溢出、游标过期或恢复标识变化时重新核对完整状态。定期全量扫描继续补漏。事件只能触发检查，不能直接授权覆盖。
-3. **再考虑传输和删除优化。** 大量小文件更需要减少目录请求。分块发送仍需上传完整内容，真正的差量传输要先验证服务端块复用和版本约束。删除传播需要可靠的删除记录、范围确认和批量异常保护。当前版本不启用这两项。
+[调度器](../core/src/pairing/jobs.rs)由客户端工作线程或[独立服务](../core/src/service.rs)独占。多个任务各自持有监听器、基准、自动检查时间和状态。每次调度最多推进一组目录，轮流执行，遇到错误保留该项记录并让其他任务继续。界面只读状态，关闭窗口不影响已启动的独立服务。服务重启后，仍需登录、预览并确认。
+
+1. [Linux 监听器](../core/src/pairing/watch.rs)跟踪已核对过的目录。编辑器连续写入或原子替换时，按父目录合并，通常等待 2 秒安静期，持续事件最多合并 10 秒。目录结构变化、队列溢出或通知不完整时重新清点并重建监听。
+2. 每 30 秒拉取一次原生事件。子目录任务会在父目录核对子目录 ID，再用它的节点编号和进度拉取。开始或恢复时先完整核对。单次最多拉取 8 页，达到上限后先全量核对，再从已接收的位置继续。任务内的文件操作串行，间隔是调度目标。
+3. [事件检查点](../core/src/pairing/events.rs)参考了 Drive Native 的[接收进度](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/drive-core/src/state.rs#L1837-L1908)和[处理进度](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/drive-core/src/state.rs#L2010-L2016)。每页用一次 SQLite 写入同时保存接收位置和待核对目录。先完成三方比较、传输、校验和冲突记录，再更新已处理位置。如果中途失败，下次仍要核对这批目录。事件中携带的文件信息不能直接授权写入。
+4. 文件变化一般只重新列出受影响目录和必要的祖先目录。未涉及的子树和冲突记录保持原样。遇到新目录、目录移动、游标回退或服务端要求重新扫描时扩大检查范围。连接异常、身份或权限检查失败会暂停任务。正常每 15 分钟完整核对一次。监听或增量事件不可用时，相应检查退回约每 5 分钟一次。
+
+### 实测与复现
+
+- 在模拟根目录中放置 2,785 个两端已一致的文件。完成启动核对后，连续四轮无变化检查仅查询事件，没有再次列目录、重算本地文件摘要或传输正文。选择子目录时仍需访问父目录核对身份。
+- 在独立的本机 TCP 模拟服务上，远端修改一个子目录中的文件，客户端收到新内容，未进入旁边的无关子目录。本地连续三次保存只上传最终内容一次。另一次实验中，服务器完成写入但没有返回回执，已处理进度保持在 2，接收进度为 3。重新登录或核对时可恢复到 3，上传次数没有增加。
+- 断开界面后，独立服务仍能收到本机文件变化并上传。以上均使用合成数据，实际 NAS 的事件格式、回执和并发写入条件仍需在目标版本验证。
+
+仓库内的回归测试覆盖事件页、监听、冲突、任务调度和本机服务。请在 Linux 上运行。
+
+```sh
+cargo test --locked -p pinedock-core pairing
+cargo test --locked -p pinedock-core service
+cargo test --locked -p sproto --lib read_session::write
+```
+
+## 为什么修改一个大文件仍要整份传输
+
+[群晖 Drive 白皮书第 11 页](https://global.download.synology.com/download/Document/Software/WhitePaper/Package/SynologyDrive/All/enu/Synology_Drive_WP.pdf#page=11)说明官方客户端和服务器可以用 Delta Sync 在上传和下载时传递版本之间的补丁。需要验证的是 PineDock 与这套补丁协议的兼容性。
+
+| 层次 | 解决的问题 | 当前行为 |
+| --- | --- | --- |
+| 增量发现 | 哪些文件可能变了 | 按变更事件核对相关目录 |
+| 流式传输 | 内存是否要容纳整个文件 | 分批读写缓冲区，传输总长度仍是整个文件 |
+| 差量传输 | 文件中的哪些字节需要通过网络 | PineDock 尚未实现，大文件改动仍会整份传输 |
+
+[Drive Native 的上传代码](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/sproto/src/actions/transfer.rs#L448-L478)和 [PineDock 的上传请求](../sproto/src/read_session/write.rs#L264-L295)都使用整份快照长度，设置 `is_delta=false` 和 `refer=false`。单纯打开标记不能生成正确补丁。
+
+例如已有一个 1 GiB 文件，只改动 4 KiB。当前更新流程会先取回并校验旧版，再传完整新版，最后读回验证。若新旧文件等大，三次正文传输合计约 3 GiB。差量上传能减少中间一段，旧版和读回策略也要评估，不能仅按 4 KiB 估算总流量。
+
+启用补丁前需要确认支持能力如何协商、如何指明服务器上同一文件的精确基准版本，以及补丁的编码、校验和提交规则。测试应覆盖另一客户端抢先写入、旧基准失效、补丁损坏和提交后回执丢失。出现不确定的提交结果时仍应先核对，不能紧接着再做一次整文件覆盖。
+
+删除与改名传播另需可验证的删除记录、范围检查和批量异常保护。0.5 继续保留两端原件，不自动传播删除和改名。

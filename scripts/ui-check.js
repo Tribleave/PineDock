@@ -25,20 +25,47 @@ const stats = () => ({
 const copy = (x) => JSON.parse(JSON.stringify(x));
 let epoch = 0;
 let writable = false;
-let task = null;
-let nextTick = null;
-const pair = { local: '/tmp/example', path: '/' };
-// Advance only the sync timer. Leave normal UI animations and toasts alone.
-const realTimer = window.setTimeout.bind(window);
-const realClear = window.clearTimeout.bind(window);
-window.setTimeout = (fn, ms, ...args) => {
-  if (ms !== 300000) return realTimer(fn, ms, ...args);
-  if (nextTick) throw Error('Duplicate sync timer');
-  nextTick = fn;
+let tasks = [];
+let pollStatus = null;
+const pair = { local: '/tmp/example', path: '/work' };
+const task = {
+  id: 'work',
+  ...pair,
+  active: true,
+  watching: true,
+  incremental: true,
+  revision: 1,
+  last: 1780000000,
+  uploaded: 1,
+  downloaded: 1,
+  conflicts: 1,
+  issues: ['c.cpp'],
+  error: '',
+};
+const sibling = {
+  ...task,
+  id: 'archive',
+  path: '/archive',
+  local: '/tmp/other',
+  conflicts: 0,
+  issues: [],
+};
+const status = () => ({
+  tasks: copy(tasks),
+  background: writable,
+  sync: tasks.find((t) => t.active) ?? null,
+});
+// Advance only the status polling interval. Synchronization itself belongs to the core.
+const realTimer = window.setInterval.bind(window);
+const realClear = window.clearInterval.bind(window);
+window.setInterval = (fn, ms, ...args) => {
+  if (ms !== 4000) return realTimer(fn, ms, ...args);
+  if (pollStatus) throw Error('Duplicate status interval');
+  pollStatus = fn;
   return -100;
 };
-window.clearTimeout = (id) => {
-  if (id === -100) nextTick = null;
+window.clearInterval = (id) => {
+  if (id === -100) pollStatus = null;
   else realClear(id);
 };
 window.onerror = (m) => {
@@ -51,7 +78,7 @@ window.__TAURI_INTERNALS__ = {
       return {
         demo: !writable,
         writable,
-        sync: task,
+        ...status(),
         online: true,
         last: { port: 6690 },
         space: '1',
@@ -61,11 +88,18 @@ window.__TAURI_INTERNALS__ = {
         stats: stats(),
         evictionEpoch: epoch,
       };
-    if (action === 'list') return { entries: copy(data) };
+    if (action === 'list') {
+      if (writable && kw.path === '/') {
+        return {
+          entries: [{ ...data[0], name: 'work', path: '/work', dir: true }],
+        };
+      }
+      return { entries: copy(data) };
+    }
     if (action === 'cached')
       return { entries: copy(data.filter((row) => row.cached)) };
     if (action === 'upload_plan' || action === 'sync_plan') {
-      if (!writable || kw.path !== '/' || Object.keys(kw).length !== 1)
+      if (!writable || kw.path !== pair.path || Object.keys(kw).length !== 1)
         throw Error('Unexpected plan arguments');
       const sync = action === 'sync_plan';
       const items = [{ action: 'upload', path: 'a.cpp', reason: '' }];
@@ -93,7 +127,7 @@ window.__TAURI_INTERNALS__ = {
         Object.keys(kw).length !== 2
       )
         throw Error('Unexpected apply arguments');
-      if (sync) task = pair;
+      if (sync) tasks.push({ ...task });
       return {
         uploaded: 1,
         downloaded: sync ? 1 : 0,
@@ -102,16 +136,18 @@ window.__TAURI_INTERNALS__ = {
         auto: sync,
       };
     }
-    if (action === 'sync_tick' && task)
-      return {
-        uploaded: 0,
-        downloaded: 1,
-        conflicts: 0,
-        issues: [],
-        auto: true,
-      };
-    if (action === 'sync_stop' && task) {
-      task = null;
+    if (action === 'sync_status') {
+      if (Object.keys(kw).length !== 0)
+        throw Error('Status should take no arguments');
+      return status();
+    }
+    if (action === 'sync_stop') {
+      if (
+        Object.keys(kw).length > 1 ||
+        (kw.id && !tasks.some((t) => t.id === kw.id))
+      )
+        throw Error('Bad task selection');
+      tasks = kw.id ? tasks.filter((t) => t.id !== kw.id) : [];
       return {};
     }
     if (kw.path !== data[0].path || kw.rev !== data[0].rev)
@@ -231,6 +267,9 @@ async function transfers() {
     !button('.headline', '双向同步')
   )
     throw Error('Transfer toolbar clipped');
+  $('.cover').click();
+  await until(() => !$('.cover') && count() === 100, 'open folder');
+  expectCalls('folder', ['list', 'state']);
   button('.headline', '上传文件').click();
   await ready(() => button('.transfer', '确认上传'), 'upload confirmation');
   expectCalls('uploadPlan', ['upload_plan']);
@@ -247,8 +286,16 @@ async function transfers() {
     'upload result',
   );
   expectCalls('upload', ['upload_plan', 'sync_apply', 'list', 'state']);
-  if (nextTick) throw Error('Auto task for a single file');
+  if (pollStatus) throw Error('Auto task for a single file');
   await close();
+  // Attach to a session in which an unrelated sibling task is already active.
+  tasks = [copy(sibling)];
+  $('button[title^="刷新"]').click();
+  await until(
+    () => pollStatus && $('.sync-task').innerText.includes('后台'),
+    'background session',
+  );
+  expectCalls('attach', ['list', 'state']);
   button('.headline', '双向同步').click();
   await ready(() => $('.opt-in input'), 'sync preview');
   expectCalls('syncPlan', ['sync_plan']);
@@ -259,28 +306,65 @@ async function transfers() {
     !$('.transfer').innerText.includes('.pinedock-history')
   )
     throw Error('Unsafe plan defaults');
+  if (!$('.opt-in').innerText.includes('后台继续'))
+    throw Error('Background lifetime missing');
+  await pollStatus();
+  expectCalls('idleDuringPreview', []);
   toggle.click();
   await ready(() => button('.transfer', '同步并开启自动同步'), 'sync consent');
   button('.transfer', '同步并开启自动同步').click();
   await ready(
-    () => nextTick && $('.transfer .issues') && $('nav .sync-task'),
+    () => pollStatus && $('.transfer .issues') && $('nav .sync-task'),
     'sync result',
   );
   expectCalls('sync', ['sync_apply', 'list', 'state']);
   await close();
-  const tick = nextTick;
-  nextTick = null;
-  await tick();
-  await until(() => nextTick, 'automatic run');
-  expectCalls('tick', ['sync_tick', 'list', 'state']);
+  await pollStatus();
+  expectCalls('idle', ['sync_status']);
+  tasks[1].revision++;
+  tasks[1].uploaded = 2;
+  await pollStatus();
+  expectCalls('changed', ['sync_status', 'list']);
   $('nav .sync-task').click();
-  await ready(() => button('.transfer', '暂停自动同步'), 'task');
-  button('.transfer', '暂停自动同步').click();
-  await until(
-    () => !$('.dialog') && !nextTick && !$('nav .sync-task'),
-    'pause',
+  await ready(() => button('.tasks', '停止全部'), 'multiple tasks');
+  if (
+    document.querySelectorAll('.tasks article').length !== 2 ||
+    !$('.tasks').innerText.includes('本机监听')
+  )
+    throw Error('Incomplete task list');
+  $('.task details summary').click();
+  await ready(
+    () => $('.task details').innerText.includes('c.cpp'),
+    'conflict details',
   );
-  expectCalls('stop', ['sync_stop', 'state']);
+  tasks[0].revision++;
+  tasks[0].active = false;
+  tasks[0].error = '传输中断';
+  await pollStatus();
+  await ready(
+    () =>
+      $('.tasks').innerText.includes('传输中断') &&
+      button('.tasks', '移除记录'),
+    'task error',
+  );
+  expectCalls('failure', ['sync_status', 'list']);
+  button('.tasks', '移除记录').click();
+  await ready(
+    () => tasks.length === 1 && !button('.tasks', '停止全部'),
+    'stop one',
+  );
+  if (!pollStatus || tasks[0].id !== 'work') throw Error('Other task stopped');
+  expectCalls('stopOne', ['sync_stop', 'state']);
+  await close();
+  // Add another task in place of the stopped sibling and exercise Stop All.
+  tasks.push(copy(sibling));
+  await pollStatus();
+  expectCalls('second', ['sync_status', 'list']);
+  $('nav .sync-task').click();
+  await ready(() => button('.tasks', '停止全部'), 'stop all action');
+  button('.tasks', '停止全部').click();
+  await until(() => !$('.dialog') && !pollStatus && !tasks.length, 'stop all');
+  expectCalls('stopAll', ['sync_stop', 'state']);
 }
 window.addEventListener('load', () =>
   exercise().catch((e) => {

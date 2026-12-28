@@ -12,7 +12,9 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use model::{Browser, Job, Reply};
+#[cfg(test)]
 use pinedock_core::App;
+use pinedock_core::service;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use serde_json::json;
 use std::{
@@ -27,24 +29,31 @@ use std::{
 const HELP: &str = "PineDock · 群晖 Drive 终端客户端
 
 用法  pinedock-tui [--demo] [--mountpoint /绝对路径]
+      pinedock-tui --daemon [--mountpoint /绝对路径]
+      pinedock-tui --status | --stop-daemon
 
   --demo          打开本地演示空间
   --mountpoint    指定空目录，默认为 ~/PineDock
+  --daemon        运行独立服务，界面退出后继续同步
+  --status        输出服务和任务的 JSON 状态
+  --stop-daemon   等待当前操作结束后停止服务
   --help, -h      查看帮助
   --version, -V   查看版本
 
-按 c 登录，u 上传，y 预览双向同步计划，Shift+Y 停止自动同步。
+按 c 登录，u 上传，y 添加双向同步，t 管理任务，Shift+Y 停止全部任务。
 按 ? 查看全部快捷键，按 q 退出。";
 
 struct Options {
     root: PathBuf,
     mountpoint: PathBuf,
+    custom_point: bool,
     demo: bool,
 }
 
 fn options() -> Result<Option<Options>, String> {
     let mut demo = false;
     let mut mountpoint = None;
+    let mut mode = None;
     let mut args = env::args_os().skip(1);
     while let Some(flag) = args.next() {
         match flag.to_str() {
@@ -57,6 +66,11 @@ fn options() -> Result<Option<Options>, String> {
                 return Ok(None);
             }
             Some("--demo") => demo = true,
+            Some(m @ ("--daemon" | "--status" | "--stop-daemon")) => {
+                if mode.replace(m.to_owned()).is_some() {
+                    return Err("一次只能选择一个服务命令。".into());
+                }
+            }
             Some("--mountpoint") => {
                 let path = args
                     .next()
@@ -76,22 +90,41 @@ fn options() -> Result<Option<Options>, String> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join(".local/share"));
-    Ok(Some(Options {
-        root: data.join("pinedock-v2"),
-        mountpoint: mountpoint.unwrap_or_else(|| home.join("PineDock")),
-        demo,
-    }))
+    let root = data.join("pinedock-v2");
+    let custom_point = mountpoint.is_some();
+    let mountpoint = mountpoint.unwrap_or_else(|| home.join("PineDock"));
+    match mode.as_deref() {
+        None => {
+            return Ok(Some(Options {
+                root,
+                mountpoint,
+                custom_point,
+                demo,
+            }));
+        }
+        Some(_) if demo => return Err("演示选项不能与服务命令一起使用。".into()),
+        Some("--daemon") => service::run(root, mountpoint)?,
+        Some(_) if custom_point => return Err("请在启动服务时设置挂载目录。".into()),
+        Some("--status") => println!("{}", service::status(&root)?),
+        Some("--stop-daemon") => {
+            service::stop(&root)?;
+            println!("PineDock 后台服务已停止。");
+        }
+        _ => return Err(HELP.into()),
+    }
+    Ok(None)
 }
 
 fn worker(opts: Options, jobs: Receiver<Job>, replies: Sender<Result<Reply, String>>) {
-    let mut app = match App::new(opts.root, opts.mountpoint, opts.demo) {
-        Ok(app) => app,
-        Err(e) => {
-            let _ = replies.send(Err(e));
-            return;
-        }
-    };
-    for job in jobs {
+    let mut app =
+        match service::Client::new(opts.root, opts.mountpoint, opts.demo, opts.custom_point) {
+            Ok(app) => app,
+            Err(e) => {
+                let _ = replies.send(Err(e));
+                return;
+            }
+        };
+    while let Some(job) = app.receive(&jobs) {
         let result = job.execute(|action, args| app.call(action, args));
         if replies.send(result).is_err() {
             break;
@@ -130,7 +163,9 @@ fn session(jobs: &Sender<Job>, replies: Receiver<Result<Reply, String>>) -> Resu
         }
         if let Some(job) = next.take() {
             browser.busy = Some(job.label());
-            browser.message.clear();
+            if job.action != "sync_status" {
+                browser.message.clear();
+            }
             if jobs.send(job).is_err() {
                 return Err(replies
                     .recv()

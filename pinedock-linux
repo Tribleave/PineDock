@@ -5,6 +5,7 @@ umask 077
 here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 bin="$here/bin"
 mode=auto
+service=0
 args=()
 while (($#)); do
   case "$1" in
@@ -14,10 +15,15 @@ while (($#)); do
     --help|-h)
       printf '%s\n' 'PineDock · Synology Drive Linux 客户端' \
         'pinedock-linux [--gui | --tui] [--demo] [--mountpoint /绝对路径]' \
+        'pinedock-linux --daemon [--mountpoint /绝对路径]' \
+        'pinedock-linux --status | --stop-daemon' \
         'pinedock-linux --doctor | --version'
       exit 0 ;;
+    --daemon|--status|--stop-daemon)
+      service=1
+      args+=("$1");;
     --doctor)
-      echo "PineDock 0.4.1 · $(uname -m) · $(getconf GNU_LIBC_VERSION || true)"
+      echo "PineDock 0.5.0 · $(uname -m) · $(getconf GNU_LIBC_VERSION || true)"
       for name in desktop tui; do
         if [[ -x "$bin/pinedock-$name" ]] && "$bin/pinedock-$name" --version >/dev/null; then
           echo "$name  组件就绪"
@@ -28,11 +34,15 @@ while (($#)); do
         echo '已找到 FUSE 设备、辅助程序与桥接库，权限以实际挂载为准。'
       else echo '未找到可用的 FUSE 设备、辅助程序或桥接库，仍可在客户端内浏览文件。'; fi
       exit 0 ;;
-    --version|-V) echo 'PineDock 0.4.1'; exit 0 ;;
+    --version|-V) echo 'PineDock 0.5.0'; exit 0 ;;
     *) args+=("$1");;
   esac
   shift
 done
+if ((service)); then
+  [[ $mode != --gui ]] || { echo "请单独使用服务命令。" >&2; exit 2; }
+  mode=--tui
+fi
 if [[ $mode == auto ]]; then
   if [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} && -x "$bin/pinedock-desktop" ]] && "$bin/pinedock-desktop" --version &>/dev/null; then
     mode=--gui

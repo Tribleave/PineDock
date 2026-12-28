@@ -6,10 +6,8 @@ import {
   ArrowUpDown,
   CircleCheck,
   CircleAlert,
-  Clock3,
   Cloud,
   HardDrive,
-  Pause,
   Upload,
   TriangleAlert,
 } from '@lucide/vue';
@@ -19,11 +17,10 @@ const props = defineProps<{
   panel: Panel;
   space?: string;
   server: string;
-  running: boolean;
-  next: string;
+  background: boolean;
   busy: boolean;
 }>();
-const emit = defineEmits<{ apply: [auto: boolean]; close: []; pause: [] }>();
+const emit = defineEmits<{ apply: [auto: boolean]; close: []; manage: [] }>();
 const auto = ref(false);
 const sync = computed(() => props.panel.kind === 'sync');
 const names = {
@@ -39,7 +36,6 @@ const partial = computed(
   () => !!result.value && (result.value.conflicts > 0 || result.value.issues.length > 0),
 );
 const title = computed(() => {
-  if (props.panel.task) return '自动同步任务';
   if (props.panel.failure) return sync.value ? '同步未完成' : '上传未完成';
   if (pending.value) return sync.value ? '预览双向同步' : '确认上传文件';
   if (partial.value) return '传输结束，部分项目需检查';
@@ -62,12 +58,8 @@ const summary = computed(() => {
 <template>
   <div class="transfer">
     <div class="transfer-title">
-      <div
-        class="medal"
-        :class="{ done: result && !partial && !panel.task, trouble: panel.failure || partial }"
-      >
-        <Clock3 v-if="panel.task" />
-        <CircleAlert v-else-if="panel.failure || partial" />
+      <div class="medal" :class="{ done: result && !partial, trouble: panel.failure || partial }">
+        <CircleAlert v-if="panel.failure || partial" />
         <CircleCheck v-else-if="result" />
         <ArrowUpDown v-else-if="sync" />
         <Upload v-else />
@@ -75,8 +67,7 @@ const summary = computed(() => {
       <div>
         <h2 id="modal-title">{{ title }}</h2>
         <small v-if="pending">尚未写入，请核对两端路径和变更</small>
-        <small v-else-if="panel.task">客户端运行期间，每 5 分钟检查一次</small>
-        <small v-else-if="result && sync">{{ running ? '已开启自动同步' : '自动同步未运行' }}</small>
+        <small v-else-if="result && sync">{{ result.auto ? '已开启自动同步' : '已执行一次同步' }}</small>
       </div>
     </div>
 
@@ -127,8 +118,12 @@ const summary = computed(() => {
         <label class="opt-in">
           <input type="checkbox" v-model="auto" :disabled="busy" />
           <span
-            >每 5 分钟自动同步
-            <small>后续变更无需逐次确认。退出客户端或切换空间后停止。</small>
+            >自动同步
+            <small
+              >后续变更无需逐次确认。{{
+                background ? '关闭窗口后后台继续运行。' : '退出客户端后停止。'
+              }}切换连接或空间会停止所有任务。</small
+            >
           </span>
         </label>
       </template>
@@ -159,7 +154,6 @@ const summary = computed(() => {
         {{ panel.failure }}<br />请先刷新并检查两端文件，再重新预览变更。
       </p>
       <template v-if="result">
-        <p v-if="panel.task">最近一次同步</p>
         <div class="counts">
           <span
             ><ArrowUpFromLine />已上传 <b>{{ result.uploaded }}</b></span
@@ -178,16 +172,11 @@ const summary = computed(() => {
         </div>
         <p v-if="result.conflicts">冲突文件已跳过，请检查两端内容后手动处理。</p>
       </template>
-      <p v-if="running && sync" class="schedule">
-        <Clock3 />{{ next ? '下次检查 ' + next : '等待下一次检查' }} · 暂停后保留两端文件
-      </p>
       <div class="actions">
-        <button class="btn" v-if="running && sync" :disabled="busy" @click="emit('pause')">
-          <Pause />暂停自动同步
+        <button class="btn" v-if="result?.auto && sync" :disabled="busy" @click="emit('manage')">
+          <ArrowUpDown />管理任务
         </button>
-        <button class="btn primary" :disabled="busy" @click="emit('close')">
-          {{ panel.task ? '关闭' : '完成' }}
-        </button>
+        <button class="btn primary" :disabled="busy" @click="emit('close')">完成</button>
       </div>
     </template>
   </div>
@@ -198,7 +187,6 @@ const summary = computed(() => {
 .pair > div,
 .counts,
 .counts span,
-.schedule,
 .transfer .opt-in {
   display: flex;
   align-items: center;
@@ -216,8 +204,7 @@ const summary = computed(() => {
 .transfer-title small {
   margin-top: 2px;
 }
-.transfer .done,
-.schedule {
+.transfer .done {
   color: var(--good);
 }
 .transfer .trouble {
@@ -322,9 +309,5 @@ bdi {
   margin-top: 2px;
   white-space: normal;
   font-weight: 400;
-}
-.transfer .schedule {
-  color: var(--good);
-  font-size: 13px;
 }
 </style>

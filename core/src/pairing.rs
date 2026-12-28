@@ -17,6 +17,10 @@ use std::{
 };
 
 mod disk;
+mod events;
+mod jobs;
+mod watch;
+use jobs::{Job, Region};
 #[cfg(test)]
 mod tests;
 
@@ -62,6 +66,14 @@ fn hash(input: &impl Serialize) -> Result<String> {
 // An upload must use an immutable staging file and conditionally create or
 // update the exact remote identity. There is deliberately no delete operation.
 trait Remote {
+    fn events(
+        &self,
+        _path: &str,
+        _expected_root: &str,
+        _cursor: u64,
+    ) -> Result<sproto::actions::native::EventBatch> {
+        Err(events::UNAVAILABLE.into())
+    }
     fn list(&self, path: &str) -> Result<Vec<Node>>;
     fn get(&self, path: &str, node: &Node, dest: &Path) -> Result<String>;
     fn put(
@@ -80,6 +92,14 @@ pub(super) struct Session {
     pub scope: String,
 }
 impl Remote for Session {
+    fn events(
+        &self,
+        path: &str,
+        expected_root: &str,
+        cursor: u64,
+    ) -> Result<sproto::actions::native::EventBatch> {
+        self.source.events(&self.space, path, expected_root, cursor)
+    }
     fn list(&self, path: &str) -> Result<Vec<Node>> {
         self.source.listing(&self.space, path)
     }
@@ -191,7 +211,11 @@ fn anchor(remote: &impl Remote, path: &str) -> Result<String> {
     Ok(node.id.clone())
 }
 
-fn scan_remote(remote: &impl Remote, pair: &Pair) -> Result<BTreeMap<String, Node>> {
+fn scan_remote(
+    remote: &impl Remote,
+    pair: &Pair,
+    region: &Region,
+) -> Result<BTreeMap<String, Node>> {
     if anchor(remote, &pair.path)? != pair.remote_root {
         return Err(CHANGED.into());
     }
@@ -208,7 +232,10 @@ fn scan_remote(remote: &impl Remote, pair: &Pair) -> Result<BTreeMap<String, Nod
                 return Err("远端标识无效或重复，已停止。".into());
             }
             let rel = relative(&prefix, &n.name);
-            if n.dir && !pair.single {
+            if !region.includes(&prefix, &rel) {
+                continue;
+            }
+            if n.dir && !pair.single && region.descends(&rel) {
                 if depth >= MAX_DEPTH {
                     return Err(TOO_DEEP.into());
                 }
@@ -298,37 +325,57 @@ impl Journal {
         }
         Ok(Self { db, key })
     }
-    fn read(&self) -> Result<BTreeMap<String, Base>> {
-        let mut stmt = sql(self
-            .db
-            .prepare("SELECT path,id,version,digest,dir FROM files WHERE key=?1"))?;
-        sql(sql(stmt.query_map([&self.key], |r| {
-            Ok((
-                r.get(0)?,
-                Base {
+    // Seek by the indexed (key, path) columns for an event-driven pass.
+    // Full inventories use a single sequential query per table instead.
+    fn select<T>(
+        &self,
+        query: &'static str,
+        paths: Option<&BTreeSet<&String>>,
+        decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<BTreeMap<String, T>> {
+        if let Some(paths) = paths {
+            let tx = sql(self.db.unchecked_transaction())?;
+            let mut out = BTreeMap::new();
+            let mut st = sql(tx.prepare(&format!("{query} AND path=?2")))?;
+            for path in paths {
+                if let Some(value) = sql(st.query_row(params![self.key, path], &decode).optional())?
+                {
+                    out.insert((*path).clone(), value);
+                }
+            }
+            drop(st);
+            sql(tx.commit())?;
+            Ok(out)
+        } else {
+            let mut st = sql(self.db.prepare(query))?;
+            sql(sql(st.query_map([&self.key], |r| Ok((r.get(0)?, decode(r)?))))?.collect())
+        }
+    }
+    fn read(&self, paths: Option<&BTreeSet<&String>>) -> Result<BTreeMap<String, Base>> {
+        self.select(
+            "SELECT path,id,version,digest,dir FROM files WHERE key=?1",
+            paths,
+            |r| {
+                Ok(Base {
                     id: r.get(1)?,
                     version: r.get(2)?,
                     hash: r.get(3)?,
                     dir: r.get(4)?,
-                },
-            ))
-        }))?
-        .collect())
+                })
+            },
+        )
     }
-    fn holds(&self) -> Result<BTreeMap<String, Hold>> {
-        let mut st = sql(self
-            .db
-            .prepare("SELECT path,pending,signature FROM holds WHERE key=?"))?;
-        sql(sql(st.query_map([&self.key], |r| {
-            Ok((
-                r.get(0)?,
-                Hold {
+    fn holds(&self, paths: Option<&BTreeSet<&String>>) -> Result<BTreeMap<String, Hold>> {
+        self.select(
+            "SELECT path,pending,signature FROM holds WHERE key=?1",
+            paths,
+            |r| {
+                Ok(Hold {
                     pending: r.get(1)?,
                     signature: r.get(2)?,
-                },
-            ))
-        }))?
-        .collect())
+                })
+            },
+        )
     }
     fn bind(
         &mut self,
@@ -435,6 +482,7 @@ impl Plan {
         remote: &impl Remote,
         root: &Path,
         cache: Option<&mut ScanCache>,
+        region: &mut Region,
     ) -> Result<Self> {
         let tree = Tree::open(pair.dir())?;
         if tree.identity()? != pair.device {
@@ -445,13 +493,37 @@ impl Plan {
         } else {
             Some(Journal::open(root, &pair, cache.is_some())?)
         };
-        let previous = match &journal {
-            Some(j) => j.read()?,
-            None => BTreeMap::new(),
+        let automatic = cache.is_some();
+        let mut scratch = ScanCache::default();
+        let cache = cache.unwrap_or(&mut scratch);
+        let (disk, cloud, previous) = loop {
+            let disk = tree.scan_region(pair.name(), cache, region)?;
+            let cloud = scan_remote(remote, &pair, region)?;
+            let paths = (!region.full).then(|| disk.keys().chain(cloud.keys()).collect());
+            let previous = match &journal {
+                Some(j) => j.read(paths.as_ref())?,
+                None => BTreeMap::new(),
+            };
+            // Discovering a previously unknown directory requires an inventory
+            // of its children. Expand before running even one mutation.
+            if !region.full
+                && (disk
+                    .iter()
+                    .any(|(p, v)| matches!(v, Local::Directory(_)) && !previous.contains_key(p))
+                    || cloud
+                        .iter()
+                        .any(|(p, v)| v.dir && !previous.contains_key(p)))
+            {
+                *region = Region::all();
+                continue;
+            }
+            break (disk, cloud, previous);
         };
-        let disk = tree.scan(pair.name(), cache.unwrap_or(&mut ScanCache::default()))?;
-        let cloud = scan_remote(remote, &pair)?;
-        let fingerprint = hash(&(&pair, &disk, &cloud, &previous))?;
+        let fingerprint = if automatic {
+            String::new()
+        } else {
+            hash(&(&pair, &disk, &cloud, &previous))?
+        };
         let mut plan = Self {
             pair,
             tree,
@@ -465,19 +537,19 @@ impl Plan {
             fingerprint,
             journal,
         };
-        plan.classify(remote, root)?;
+        plan.classify(remote, root, region.full)?;
         Ok(plan)
     }
-    fn classify(&mut self, remote: &impl Remote, root: &Path) -> Result<()> {
+    fn classify(&mut self, remote: &impl Remote, root: &Path, full: bool) -> Result<()> {
         use Action::*;
         let mut blocked = HashSet::<String>::new();
+        let paths: BTreeSet<&String> = self.disk.keys().chain(self.cloud.keys()).collect();
         let holds = self
             .journal
             .as_ref()
-            .map(Journal::holds)
+            .map(|j| j.holds((!full).then_some(&paths)))
             .transpose()?
             .unwrap_or_default();
-        let paths: BTreeSet<&String> = self.disk.keys().chain(self.cloud.keys()).collect();
         for rel in paths {
             if Path::new(rel)
                 .ancestors()
@@ -634,7 +706,7 @@ impl Plan {
             return Err(CHANGED.into());
         }
         let disk = tree.scan(self.pair.name(), cache)?;
-        let cloud = scan_remote(remote, &self.pair)?;
+        let cloud = scan_remote(remote, &self.pair, &Region::all())?;
         if hash(&(&self.pair, &disk, &cloud, &self.previous))? != self.fingerprint {
             return Err(CHANGED.into());
         }
@@ -727,7 +799,7 @@ impl Plan {
         Ok(())
     }
 
-    fn run(mut self, remote: &impl Remote, root: &Path, auto: bool) -> Result<Value> {
+    fn run(&mut self, remote: &impl Remote, root: &Path, auto: bool) -> Result<Value> {
         if let Some(j) = &mut self.journal {
             j.bind(&self.pair, &self.settled, &self.conflicts)?;
         }
@@ -769,21 +841,50 @@ struct Review {
 #[derive(Default)]
 pub(super) struct Coordinator {
     pending: Option<Review>,
-    automatic: Option<Pair>,
-    scan: ScanCache,
+    tasks: Vec<Job>,
     sequence: u64,
+    turn: usize,
 }
 impl Coordinator {
     pub fn state(&self) -> Value {
-        self.automatic
-            .as_ref()
-            .map(|p| json!({"path":p.path,"local":p.local}))
+        self.tasks
+            .iter()
+            .find(|j| j.active())
+            .map(|j| json!({"id":j.id,"path":j.pair.path,"local":j.pair.local}))
             .unwrap_or(Value::Null)
     }
-    pub fn stop(&mut self) {
+    pub fn status(&self) -> Value {
+        let tasks: Vec<_> = self.tasks.iter().map(Job::status).collect();
+        json!({"sync":self.state(),"tasks":tasks,"background":false})
+    }
+    pub fn detach(&mut self) {
         self.pending = None;
-        self.automatic = None;
-        self.scan = ScanCache::default();
+    }
+    pub fn stop(&mut self) {
+        self.detach();
+        self.tasks.clear();
+        self.turn = 0;
+    }
+    fn remove(&mut self, kw: &Value) -> Result<Value> {
+        if kw.get("id").is_some() {
+            let id = field(kw, "id")?;
+            let i = self
+                .tasks
+                .iter()
+                .position(|j| j.id == id)
+                .ok_or("没有这个同步任务。")?;
+            self.tasks.remove(i);
+        } else {
+            self.stop();
+        }
+        Ok(json!({}))
+    }
+    fn scope(&mut self, session: &Session) -> Result<String> {
+        if !session.source.writable(&session.space) || session.source.restore_id().is_empty() {
+            self.stop();
+            return Err("当前空间不支持写入。请连接可写的 Drive 空间。".into());
+        }
+        hash(&(&session.scope, session.source.restore_id()))
     }
     pub fn command(
         &mut self,
@@ -794,19 +895,36 @@ impl Coordinator {
         mount: &Path,
     ) -> Result<Value> {
         if action == "sync_stop" {
-            self.stop();
-            return Ok(json!({}));
+            return self.remove(kw);
         }
-        if !session.source.writable(&session.space) || session.source.restore_id().is_empty() {
-            self.stop();
-            return Err("当前空间不支持写入。请连接可写的 Drive 空间。".into());
+        let scope = self.scope(session)?;
+        self.handle(action, kw, &scope, session, (root, mount))
+    }
+    pub fn pulse(&mut self, session: &Session, root: &Path) -> Result<Option<Value>> {
+        if !self.tasks.iter().any(Job::active) {
+            return Ok(None);
         }
-        let scope = hash(&(&session.scope, session.source.restore_id()))?;
-        let result = self.handle(action, kw, &scope, session, (root, mount));
-        if result.is_err() && matches!(action, "sync_apply" | "sync_tick") {
-            self.stop();
+        let scope = self.scope(session)?;
+        self.advance(&scope, session, root, Instant::now())
+    }
+    fn advance(
+        &mut self,
+        scope: &str,
+        remote: &impl Remote,
+        root: &Path,
+        now: Instant,
+    ) -> Result<Option<Value>> {
+        // Bound each wakeup to one pair. Failed jobs remain visible but do
+        // not block scheduling, confirmation or stopping the other pairs.
+        for _ in 0..self.tasks.len() {
+            let index = self.turn % self.tasks.len();
+            self.turn = index + 1;
+            let job = &mut self.tasks[index];
+            if job.due(now) {
+                return job.tick(scope, remote, root, now, false);
+            }
         }
-        result
+        Ok(None)
     }
     fn handle(
         &mut self,
@@ -820,11 +938,13 @@ impl Coordinator {
         match action {
             "upload_plan" | "sync_plan" => {
                 self.pending = None;
-                if self.automatic.is_some() && action == "sync_plan" {
-                    return Err("请先暂停当前自动同步。".into());
-                }
                 let pair = Pair::new(kw, action == "upload_plan", scope, remote, root, mount)?;
-                let plan = Plan::build(pair, remote, root, None)?;
+                if !pair.single && self.tasks.iter().any(|j| j.active() && j.overlaps(&pair)) {
+                    return Err(
+                        "与已有任务的本地或远端目录重叠，请选择独立目录或先移除对应任务。".into(),
+                    );
+                }
+                let plan = Plan::build(pair, remote, root, None, &mut Region::all())?;
                 self.sequence = self.sequence.wrapping_add(1);
                 let id = hash(&(
                     &plan.fingerprint,
@@ -840,37 +960,42 @@ impl Coordinator {
                 Ok(result)
             }
             "sync_apply" => {
-                let review = self.pending.take().ok_or(EXPIRED)?;
+                let mut review = self.pending.take().ok_or(EXPIRED)?;
                 if review.id != field(kw, "id")?
                     || review.created.elapsed() > Duration::from_secs(900)
                     || scope != review.plan.pair.scope
                 {
                     return Err(EXPIRED.into());
                 }
-                let pair = review.plan.pair.clone();
                 let auto = kw["auto"].as_bool().ok_or("请选择单次或自动同步。")?;
-                if auto && pair.single {
+                if auto && review.plan.pair.single {
                     return Err("单次上传不能开启自动同步。".into());
                 }
                 let mut checked = ScanCache::default();
                 review.plan.recheck(remote, &mut checked)?;
-                let result = review.plan.run(remote, root, auto)?;
                 if auto {
-                    self.scan = checked;
-                    self.automatic = Some(pair)
+                    let (job, mut result) =
+                        Job::start(review.id, &mut review.plan, checked, remote, root)?;
+                    result["id"] = json!(job.id);
+                    self.tasks.retain(|j| {
+                        j.active() || j.pair.local != job.pair.local || j.pair.path != job.pair.path
+                    });
+                    self.tasks.push(job);
+                    Ok(result)
+                } else {
+                    review.plan.run(remote, root, false)
                 }
-                Ok(result)
             }
+            "sync_stop" => self.remove(kw),
             "sync_tick" => {
-                self.pending = None;
-                let pair = self.automatic.take().ok_or("没有运行中的同步任务。")?;
-                if pair.scope != scope {
-                    return Err(CHANGED.into());
-                }
-                let result = Plan::build(pair.clone(), remote, root, Some(&mut self.scan))?
-                    .run(remote, root, true)?;
-                self.automatic = Some(pair);
-                Ok(result)
+                let id = kw.get("id").map(|_| field(kw, "id")).transpose()?;
+                let job = self
+                    .tasks
+                    .iter_mut()
+                    .find(|j| j.active() && id.is_none_or(|id| j.id == id))
+                    .ok_or("没有运行中的同步任务。")?;
+                job.tick(scope, remote, root, Instant::now(), true)?
+                    .ok_or_else(|| CHANGED.into())
             }
             _ => Err("不支持此操作。".into()),
         }

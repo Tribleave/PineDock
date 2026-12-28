@@ -56,6 +56,7 @@ pub(crate) struct Drive {
 }
 
 const STALE: &str = "文件已更改或移动，请刷新目录后重试。";
+pub(crate) const EVENT_UNAVAILABLE: &str = "无法使用增量事件，请重新核对完整目录。";
 // Never forward protocol errors, which may include peer-controlled strings.
 fn safe(e: Error) -> &'static str {
     match e {
@@ -254,6 +255,27 @@ impl Source {
 
     pub fn writable(&self, space: &str) -> bool {
         self.write_target(space).is_ok()
+    }
+
+    pub fn events(
+        &self,
+        space: &str,
+        path: &str,
+        expected_root: &str,
+        cursor: u64,
+    ) -> Result<sproto::actions::native::EventBatch> {
+        check_path(path)?;
+        let (d, root) = self.write_target(space)?;
+        d.runtime
+            .block_on(d.session.events_at(root, path, expected_root, cursor))
+            .map_err(|e| match e {
+                Error::CursorReset { .. } | Error::UnsupportedServer { .. } | Error::Decode(_) => {
+                    EVENT_UNAVAILABLE.into()
+                }
+                // A lost root, access denial or connection failure must pause
+                // the task, not look like a quiet or unsupported event feed.
+                _ => safe(e).into(),
+            })
     }
 
     pub fn upload(

@@ -3,6 +3,7 @@
 mod cache;
 mod mount;
 mod pairing;
+pub mod service;
 mod shared;
 mod source;
 use shared::Shared;
@@ -505,6 +506,46 @@ impl App {
         Ok(result)
     }
 
+    fn session(&self) -> Result<pairing::Session> {
+        let engine = self.lock()?;
+        Ok(pairing::Session {
+            source: engine.source.clone(),
+            scope: engine.scope(),
+            space: engine.space().to_owned(),
+        })
+    }
+
+    /// Disconnect an interactive client without cancelling approved jobs.
+    pub fn detach(&mut self) {
+        self.pairing.detach();
+    }
+
+    /// Advance at most one automatic job. No polling thread touches SQLite
+    /// concurrently with interactive commands.
+    pub fn pulse(&mut self) -> Result<()> {
+        let session = self.session()?;
+        match self.pairing.pulse(&session, &self.root) {
+            Ok(None) => Ok(()),
+            Ok(Some(v)) => {
+                if v["uploaded"] != 0 || v["downloaded"] != 0 {
+                    let mut engine = self.lock()?;
+                    engine.reset_session();
+                    engine.log(&format!(
+                        "自动同步已上传 {} 项，下载 {} 项，跳过 {} 项",
+                        v["uploaded"], v["downloaded"], v["conflicts"]
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let mut engine = self.lock()?;
+                engine.reset_session();
+                engine.log("一个同步任务已暂停，请查看任务详情。");
+                Err(e)
+            }
+        }
+    }
+
     pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
         if matches!(action, "connect" | "demo" | "offline" | "space") && self.mount.running() {
             return Err("请先卸载当前空间，再切换连接。".into());
@@ -514,14 +555,7 @@ impl App {
         }
         match action {
             "upload_plan" | "sync_plan" | "sync_apply" | "sync_tick" | "sync_stop" => {
-                let session = {
-                    let engine = self.lock()?;
-                    pairing::Session {
-                        source: engine.source.clone(),
-                        scope: engine.scope(),
-                        space: engine.space().to_owned(),
-                    }
-                };
+                let session = self.session()?;
                 let result =
                     self.pairing
                         .command(action, &kw, &session, &self.root, &self.mountpoint);
@@ -540,12 +574,16 @@ impl App {
                 }
                 result
             }
+            "sync_status" => Ok(self.pairing.status()),
             "state" => {
                 let mut value = {
                     let engine = self.lock()?;
                     let mut value = engine.state()?;
                     value["writable"] = json!(engine.source.writable(engine.space()));
-                    value["sync"] = self.pairing.state();
+                    let mut status = self.pairing.status();
+                    for key in ["sync", "tasks", "background"] {
+                        value[key] = status[key].take();
+                    }
                     value
                 };
                 value["mounted"] = json!(self.mount.running());

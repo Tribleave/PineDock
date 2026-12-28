@@ -403,3 +403,58 @@ async fn changed_snapshot_aborts_before_finishing_wire_message() {
     );
     assert_eq!(data, b"new");
 }
+
+#[tokio::test]
+async fn scoped_event_watch_uses_reviewed_directory_node_and_resumes_at_exact_cursor() {
+    let watches = Arc::new(Mutex::new(Vec::new()));
+    let calls = watches.clone();
+    let nas = Mutex::new(Nas::default());
+    nas.lock().unwrap().items.insert(
+        "/docs".into(),
+        Item {
+            id: 42,
+            rev: 2,
+            dir: true,
+            bytes: vec![],
+        },
+    );
+    let server = start_custom(Some(Arc::new(move |r, b| {
+        if r["action"].as_str() == Some("pull_event") {
+            calls.lock().unwrap().push((
+                r["view_id"].as_int().unwrap(),
+                r["node_id"].as_int().unwrap(),
+                r["path"].as_str().unwrap().to_string(),
+                r["sync_id"].as_int().unwrap(),
+            ));
+            assert_eq!(r["recursive"].as_int(), Some(1));
+            return Reply::Object(pmap! {
+                "next_sync_id"=>88u64,
+                "event_list"=>Vec::<PObject>::new(),
+            });
+        }
+        nas.lock().unwrap().request(r, b)
+    })))
+    .await;
+    let client = server.connect(5).await;
+    let home = WriteRoot::personal(&client.personal_root().await.unwrap()).unwrap();
+    let team = WriteRoot::team(&client.list_shares().await.unwrap()[0]).unwrap();
+    let session = ReadSession::new(client);
+    assert_eq!(
+        session.events_at(&home, "/", "/", 0).await.unwrap().next.0,
+        88
+    );
+    session.events_at(&team, "/", "/", 3).await.unwrap();
+    session.events_at(&home, "/docs", "42", 87).await.unwrap();
+    assert!(matches!(
+        session.events_at(&home, "/docs", "43", 87).await,
+        Err(Error::StaleFile)
+    ));
+    assert_eq!(
+        *watches.lock().unwrap(),
+        vec![
+            (9, 99, "/".into(), 0),
+            (10, 110, "/".into(), 3),
+            (9, 1042, "/docs".into(), 87),
+        ]
+    );
+}

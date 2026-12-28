@@ -448,7 +448,8 @@ fn apply(b: &mut Browser, automatic: bool) {
     assert_eq!(apply.kw, json!({"id":"example-id","auto":automatic}));
     let mut state = b.state.clone();
     if automatic {
-        state["sync"] = json!({"local":"/临时 文件","path":"/"});
+        state["sync"] = json!({"local":"/临时 文件","path":"/","id":"task-a"});
+        state["tasks"] = json!([{"local":"/临时 文件","path":"/一个目录","id":"task-a","active":true,"watching":true,"incremental":true,"revision":1,"error":"","conflicts":0,"issues":[]}]);
     }
     let mut calls = vec![];
     b.complete(apply.execute(|name, kw| {
@@ -518,7 +519,7 @@ fn review_defaults_to_no_writes_and_renders_conflicts() {
 }
 
 #[test]
-fn automatic_sync_requires_confirmation_runs_only_when_idle_and_can_stop() {
+fn automatic_sync_requires_confirmation_and_status_reads_are_idle_only() {
     use std::time::Instant;
     let mut b = writable_browser();
     review(&mut b, true, false);
@@ -528,10 +529,12 @@ fn automatic_sync_requires_confirmation_runs_only_when_idle_and_can_stop() {
     review(&mut b, true, false);
     apply(&mut b, true);
     let now = Instant::now();
-    let due = now + Duration::from_secs(301);
-    assert!(b.automatic_job(now + Duration::from_secs(299)).is_none());
+    let due = now + Duration::from_secs(5);
+    assert!(b.automatic_job(now + Duration::from_secs(3)).is_none());
     key(&mut b, Char('y'));
-    assert!(b.error && b.dialog.is_none());
+    assert!(!b.error && b.dialog.is_some());
+    assert!(b.automatic_job(due).is_none());
+    key(&mut b, Esc);
     key(&mut b, Char('u'));
     assert!(b.dialog.is_some());
     assert!(b.automatic_job(due).is_none());
@@ -539,30 +542,25 @@ fn automatic_sync_requires_confirmation_runs_only_when_idle_and_can_stop() {
     b.busy = Some("请求");
     assert!(b.automatic_job(due).is_none());
     b.busy = None;
-    let tick = b.automatic_job(due).unwrap();
-    assert_eq!(tick.action, "sync_tick");
+    let poll = b.automatic_job(due).unwrap();
+    assert_eq!(poll.action, "sync_status");
     assert!(b.automatic_job(due).is_none());
-    let state = b.state.clone();
-    b.complete(tick.execute(|name, kw| {
-        Ok(match name {
-            "sync_tick" => {
-                json!({"uploaded":0,"downloaded":2,"conflicts":0,"auto":true,"issues":[]})
-            }
-            "list" => {
-                assert_eq!(kw["refresh"], true);
-                json!({"entries":[]})
-            }
-            "state" => state.clone(),
-            _ => unreachable!(),
-        })
+    let tasks = b.state["tasks"].clone();
+    b.message = "上次操作".into();
+    b.complete(poll.execute(|name, kw| {
+        assert_eq!(name, "sync_status");
+        assert_eq!(kw, json!({}));
+        Ok(json!({"tasks":tasks,"background":false}))
     }));
+    assert_eq!(b.message, "上次操作");
     assert!(b.automatic());
     let stop = key(&mut b, Char('Y')).unwrap();
     assert_eq!(stop.action, "sync_stop");
+    assert_eq!(stop.kw, json!({}));
     b.complete(stop.execute(|name, _| {
         Ok(match name {
             "sync_stop" => json!({}),
-            "state" => json!({"sync":null}),
+            "state" => json!({"sync":null,"tasks":[]}),
             _ => unreachable!(),
         })
     }));
@@ -571,47 +569,66 @@ fn automatic_sync_requires_confirmation_runs_only_when_idle_and_can_stop() {
 }
 
 #[test]
-fn failed_pass_reloads_partial_changes_and_stops_the_timer() {
-    use std::time::Instant;
+fn failed_task_reports_partial_changes_without_stopping_other_tasks() {
     let mut b = writable_browser();
     review(&mut b, true, false);
     apply(&mut b, true);
-    let due = Instant::now() + Duration::from_secs(301);
-    let tick = b.automatic_job(due).unwrap();
-    b.complete(tick.execute(|name, kw| match name {
-        "sync_tick" => Err("传输中断".into()),
+    let mut state = b.state.clone();
+    state["tasks"][0]["active"] = json!(false);
+    state["tasks"][0]["error"] = json!("传输中断");
+    state["tasks"][0]["revision"] = json!(2);
+    state["tasks"].as_array_mut().unwrap().push(json!({"local":"/本机二","path":"/远端二","id":"task-b","active":true,"revision":9,"conflicts":1,"issues":["foo.txt · 同名冲突\u{1b}[2J"]}));
+    state["background"] = json!(true);
+    let due = std::time::Instant::now() + Duration::from_secs(5);
+    let poll = b.automatic_job(due).unwrap();
+    b.complete(poll.execute(|name, kw| match name {
+        "sync_status" | "state" => Ok(state.clone()),
         "list" => {
             assert_eq!(kw["refresh"], true);
             Ok(json!({"entries":[{"name":"partial"}]}))
         }
-        "state" => Ok(json!({"writable":true,"online":true,"sync":null})),
         _ => unreachable!(),
     }));
-    assert!(b.error && b.message == "传输中断");
+    assert!(b.error && b.message.contains("已停止"));
     assert_eq!(b.current().unwrap()["name"], "partial");
-    assert!(!b.automatic());
-    assert!(b.automatic_job(due + Duration::from_secs(900)).is_none());
+    assert!(b.automatic());
+    key(&mut b, Char('t'));
+    assert!(
+        screen(&mut b, 112, 32)
+            .replace(' ', "")
+            .contains("传输中断")
+    );
+    key(&mut b, Right);
+    for (w, h) in [(26, 9), (88, 21), (124, 46)] {
+        let shown = screen(&mut b, w, h);
+        assert!(!shown.contains('\u{1b}'));
+        if w > 60 {
+            assert!(shown.contains("foo.txt"));
+            assert!(shown.replace(' ', "").contains("后台"));
+        }
+    }
+    key(&mut b, Char('x'));
+    let stop = key(&mut b, Char('y')).unwrap();
+    assert_eq!(stop.action, "sync_stop");
+    assert_eq!(stop.kw, json!({"id":"task-b"}));
 }
 
 #[test]
-fn stop_during_auto_waits_for_inflight_request() {
-    use std::time::Instant;
+fn stop_during_status_read_waits_for_inflight_request() {
     let mut b = writable_browser();
     review(&mut b, true, false);
     apply(&mut b, true);
-    let due = Instant::now() + Duration::from_secs(301);
-    let tick = b.automatic_job(due).unwrap();
-    b.busy = Some(tick.label());
+    let due = std::time::Instant::now() + Duration::from_secs(5);
+    let poll = b.automatic_job(due).unwrap();
+    b.busy = Some(poll.label());
     b.stop_after_current();
     assert!(b.automatic_job(due).is_none());
-    let state = b.state.clone();
-    b.complete(tick.execute(|name, _| {
-        Ok(match name {
-            "sync_tick" => json!({"auto":true,"issues":["冲突已跳过"]}),
-            "list" => json!({"entries":[]}),
-            "state" => state.clone(),
-            _ => unreachable!(),
-        })
+    let mut tasks = b.state["tasks"].clone();
+    tasks[0]["revision"] = json!(2);
+    tasks[0]["conflicts"] = json!(1);
+    b.complete(poll.execute(|name, _| {
+        assert_eq!(name, "sync_status");
+        Ok(json!({"tasks":tasks,"background":false}))
     }));
     assert!(b.dialog.is_none());
     assert!(b.message.contains("查看详情"));
@@ -639,7 +656,7 @@ fn malformed_or_wrong_target_plans_never_show_approval() {
 }
 
 #[test]
-fn failed_space_switch_checks_whether_core_stopped_the_timer() {
+fn failed_space_switch_checks_whether_core_stopped_tasks() {
     use std::time::Instant;
     let mut b = writable_browser();
     review(&mut b, true, false);

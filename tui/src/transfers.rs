@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Rendering helpers for terminal transfer plans. The core owns the plan and
 //! rechecks the filesystem at execution time. Never send displayed paths back.
-use crate::model::{bytes, clean, num, rows, text};
+use crate::model::{bytes, clean, num, rows, text, yes};
 use serde_json::Value;
 use std::fmt::Write;
 use std::path::Path;
@@ -87,23 +87,118 @@ pub fn summary(v: &Value) -> String {
         num(&v["downloaded"]),
         num(&v["conflicts"]),
         if v["auto"] == true {
-            "  ·  每 5 分钟同步"
+            "  ·  已开启自动同步"
         } else {
             ""
         }
     )
 }
 
+pub fn changes(previous: &Value, current: &Value) -> Option<(String, bool)> {
+    let changed = rows(&current["tasks"]).iter().filter(|t| {
+        !rows(&previous["tasks"]).iter().any(|old| {
+            old["id"] == t["id"] && old["revision"] == t["revision"] && old["error"] == t["error"]
+        })
+    });
+    let mut last = None;
+    for task in changed {
+        let error = text(&task["error"]);
+        let old = rows(&previous["tasks"])
+            .iter()
+            .find(|t| t["id"] == task["id"]);
+        if !error.is_empty()
+            || num(&task["conflicts"]) > 0
+                && old.is_none_or(|t| {
+                    t["conflicts"] != task["conflicts"] || t["issues"] != task["issues"]
+                })
+        {
+            let reason = if error.is_empty() {
+                "同步冲突"
+            } else {
+                "任务已停止"
+            };
+            return Some((
+                format!("{reason}  ·  t 查看详情  {}", clean(text(&task["path"]))),
+                true,
+            ));
+        }
+        if num(&task["uploaded"]) > 0 || num(&task["downloaded"]) > 0 {
+            last = Some((format!("{}  ·  t 查看任务", summary(task)), false));
+        }
+    }
+    last
+}
+
+pub fn task_body(task: &Value) -> String {
+    let mode = if yes(&task["active"]) {
+        format!(
+            "{}  ·  {}",
+            if yes(&task["watching"]) {
+                "本机监听"
+            } else {
+                "本机扫描"
+            },
+            if yes(&task["incremental"]) {
+                "NAS 增量"
+            } else {
+                "NAS 扫描"
+            }
+        )
+    } else {
+        "已停止".into()
+    };
+    let last = task["last"]
+        .as_i64()
+        .filter(|t| *t > 0)
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| "尚未检查".into());
+    let mut body = format!(
+        "Drive   {}\n本机    {}\n\n{}\n上次检查  {}\n{}",
+        clean(text(&task["path"])),
+        clean(text(&task["local"])),
+        mode,
+        last,
+        summary(task)
+    );
+    let error = text(&task["error"]);
+    if !error.is_empty() {
+        let _ = write!(body, "\n\n异常    {}", clean(error));
+    }
+    let issues = rows(&task["issues"]);
+    if !issues.is_empty() {
+        body.push_str("\n\n需要检查的项目");
+        for issue in issues {
+            let _ = write!(body, "\n{}", clean(text(issue)));
+        }
+        if num(&task["conflicts"]) > issues.len() as u64 {
+            let _ = write!(body, "\n仅列出前 {} 项", issues.len());
+        }
+    }
+    body
+}
+
 pub fn activity(state: &Value) -> String {
     let mut details = String::new();
-    let sync = &state["sync"];
-    if sync.is_object() {
+    let tasks = rows(&state["tasks"]);
+    if !tasks.is_empty() {
+        let mode = if yes(&state["background"]) {
+            "后台运行，退出终端后继续"
+        } else {
+            "前台运行，退出终端后停止"
+        };
         let _ = writeln!(
             details,
-            "\n自动同步    空闲时每 5 分钟执行，Shift+Y 停止\n本机    {}\nDrive   {}",
-            clean(text(&sync["local"])),
-            clean(text(&sync["path"]))
+            "\n同步任务  {}   ·  {mode}\nt 管理任务   Shift+Y 停止全部",
+            tasks.len()
         );
+        for task in tasks {
+            let _ = writeln!(details, "\n{}", task_body(task));
+        }
     }
     let untracked = num(&state["stats"]["untracked"]);
     if untracked > 0 {

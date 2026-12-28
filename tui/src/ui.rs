@@ -125,6 +125,10 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         Span::styled("PineDock  ", strong(INK)),
         badge(&format!(" {mode} "), color),
     ];
+    let background = yes(&b.state["background"]);
+    if background && w >= 48 {
+        title.push(label(" 后台", SKY));
+    }
     if w >= 60 && !b.state.is_null() {
         title.push(label("   ", DIM));
         let spaces = rows(&b.state["spaces"]);
@@ -138,25 +142,40 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         } else {
             format!("{}  /  {}", clean(text(&b.state["profile"])), clean(space))
         };
-        title.push(label(&fit(&profile, w - 46, false), DIM));
+        title.push(label(
+            &fit(&profile, w - if background { 51 } else { 46 }, false),
+            DIM,
+        ));
     }
     line(f, 0, y, w, title);
     if w >= 48 {
         let mounted = yes(&b.state["mounted"]);
-        let hint = if b.automatic() {
-            "自动同步   Y 停止"
+        let tasks = rows(&b.state["tasks"]);
+        let needs_check = tasks
+            .iter()
+            .any(|t| !yes(&t["active"]) || num(&t["conflicts"]) > 0);
+        let hint = if needs_check {
+            "t 同步任务需检查".into()
+        } else if !tasks.is_empty() {
+            format!("t 同步任务  {}", tasks.len())
         } else if mounted {
-            "● 已挂载   m 卸载"
+            "● 已挂载   m 卸载".into()
         } else {
-            "m 只读挂载"
+            "m 只读挂载".into()
         };
         put(
             f,
             w - 19,
             y,
             18,
-            hint,
-            fg(if mounted || b.automatic() { MINT } else { DIM }),
+            &hint,
+            fg(if needs_check {
+                AMBER
+            } else if mounted || b.automatic() {
+                MINT
+            } else {
+                DIM
+            }),
         );
     }
     let top = title_height;
@@ -387,6 +406,7 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         ("/", "筛选"),
         ("u", "上传"),
         ("y", "同步"),
+        ("t", "任务"),
         ("p", "固定"),
         ("x", "另存"),
         ("r", "刷新"),
@@ -394,8 +414,8 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         ("a", "活动"),
         ("l", "上限"),
     ] {
-        if matches!(key, "u" | "y")
-            && (!b.writable() || b.view != View::Files || (key == "y" && b.automatic()))
+        if matches!(key, "u" | "y") && (!b.writable() || b.view != View::Files)
+            || key == "t" && rows(&b.state["tasks"]).is_empty()
         {
             continue;
         }
@@ -524,10 +544,10 @@ fn wrapped(s: &str, w: u16) -> Vec<String> {
 fn dialog(f: &mut Frame, b: &mut Browser) {
     let area = f.area();
     let Some(dialog) = &mut b.dialog else { return };
-    let article = matches!(dialog, Dialog::Article { .. });
+    let article = matches!(dialog, Dialog::Article { .. } | Dialog::Tasks { .. });
     let w = (area.width - 2).min(if article { 100 } else { 68 });
     let desired = match dialog {
-        Dialog::Article { .. } => area.height.saturating_sub(2),
+        Dialog::Article { .. } | Dialog::Tasks { .. } => area.height.saturating_sub(2),
         Dialog::Choose(_) => rows(&b.state["spaces"]).len().min(20) as u16 + 6,
         Dialog::Confirm(..) => 11,
         Dialog::Form(form) => {
@@ -593,6 +613,51 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 &info,
                 fg(if review.is_some() { MINT } else { DIM }),
             );
+        }
+        Dialog::Tasks { id, scroll } => {
+            let tasks = rows(&b.state["tasks"]);
+            let Some(index) = tasks.iter().position(|t| t["id"] == *id) else {
+                put(f, x, y, width, "任务已结束，Esc 返回", fg(DIM));
+                return;
+            };
+            let task = &tasks[index];
+            let mode = if yes(&b.state["background"]) {
+                "后台"
+            } else {
+                "前台"
+            };
+            let title = format!("同步任务  {}/{}   {mode}", index + 1, tasks.len());
+            let warning = !yes(&task["active"]) || num(&task["conflicts"]) > 0;
+            put(
+                f,
+                x,
+                y,
+                width,
+                &title,
+                strong(if warning { AMBER } else { MINT }),
+            );
+            let lines = wrapped(&crate::transfers::task_body(task), width);
+            *scroll = (*scroll).min(lines.len().saturating_sub(cap));
+            for (i, l) in lines.iter().skip(*scroll).take(cap).enumerate() {
+                put(
+                    f,
+                    x,
+                    y + 2 + i as u16,
+                    width,
+                    l,
+                    if *scroll + i < 2 {
+                        strong(SKY)
+                    } else {
+                        fg(INK)
+                    },
+                );
+            }
+            let info = if width >= 52 {
+                "←→ 切换任务   ↑↓ 滚动   x 停止或移除   Esc 返回"
+            } else {
+                "←→切换 x移除 Esc返回"
+            };
+            put(f, x, base, width, info, fg(DIM));
         }
         Dialog::Choose(index) => {
             put(f, x, y, width, "选择空间", strong(MINT));

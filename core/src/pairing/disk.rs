@@ -265,12 +265,38 @@ impl Tree {
         Ok(m.ino())
     }
 
+    pub(super) fn watch_dir(&self, rel: &str, expected: Option<u64>) -> Result<File> {
+        if rel.is_empty() {
+            return local(self.root.try_clone());
+        }
+        let (_parent, path) = self.target(rel)?;
+        let dir = directory(&path)?;
+        let m = local(dir.metadata())?;
+        if m.dev() != self.device || Some(m.ino()) != expected {
+            return Err(CHANGED.into());
+        }
+        Ok(dir)
+    }
+
     pub fn scan(
         &self,
         single: Option<&str>,
         cache: &mut ScanCache,
     ) -> Result<BTreeMap<String, Local>> {
-        let mut previous = std::mem::take(&mut cache.entries);
+        self.scan_region(single, cache, &Region::all())
+    }
+
+    pub fn scan_region(
+        &self,
+        single: Option<&str>,
+        cache: &mut ScanCache,
+        region: &Region,
+    ) -> Result<BTreeMap<String, Local>> {
+        if region.full {
+            cache
+                .entries
+                .retain(|_, r| r.checked.elapsed() < REHASH_INTERVAL);
+        }
         let mut found = BTreeMap::new();
         if let Some(name) = single {
             let (_parent, path) = self.target(name)?;
@@ -286,6 +312,12 @@ impl Tree {
                 let (_parent, path) = self.target(&prefix)?;
                 directory(&path)?
             };
+            let m = local(handle.metadata())?;
+            if m.dev() != self.device
+                || (!prefix.is_empty() && found.get(&prefix) != Some(&Local::Directory(m.ino())))
+            {
+                return Err(CHANGED.into());
+            }
             for entry in local(fs::read_dir(fd(&handle)))? {
                 let entry = local(entry)?;
                 let name = entry
@@ -297,6 +329,9 @@ impl Tree {
                     continue;
                 }
                 let rel = relative(&prefix, &name);
+                if !region.includes(&prefix, &rel) {
+                    continue;
+                }
                 let meta = local(entry.path().symlink_metadata())?;
                 let value = if meta.dev() != self.device || meta.is_symlink() {
                     Local::Skip
@@ -304,31 +339,34 @@ impl Tree {
                     if depth >= MAX_DEPTH {
                         return Err(TOO_DEEP.into());
                     }
-                    pending.push((rel.clone(), depth + 1));
+                    if region.descends(&rel) {
+                        pending.push((rel.clone(), depth + 1));
+                    }
                     Local::Directory(meta.ino())
                 } else if meta.is_file() {
                     let stamp = Stamp::new(&meta);
                     if reuse && stamp.stable() {
-                        let record = if let Some(hit) = previous
-                            .remove(&rel)
-                            .filter(|r| r.stamp == stamp && r.checked.elapsed() < REHASH_INTERVAL)
-                        {
-                            hit
-                        } else {
-                            let value = cache.read(&entry.path())?;
-                            if Stamp::new(&local(entry.path().symlink_metadata())?) != stamp {
-                                return Err(CHANGED.into());
-                            }
-                            Cached {
-                                stamp,
-                                checked: Instant::now(),
-                                value,
-                            }
-                        };
+                        let record =
+                            if let Some(hit) = cache.entries.remove(&rel).filter(|r| {
+                                r.stamp == stamp && r.checked.elapsed() < REHASH_INTERVAL
+                            }) {
+                                hit
+                            } else {
+                                let value = cache.read(&entry.path())?;
+                                if Stamp::new(&local(entry.path().symlink_metadata())?) != stamp {
+                                    return Err(CHANGED.into());
+                                }
+                                Cached {
+                                    stamp,
+                                    checked: Instant::now(),
+                                    value,
+                                }
+                            };
                         let value = record.value.clone();
                         cache.entries.insert(rel.clone(), record);
                         value
                     } else {
+                        cache.entries.remove(&rel);
                         cache.read(&entry.path())?
                     }
                 } else {
@@ -337,6 +375,10 @@ impl Tree {
                 found.insert(rel, value);
             }
         }
+        cache.entries.retain(|path, _| {
+            let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
+            !region.includes(parent, path) || matches!(found.get(path), Some(Local::File { .. }))
+        });
         Ok(found)
     }
 

@@ -2,14 +2,19 @@
 //! Exercise the production planner, local I/O, journal and coordinator against
 //! a deterministic versioned peer. The real wire codec has separate TCP tests.
 use super::*;
+use sproto::actions::native::EventBatch;
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     fs,
     os::unix::fs::symlink,
 };
+mod automatic;
 
 #[derive(Default)]
 struct Peer {
+    feed: RefCell<VecDeque<(u64, Result<EventBatch>)>>,
+    lists: RefCell<Vec<String>>,
     entries: RefCell<BTreeMap<String, (Node, Vec<u8>)>>,
     seq: Cell<u64>,
     writes: Cell<usize>,
@@ -52,7 +57,15 @@ impl Peer {
     }
 }
 impl Remote for Peer {
+    fn events(&self, _: &str, _: &str, cursor: u64) -> Result<EventBatch> {
+        let Some((expected, page)) = self.feed.borrow_mut().pop_front() else {
+            return Err(events::UNAVAILABLE.into());
+        };
+        assert_eq!(cursor, expected);
+        page
+    }
     fn list(&self, path: &str) -> Result<Vec<Node>> {
+        self.lists.borrow_mut().push(path.to_owned());
         let prefix = format!("{}/", path.trim_end_matches('/'));
         Ok(self
             .entries
@@ -564,11 +577,11 @@ fn idle_scan_benchmark() {
         l.start();
         assert_eq!(l.peer.reads.get(), files);
         for round in 1..=4 {
-            let before = l.controller.scan.hash_count();
+            let before = l.controller.tasks[0].scan.hash_count();
             let start = Instant::now();
             let r = l.tick().unwrap();
             let elapsed = start.elapsed();
-            let hashes = l.controller.scan.hash_count() - before;
+            let hashes = l.controller.tasks[0].scan.hash_count() - before;
             assert_eq!(r["conflicts"], 0);
             assert_eq!(r["downloaded"], 0);
             assert_eq!(r["uploaded"], 0);
