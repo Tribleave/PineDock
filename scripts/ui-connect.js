@@ -16,12 +16,18 @@ const spaces = [
   { id: '2', name: 'Shared studio and production documents', writable: true },
   { id: '3', name: 'Archive', writable: false },
 ];
+let mounted = false,
+  plans = 0,
+  writes = 0,
+  opened = [],
+  folderCalls = [];
 let chosen,
   checks = 0,
   auths = 0,
   language = 'zh-CN';
 window.__TAURI_INTERNALS__ = {
   async invoke(_cmd, { action, kw }) {
+    if (action === 'folder_changes') return { space: '1', revision: 0, watching: false };
     if (action === 'list')
       return {
         entries: ['Design archive', 'A long project name that needs truncation.pdf', 'image.png'].map(
@@ -48,7 +54,14 @@ window.__TAURI_INTERNALS__ = {
         last: { port: 6690 },
         update: { current: '1.2.3' },
         spaces: chosen ? spaces : [],
-        links: [
+        mounted,
+        perFolder: !!chosen?.folders,
+        locations: (chosen?.folders || []).map((row, index) => ({
+          index,
+          mounted: mounted && row.mode === 'mount',
+          local: row.local || '/home/example/PineDock/' + row.name,
+        })),
+        links: chosen?.folders || [
           { name: 'Personal', path: '/', space: '1' },
           { name: 'Design', path: '/', space: '2' },
         ],
@@ -80,6 +93,47 @@ window.__TAURI_INTERNALS__ = {
       ++auths;
       expect(kw.username === record.username && kw.password === 'fixture', 'unexpected sign-in input');
       return { spaces };
+    }
+    if (action === 'setup_folders') {
+      folderCalls.push(kw);
+      return {
+        entries: kw.path === '/' ? [{ name: 'Reports', path: '/Reports', rev: '1', dir: true }] : [],
+      };
+    }
+    if (action === 'choose_folder') return { local: '/home/example/Projects with spaces/资料' };
+    if (action === 'mount') {
+      mounted = true;
+      return {};
+    }
+    if (action === 'unmount') {
+      expect(kw.folder === 0, 'unmounted wrong folder');
+      mounted = false;
+      return {};
+    }
+    if (action === 'open_location') {
+      opened.push(kw);
+      return {};
+    }
+    if (action === 'sync_plan') {
+      plans++;
+      expect(Object.keys(kw).join(',') === 'folder', 'unexpected local source');
+      const row = chosen.folders[kw.folder];
+      return {
+        id: 'test',
+        space: row.space,
+        spaceName: 'Studio',
+        local: row.local || '/home/example/PineDock/' + row.name,
+        path: row.path,
+        upload: 1,
+        download: 0,
+        unchanged: 0,
+        conflicts: 0,
+        items: [{ action: 'upload', path: 'Draft', reason: '' }],
+      };
+    }
+    if (action === 'sync_apply') {
+      writes++;
+      throw Error('unapproved write');
     }
     if (action === 'choose_spaces') {
       chosen = kw;
@@ -148,32 +202,78 @@ async function run() {
   field.dispatchEvent(new Event('input'));
   $('.setup-actions .primary').click();
   await frame();
-  expect(auths === 1 && checks === 1 && $('.mode-row'), 'one sign in');
+  expect(auths === 1 && checks === 1 && $('.space-list'), 'one sign in');
   testGeometry();
-  const [read, write] = document.querySelectorAll('.modes input');
   const [home, studio, archive] = document.querySelectorAll('.space-option input');
-  expect(read.checked && !write.checked && !write.disabled && !studio.checked, 'initial read-only');
-  write.click();
-  await frame();
-  expect(write.checked, 'writable selection');
-  archive.click();
-  await frame();
-  home.click();
-  await frame();
-  expect(
-    archive.checked && !home.checked && read.checked && write.disabled,
-    'read-only space did not reset mode',
-  );
-  home.click();
-  await frame();
+  expect(home.checked && !studio.checked, 'initial personal space');
   studio.click();
   await frame();
   archive.click();
   await frame();
-  expect(read.checked && !write.checked && !write.disabled, 'write access re-enabled itself');
   $('.setup-actions .primary').click();
   await frame();
-  expect(chosen?.readOnly === true && chosen?.ids.join(',') === '1,2', 'explicit read-only request');
+  expect(!chosen && !plans && !writes, 'chose before configuring folders');
+  const modes = () => Array.from(document.querySelectorAll('.folder-mode'));
+  expect(
+    modes().length === 3 && modes().every((m) => m.value === 'mount'),
+    'on-demand default ' +
+      modes()
+        .map((m) => m.value)
+        .join(','),
+  );
+  expect(modes()[2].querySelector('[value=sync]').disabled, 'write option exposed for read-only space');
+  for (const selector of [
+    '.setup-card',
+    '.onboarding-content',
+    '.folder-editor',
+    '.folder-config',
+    '.folder-line',
+    '.setup-actions',
+  ])
+    fits(selector);
+  const mixed = innerWidth === 750 || innerWidth === 1220;
+  if (mixed) {
+    $('.add-folder').click();
+    await frame();
+    expect(modes().length === 4, 'added picker missing');
+    $('.picker-actions button').click();
+    await frame();
+    expect(modes().length === 3 && !$('.folder-picker'), 'cancel left a duplicate entry');
+    folderCalls = [];
+    const mode = modes()[1];
+    mode.value = 'sync';
+    mode.dispatchEvent(new Event('change'));
+    await frame();
+    const selected = document.querySelectorAll('.folder-config')[1];
+    selected.querySelector('.remote').click();
+    await frame();
+    expect(folderCalls.length === 1 && folderCalls[0].space === '2', 'wrong picker scope');
+    selected.querySelectorAll('.pick-name')[1].click();
+    await frame();
+    selected.querySelector('.picker-actions .primary').click();
+    await frame();
+    selected.querySelector('.choose-local').click();
+    await frame();
+    expect(modes()[0].value === 'mount' && modes()[2].value === 'mount', 'mode leaked to sibling');
+    expect(!chosen && !plans && !writes, 'starting a sync while choosing a path');
+  }
+  $('.setup-actions .primary').click();
+  await frame();
+  expect(chosen?.readOnly === !mixed && chosen?.ids.join(',') === '1,2,3', 'explicit folder settings');
+  if (mixed) {
+    for (let i = 0; i < 40 && !$('.transfer'); i++) await frame();
+    expect(
+      chosen.folders[1].path === '/Reports' && chosen.folders[1].local.endsWith('/资料'),
+      'wrong folder',
+    );
+    expect(
+      plans === 1 && !writes && mounted && $('.onboarding .transfer') && $('.opt-in input').checked,
+      'review before library',
+    );
+    $('.transfer .actions button').click();
+    await frame();
+  }
+  expect(!writes && mounted, 'cancelled preview must not write');
   for (let i = 0; i < 40 && !$('.entry'); i++) await frame();
   for (const selector of ['.shell', '.desk', 'header', 'main', '.entry', '.toolbar', '.headline'])
     fits(selector);
@@ -186,7 +286,31 @@ async function run() {
   await frame();
   $('.headline .btn').click();
   await frame();
-  for (const selector of ['.mapping-dialog', '.link-table', '.mapping .actions']) fits(selector);
+  for (const selector of ['.mapping-dialog', '.mounted-folders', '.mapping .actions']) fits(selector);
+  const openButtons = document.querySelectorAll('.local-folder .icon');
+  expect(openButtons.length >= 4, 'missing system launchers');
+  openButtons[0].click();
+  openButtons[1].click();
+  await frame();
+  expect(
+    opened.map((x) => x.app).join(',') === 'files,terminal' && opened.every((x) => !x.path),
+    'open by id only',
+  );
+  expect(
+    opened.every((x) => x.folder === 0),
+    'wrong system location',
+  );
+  $('.toggle-folder').click();
+  await frame();
+  expect(!mounted, 'independent unmount');
+  $('.toggle-folder').click();
+  await frame();
+  expect(mounted, 'independent remount');
+  if (mixed) {
+    $('.start-folder').click();
+    await frame();
+    expect(plans === 2 && !writes && $('.transfer'), 'review configured folder without another picker');
+  }
   $('.dialog .close').click();
   await frame();
   // Wider fallback glyphs must not push the close or theme buttons out of the sidebar.

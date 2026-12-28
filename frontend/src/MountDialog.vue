@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import LocalFolder from './LocalFolder.vue';
+import FolderManager from './FolderManager.vue';
 import { t } from './i18n';
 import { ref, computed } from 'vue';
 import { HardDrive, Trash2, Plus } from '@lucide/vue';
 import { type State, type Link, spaceTitle } from './drive';
 const props = defineProps<{ state: State; path: string; busy: boolean }>();
-const emit = defineEmits<{ save: [links: Link[]]; action: [action: 'mount' | 'unmount']; close: [] }>();
+const emit = defineEmits<{
+  sync: [folder: number];
+  toggle: [action: 'mount' | 'unmount', folder?: number];
+  save: [links: Link[]];
+  action: [action: 'mount' | 'unmount'];
+  close: [];
+}>();
 const links = ref((props.state.links || []).map((l) => ({ ...l })));
 const dirty = computed(() => JSON.stringify(links.value) !== JSON.stringify(props.state.links || []));
 function add() {
@@ -20,7 +27,16 @@ function add() {
 }
 </script>
 <template>
-  <div class="mapping">
+  <FolderManager
+    v-if="state.perFolder"
+    :state="state"
+    :busy="busy"
+    @save="emit('save', $event)"
+    @close="emit('close')"
+    @sync="emit('sync', $event)"
+    @toggle="(action, i) => emit('toggle', action, i)"
+  />
+  <div class="mapping" v-else>
     <div class="medal"><HardDrive /></div>
     <h2 id="modal-title">{{ state.mounted ? t('已挂载到本机') : t('挂载到本机') }}</h2>
     <div class="mounted-folders" v-if="state.mounted">

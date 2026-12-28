@@ -1,5 +1,4 @@
 import { t } from './i18n';
-import { sameListing } from './tree';
 import { configure } from './i18n';
 import { invoke } from '@tauri-apps/api/core';
 import { computed, ref } from 'vue';
@@ -18,6 +17,25 @@ export type FileItem = {
   cached: boolean;
   stale: boolean;
 };
+export function sameListing(a: FileItem[], b: FileItem[]) {
+  return (
+    a.length === b.length &&
+    a.every((item, i) => {
+      const n = b[i];
+      return (
+        item.path === n.path &&
+        item.rev === n.rev &&
+        item.dir === n.dir &&
+        item.mtime === n.mtime &&
+        item.size === n.size &&
+        item.pinned === n.pinned &&
+        item.cached === n.cached &&
+        item.stale === n.stale
+      );
+    })
+  );
+}
+
 type Profile = { host: string; port: number; username: string; server_name: string };
 export type SyncTask = {
   space?: string;
@@ -52,7 +70,17 @@ export type ReleaseInfo = {
   failed: boolean;
   message: string;
 };
-export type Link = { name: string; space: string; path: string };
+export type FolderMode = 'mount' | 'sync' | 'upload' | 'browse';
+export type Link = {
+  name: string;
+  space: string;
+  path: string;
+  mode?: FolderMode;
+  local?: string;
+  automatic?: boolean;
+};
+export type Mapping = Link & { mode: FolderMode };
+export type Location = { index: number; local?: string; mounted: boolean };
 export type Space = {
   id: string;
   name: string;
@@ -73,6 +101,8 @@ export type State = SyncStatus & {
   importDrive?: boolean;
   reference?: string;
   links: Link[];
+  perFolder?: boolean;
+  locations?: Location[];
   notifications: Notifications;
   update: ReleaseInfo;
   demo: boolean;
@@ -98,7 +128,8 @@ export type State = SyncStatus & {
   activity: { time: string; message: string }[];
 };
 type Place = { section: Section; path: string };
-type Preview = { kind: string; text?: string; url?: string; truncated: boolean };
+export type Pdf = { document: string; length: number; chunk: number; data: string };
+type Preview = { kind: string; text?: string; url?: string; truncated: boolean } & Partial<Pdf>;
 type FileReply = Preview & {
   cancelled?: boolean;
   item?: FileItem & { removed?: boolean };
@@ -203,9 +234,10 @@ export function useDrive() {
       const result = await command<{ entries: FileItem[] }>('list', { path, refresh: true });
       const valid = () =>
         generation === current && refreshId === id && place.value.path === path && !modal.value;
-      if (!valid()) return;
+      if (!valid()) return false;
       if (!sameListing(entries.value, result.entries)) entries.value = result.entries;
       await expanded?.(valid, all);
+      return valid();
     } else if (section === 'activity') {
       const result = await command<State>('state');
       if (generation === current && state.value) state.value.activity = result.activity;
@@ -370,6 +402,15 @@ export function useDrive() {
       );
     });
   }
+  function toggleFolder(action: 'mount' | 'unmount', folder?: number) {
+    return run(t('正在更新'), async () => {
+      try {
+        await command(action, folder === undefined ? {} : { folder });
+      } finally {
+        await update();
+      }
+    });
+  }
   function setting(action: 'mount' | 'unmount' | 'release') {
     return run(t('正在更新'), async () => {
       const r = await command<{ bytes: number }>(action);
@@ -434,6 +475,7 @@ export function useDrive() {
     fileAction,
     saveGeneral,
     setting,
+    toggleFolder,
     check,
     saveNotifications,
     run,

@@ -1,4 +1,7 @@
-use crate::transfers;
+use crate::{
+    folders::{self, Draft},
+    transfers,
+};
 use pinedock_core::i18n::tr;
 use pinedock_core::trf;
 use std::time::{Duration, Instant};
@@ -160,15 +163,32 @@ impl Job {
         } else {
             None
         };
-        let requested =
-            matches!(self.action, "sync_plan" | "upload_plan").then(|| self.kw["local"].clone());
+        let signal = self.action == "folder_changes";
+        let requested = if self.action == "sync_plan" && self.kw["folder"].is_u64() {
+            // A configured pair can belong to a different space than the current view.
+            let i = self.kw["folder"].as_u64().unwrap() as usize;
+            let state = call("state", json!({}))?;
+            let link = &state["links"][i];
+            if link["mode"] != "sync" || state["locations"][i]["index"] != i {
+                return Err(tr("挂载目录设置无效。").into());
+            }
+            Some((
+                state["locations"][i]["local"].clone(),
+                link["path"].clone(),
+                link["space"].clone(),
+            ))
+        } else {
+            matches!(self.action, "sync_plan" | "upload_plan")
+                .then(|| (self.kw["local"].clone(), json!(self.path), Value::Null))
+        };
+        let prior_signal = if signal { self.kw.clone() } else { Value::Null };
         let task = (self.action == "sync_review").then(|| self.kw["id"].clone());
         let transfer = self.action == "sync_apply";
         let mut operation_error = None;
         let mut result = if self.action.is_empty() || self.action == "activity" {
             Value::Null
         } else {
-            match call(self.action, self.kw) {
+            match call(self.action, if signal { json!({}) } else { self.kw }) {
                 Ok(data) => data,
                 Err(e) if transfer => {
                     // A partial run may already have transferred files.
@@ -193,6 +213,21 @@ impl Job {
                 Err(e) => return Err(e),
             }
         };
+        if signal
+            && (result["space"] != prior_signal["space"]
+                || (result["revision"] == prior_signal["revision"]
+                    && num(&prior_signal["age"]) < if yes(&result["watching"]) { 120 } else { 20 }))
+        {
+            return Ok(Reply {
+                action: self.action,
+                result,
+                state: None,
+                listing: Ok(Listing::Keep),
+                path: self.path,
+                view: self.view,
+                operation_error: None,
+            });
+        }
         let status = self.action == "sync_status";
         if status
             && !rows(&result["tasks"]).iter().any(|task| {
@@ -244,9 +279,10 @@ impl Job {
         }
         if requested.is_some() || task.is_some() {
             if text(&result["id"]).is_empty()
-                || requested.is_some_and(|local| {
+                || requested.is_some_and(|(local, path, space)| {
                     result["local"] != local
-                        || result["path"] != self.path
+                        || result["path"] != path
+                        || (!space.is_null() && space != result["space"])
                         || result.get("task").is_some()
                 })
                 || task.is_some_and(|id| text(&id).is_empty() || result["task"] != id)
@@ -306,7 +342,7 @@ impl Job {
         let listing = if self.view == View::Files {
             call(
                 "list",
-                json!({"path":self.path,"refresh":self.refresh || transfer || status}),
+                json!({"path":self.path,"refresh":self.refresh || transfer || status || signal}),
             )
         } else {
             call("cached", json!({}))
@@ -342,6 +378,7 @@ pub enum Purpose {
     Login,
     Channels,
     Link(usize),
+    Location(bool),
     Filter,
     Limit,
     Export,
@@ -478,8 +515,9 @@ pub enum Dialog {
     Enroll {
         spaces: Vec<Value>,
         index: usize,
-        write: bool,
+        saved: Vec<Value>,
     },
+    Folders,
     Links(usize),
     Tasks {
         id: String,
@@ -495,6 +533,11 @@ pub enum Dialog {
 
 pub struct Browser {
     next_status: Option<Instant>,
+    next_signal: Option<Instant>,
+    last_list: Instant,
+    revision: u64,
+    pub draft: Draft,
+    startup: std::collections::VecDeque<Option<usize>>,
     stop_pending: bool,
     pub state: Value,
     pub entries: Vec<Value>,
@@ -518,6 +561,11 @@ impl Default for Browser {
     fn default() -> Self {
         Self {
             next_status: None,
+            next_signal: None,
+            last_list: Instant::now(),
+            revision: 0,
+            draft: Draft::default(),
+            startup: Default::default(),
             stop_pending: false,
             state: Value::Null,
             entries: vec![],
@@ -544,6 +592,25 @@ impl Browser {
         yes(&self.state["online"]) && yes(&self.state["writable"]) && !yes(&self.state["demo"])
     }
 
+    fn sync_folder(&self, i: usize) -> Job {
+        let row = &self.state["links"][i];
+        if let Some(task) = rows(&self.state["tasks"]).iter().find(|t| {
+            row["space"] == t["space"]
+                && row["path"] == t["path"]
+                && t["local"] == self.state["locations"][i]["local"]
+        }) {
+            return self.job("sync_review", json!({"id":task["id"]}));
+        }
+        self.job("sync_plan", json!({"folder":i}))
+    }
+
+    fn manage(&mut self) {
+        self.draft = Draft::active(&self.state, &self.path);
+        if !self.draft.links.is_empty() {
+            self.dialog = Some(Dialog::Folders);
+        }
+    }
+
     pub fn automatic(&self) -> bool {
         rows(&self.state["tasks"])
             .iter()
@@ -565,6 +632,18 @@ impl Browser {
         }
         if std::mem::take(&mut self.stop_pending) && self.automatic() {
             return Some(self.job("sync_stop", json!({})));
+        }
+        if self.dialog.is_none() {
+            if let Some(row) = self.startup.pop_front() {
+                return Some(
+                    row.map_or_else(|| self.job("mount", json!({})), |i| self.sync_folder(i)),
+                );
+            }
+            if self.view == View::Files && self.next_signal.is_some_and(|due| due <= now) {
+                self.next_signal = Some(now + Duration::from_secs(2));
+                return Some(self.job("folder_changes",json!({"revision":self.revision,
+                    "space":self.state["space"], "age":now.saturating_duration_since(self.last_list).as_secs()})));
+            }
         }
         if !matches!(self.dialog, None | Some(Dialog::Tasks { .. }))
             || !self.automatic()
@@ -681,6 +760,10 @@ impl Browser {
         let startup = self.state.is_null();
         let reset = r.operation_error.is_none()
             && matches!(r.action, "choose_spaces" | "demo" | "space" | "offline");
+        let signal = r.action == "folder_changes";
+        if signal && matches!(r.listing, Ok(Listing::Keep)) {
+            return;
+        }
         let status = r.action == "sync_status";
         if status {
             let current = r.state.as_ref().unwrap_or(&r.result);
@@ -693,7 +776,7 @@ impl Browser {
                     self.state[key] = r.result[key].take();
                 }
             }
-        } else {
+        } else if !signal {
             self.message.clear();
             self.error = false;
         }
@@ -708,6 +791,16 @@ impl Browser {
         } else if matches!(r.listing, Ok(Listing::Patch(_))) {
             self.state["stats"] = r.result["stats"].take();
         }
+        if reset {
+            self.startup.clear();
+            self.revision = 0;
+        }
+        if !yes(&self.state["online"]) || yes(&self.state["demo"]) || !yes(&self.state["perFolder"])
+        {
+            self.next_signal = None;
+        } else if self.next_signal.is_none() || reset {
+            self.next_signal = Some(Instant::now() + Duration::from_secs(2));
+        }
         if !self.automatic() {
             self.next_status = None;
         } else if self.next_status.is_none() {
@@ -718,9 +811,17 @@ impl Browser {
             Ok(Listing::Keep) => None,
             Ok(Listing::Plan) => {
                 let task = r.action == "sync_review";
+                let configured = r.action == "sync_plan"
+                    && yes(&self.state["perFolder"])
+                    && rows(&self.state["links"]).iter().enumerate().any(|(i, l)| {
+                        l["mode"] == "sync"
+                            && l["space"] == r.result["space"]
+                            && l["path"] == r.result["path"]
+                            && self.state["locations"][i]["local"] == r.result["local"]
+                    });
                 if moved
-                    || (self.view != View::Files && !task)
-                    || (!self.writable() && !task)
+                    || (self.view != View::Files && !task && !configured)
+                    || (!self.writable() && !task && !configured)
                     || (task
                         && !rows(&self.state["tasks"]).iter().any(|entry| {
                             entry["id"] == r.result["task"]
@@ -788,6 +889,12 @@ impl Browser {
             }
         };
         if let Some(items) = incoming {
+            if r.view == View::Files {
+                self.last_list = Instant::now();
+                if signal {
+                    self.revision = num(&r.result["revision"]);
+                }
+            }
             let selected = self
                 .current()
                 .map(|e| (e["path"].clone(), e["rev"].clone()));
@@ -827,7 +934,7 @@ impl Browser {
             self.fail(error);
             return;
         }
-        if status {
+        if status || signal {
             if let Some(e) = warn {
                 self.fail(e);
             }
@@ -842,11 +949,15 @@ impl Browser {
                 self.dialog = Some(Dialog::Enroll {
                     spaces,
                     index: 0,
-                    write: false,
+                    saved: rows(&r.result["savedFolders"]).to_vec(),
                 });
                 clean(text(&r.result["warning"]))
             }
-            "links_save" => tr("已保存挂载目录").into(),
+            "links_save" => {
+                self.dialog = None;
+                self.draft = Draft::default();
+                tr("已保存挂载目录").into()
+            }
             "channels" => tr("常规连接数已保存，下次连接生效").into(),
             "language" => tr("语言已更新").into(),
             "notification_settings" => tr("已保存通知与更新设置").into(),
@@ -896,10 +1007,26 @@ impl Browser {
             "evict" => tr("已移除本地副本").into(),
             "limit" => tr("已更新缓存总上限").into(),
             "release" => trf!("已清理 {}", bytes(num(&r.result["bytes"]))),
+            "mount" if yes(&self.state["perFolder"]) => tr("已挂载").into(),
             "mount" => trf!("已挂载 {}", clean(text(&self.state["mountpoint"]))),
             "unmount" => tr("已卸载").into(),
             "export" => tr("已另存副本").into(),
-            "choose_spaces" => tr("已成功连接").into(),
+            "choose_spaces" => {
+                self.dialog = None;
+                if self.draft.enrolling {
+                    let links = rows(&self.state["links"]);
+                    if links.iter().any(|l| l["mode"] == "mount") {
+                        self.startup.push_back(None);
+                    }
+                    for (i, l) in links.iter().enumerate() {
+                        if l["mode"] == "sync" {
+                            self.startup.push_back(Some(i));
+                        }
+                    }
+                }
+                self.draft = Draft::default();
+                tr("已成功连接").into()
+            }
             "preview" => {
                 let mut body = match text(&r.result["kind"]) {
                     "text" => text(&r.result["text"]).replace('\t', "    "),
@@ -974,6 +1101,29 @@ impl Browser {
                     .unwrap_or_else(|| pinedock_core::channels_default() as u64)
                     .to_string(),
             )],
+            Purpose::Location(add) => {
+                let existing = &self.draft.links[self.draft.index];
+                let path = if add {
+                    if existing["space"] == self.state["space"] && !self.draft.enrolling {
+                        self.path.as_str()
+                    } else {
+                        "/"
+                    }
+                } else {
+                    text(&existing["path"])
+                };
+                let dest = if add {
+                    path.rsplit('/').next().unwrap_or("")
+                } else {
+                    existing["local"]
+                        .as_str()
+                        .unwrap_or_else(|| text(&existing["name"]))
+                };
+                vec![
+                    Field::new(tr("远端目录"), path),
+                    Field::new(tr("本地位置"), dest),
+                ]
+            }
             Purpose::Link(i) => {
                 let existing = rows(&self.state["links"]).get(i);
                 let path = existing.map_or(self.path.as_str(), |s| text(&s["path"]));
@@ -1032,6 +1182,11 @@ impl Browser {
                     .ok_or(tr("常规连接数应在 3 到 16 之间。"))?;
                 Some(self.job("channels", json!({"channels":channels})))
             }
+            Purpose::Location(add) => {
+                self.draft.save_location(add, v(0), v(1))?;
+                self.dialog = Some(Dialog::Folders);
+                None
+            }
             Purpose::Link(i) => {
                 let mut links = rows(&self.state["links"]).to_vec();
                 let space = links.get(i).map_or(&self.state["space"], |l| &l["space"]);
@@ -1082,8 +1237,22 @@ impl Browser {
         self.error = false;
         if let Some(mut dialog) = self.dialog.take() {
             if code == Esc {
-                if matches!(dialog, Dialog::Enroll { .. }) {
-                    return Some(self.job("cancel_login", json!({})));
+                match dialog {
+                    Dialog::Enroll { .. } => return Some(self.job("cancel_login", json!({}))),
+                    Dialog::Form(Form {
+                        purpose: Purpose::Location(_),
+                        ..
+                    }) => self.dialog = Some(Dialog::Folders),
+                    Dialog::Folders if self.draft.enrolling => {
+                        let draft = std::mem::take(&mut self.draft);
+                        self.dialog = Some(Dialog::Enroll {
+                            spaces: draft.spaces,
+                            index: 0,
+                            saved: draft.links,
+                        });
+                    }
+                    Dialog::Folders => self.draft = Draft::default(),
+                    _ => {}
                 }
                 return None;
             }
@@ -1091,31 +1260,91 @@ impl Browser {
                 Dialog::Enroll {
                     spaces,
                     index,
-                    write,
-                } => {
+                    saved,
+                } => match code {
+                    Char(' ') => {
+                        if let Some(s) = spaces.get_mut(*index) {
+                            s["selected"] = json!(!yes(&s["selected"]));
+                        }
+                    }
+                    Char('q') => return Some(self.job("cancel_login", json!({}))),
+                    Enter => {
+                        if spaces.iter().any(|s| yes(&s["selected"])) {
+                            self.draft = Draft::setup(
+                                spaces,
+                                saved,
+                                text(&self.state["mountReason"]).is_empty(),
+                            );
+                            self.dialog = Some(Dialog::Folders);
+                            return None;
+                        }
+                        self.fail(tr("请选择空间。"));
+                    }
+                    _ => {
+                        *index =
+                            movement(code, *index, self.page).min(spaces.len().saturating_sub(1))
+                    }
+                },
+                Dialog::Folders => {
+                    let i = self.draft.index;
+                    let link = &self.draft.links[i];
+                    let live = !self.draft.enrolling && !self.draft.dirty;
+                    let mounted = live && yes(&self.state["locations"][i]["mounted"]);
                     match code {
-                        Char(' ') => {
-                            if let Some(s) = spaces.get_mut(*index) {
-                                s["selected"] = json!(!yes(&s["selected"]));
+                        Char('q') => {
+                            let enrolling = std::mem::take(&mut self.draft).enrolling;
+                            return enrolling.then(|| self.job("cancel_login", json!({})));
+                        }
+                        Char('a') | Char('e') if !mounted || code == Char('a') => {
+                            self.open_form(Purpose::Location(code == Char('a')));
+                            return None;
+                        }
+                        Char(d @ '1'..='4') if !mounted => {
+                            if let Err(e) = self.draft.mode(d, &self.state) {
+                                self.fail(e);
                             }
                         }
-                        Char('w') => *write = !*write,
-                        Char('q') => return Some(self.job("cancel_login", json!({}))),
-                        Enter => {
-                            let ids: Vec<_> = spaces
+                        Char('x') if !mounted => {
+                            if self
+                                .draft
+                                .links
                                 .iter()
-                                .filter(|s| yes(&s["selected"]))
-                                .map(|s| &s["id"])
-                                .collect();
-                            if ids.is_empty() {
-                                self.fail(tr("请选择空间。"));
+                                .filter(|l| l["space"] == link["space"])
+                                .count()
+                                <= 1
+                            {
+                                self.fail(tr("请为每个空间选择工作模式。"));
                             } else {
-                                return Some(self.reset("choose_spaces",json!({"ids":ids,"primary":self.state["space"],"readOnly":!*write})));
+                                self.draft.links.remove(i);
+                                self.draft.dirty = true;
+                                self.draft.index = i.min(self.draft.links.len() - 1);
                             }
+                        }
+                        Char('m') if live && link["mode"] == "mount" => {
+                            let action = if mounted { "unmount" } else { "mount" };
+                            self.dialog = Some(Dialog::Folders);
+                            return Some(self.job(action, json!({"folder":i})));
+                        }
+                        Char('y') if live && link["mode"] == "sync" => {
+                            self.draft = Draft::default();
+                            return Some(self.sync_folder(i));
+                        }
+                        Enter => {
+                            if live {
+                                self.draft = Draft::default();
+                                return None;
+                            }
+                            let args = self.draft.args(&self.state);
+                            self.dialog = Some(Dialog::Folders);
+                            return Some(if self.draft.enrolling {
+                                self.reset("choose_spaces", args)
+                            } else {
+                                self.job("links_save", args)
+                            });
                         }
                         _ => {
-                            *index = movement(code, *index, self.page)
-                                .min(spaces.len().saturating_sub(1))
+                            self.draft.index =
+                                movement(code, i, self.page).min(self.draft.links.len() - 1)
                         }
                     }
                 }
@@ -1334,7 +1563,11 @@ impl Browser {
                 return Some(self.job("language", json!({"language":language})));
             }
             Char('M') if yes(&self.state["hasSaved"]) && !yes(&self.state["demo"]) => {
-                self.dialog = Some(Dialog::Links(0))
+                if yes(&self.state["perFolder"]) {
+                    self.manage()
+                } else {
+                    self.dialog = Some(Dialog::Links(0))
+                }
             }
             Char('o') => {
                 if yes(&self.state["hasSaved"]) {
@@ -1387,7 +1620,19 @@ impl Browser {
             {
                 if self.view != View::Files {
                     self.fail(tr("请先按 1 回到文件列表，再选择目标目录。"));
-                } else if !self.writable() {
+                } else if code == Char('y') && yes(&self.state["perFolder"]) {
+                    if let Some(i) = rows(&self.state["links"]).iter().position(|l| {
+                        l["mode"] == "sync" && folders::contains(l, &self.state, &self.path)
+                    }) {
+                        return Some(self.sync_folder(i));
+                    }
+                    self.manage();
+                } else if !self.writable()
+                    || (yes(&self.state["perFolder"])
+                        && !rows(&self.state["links"]).iter().any(|l| {
+                            folders::writes(l) && folders::contains(l, &self.state, &self.path)
+                        }))
+                {
                     self.fail(tr(
                         "请按 c 登录可写的 Drive 空间。演示与离线模式不能上传或同步。",
                     ));
@@ -1412,7 +1657,9 @@ impl Browser {
                 ))
             }
             Char('m') => {
-                if yes(&self.state["mounted"]) {
+                if yes(&self.state["perFolder"]) {
+                    self.manage();
+                } else if yes(&self.state["mounted"]) {
                     self.dialog = Some(Dialog::Confirm(
                         tr("卸载当前只读目录？").into(),
                         self.job("unmount", json!({})),
@@ -1532,7 +1779,7 @@ n               通知与更新，t 测试通知，u 检查正式版
 
 上传与同步
 u               上传本机文件到当前 Drive 目录，跳过同名文件
-y               比较本机目录与当前 Drive 目录
+y               打开当前目录对应的同步计划
 计划中按 y 执行一次，按 t 后再次确认可启用自动同步。
 t               查看任务，左右切换，r 核对变更，x 停止任务\n改名与回收用左右键切换，空格勾选，y 确认。回收项保留在原目录。
 Shift+Y         停止全部自动同步，不会中断当前操作
@@ -1546,8 +1793,9 @@ s               切换空间
 o               断开并打开上次连接的离线副本
 Shift+C         设置共享连接数（3–16）
 Shift+L         切换语言（系统、中文、英文）
-Shift+M         管理挂载映射，按 a 添加当前目录
-m               挂载或卸载只读目录
+Shift+M         设置文件夹。1 按需只读，2 双向同步，3 仅浏览，4 手动上传
+e / a / x       在文件夹设置中编辑位置、添加或移除映射
+m               在文件夹设置中挂载或卸载选中目录
 a               查看挂载状态、自动同步目录及冲突记录
 q               退出 PineDock
 

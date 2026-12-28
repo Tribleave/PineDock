@@ -5,6 +5,7 @@ use crate::i18n::tr;
 pub mod i18n;
 mod cache;
 mod connection;
+mod document;
 mod links;
 mod mount;
 mod notifications;
@@ -12,6 +13,7 @@ mod pairing;
 pub mod service;
 mod shared;
 mod source;
+mod watch;
 use shared::Shared;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -142,6 +144,18 @@ impl Settings {
         }
         Ok(prefs)
     }
+    fn scoped(&self) -> bool {
+        links::scoped(&self.links)
+    }
+    fn allows(&self, space: &str, path: Option<&str>) -> bool {
+        !self.read_only
+            && (!self.scoped()
+                || self.links.iter().any(|l| {
+                    l.space == space
+                        && l.writes()
+                        && path.is_none_or(|p| Path::new(p).starts_with(&l.path))
+                }))
+    }
     fn scope(&self) -> String {
         self.scope_for(&self.space)
     }
@@ -156,7 +170,7 @@ pub(crate) struct Engine {
     cache: Cache,
     source: Source,
     settings: Settings,
-    fresh: HashMap<String, Instant>,
+    fresh: HashMap<String, (Instant, u64)>,
     pending: HashSet<String>,
     generation: u64,
     revisions: HashMap<String, u64>,
@@ -236,7 +250,7 @@ impl Engine {
                     self.cache
                         .remember(&scope, "/", Source::Demo.listing("home", "/")?)?;
                     self.fresh
-                        .insert(format!("{}/", self.scope()), Instant::now());
+                        .insert(format!("{}/", self.scope()), (Instant::now(), 0));
                     for path in ["/山径徒步计划.md", "/拍摄器材清单.csv", "/林间声音笔记.txt"]
                     {
                         let e = self.cache.lookup(&self.scope(), path, None)?;
@@ -255,13 +269,17 @@ impl Engine {
                 }
             }
             Source::Drive(_) => {
-                self.log(if self.source.writable(self.space()) {
-                    tr("已连接 Drive，可预览上传和双向同步计划")
-                } else {
-                    tr("已连接 Drive，当前空间为只读")
-                });
+                self.log(
+                    if self.source.writable(self.space())
+                        && self.settings.allows(self.space(), None)
+                    {
+                        tr("已连接 Drive，可预览上传和双向同步计划")
+                    } else {
+                        tr("已连接 Drive，当前空间为只读")
+                    },
+                );
                 self.fresh
-                    .insert(format!("{}/", self.scope()), Instant::now());
+                    .insert(format!("{}/", self.scope()), (Instant::now(), 0));
             }
             Source::Offline => self.log(tr("已切换到离线副本")),
         }
@@ -349,10 +367,23 @@ impl Engine {
                 if self.demo() || self.settings.last.is_none() {
                     return Err(tr("请先连接服务器。").into());
                 }
-                let links: Vec<links::Link> = serde_json::from_value(kw["links"].clone())
-                    .map_err(|_| tr("挂载目录设置无效。"))?;
-                links::validate(&links, &self.settings.spaces)?;
+                let links = links::parse(&kw["links"])?;
+                let scoped = links::scoped(&links);
+                if scoped {
+                    links::validate_modes(&links, &self.settings.spaces, |id| {
+                        self.source.writable(id)
+                    })?;
+                } else if self.settings.scoped() {
+                    return Err(tr("请为每个空间选择工作模式。").into());
+                } else {
+                    links::validate(&links, &self.settings.spaces)?;
+                }
                 self.save(Settings {
+                    read_only: if scoped {
+                        !links.iter().any(links::Link::writes)
+                    } else {
+                        self.settings.read_only
+                    },
                     links,
                     ..self.settings.clone()
                 })?;
@@ -410,9 +441,10 @@ fn location(path: &Path) -> Result<PathBuf> {
 
 pub struct App {
     setup: connection::Setup,
+    reader: document::Reader,
     notices: notifications::Center,
     pairing: pairing::Coordinator,
-    mount: Mount,
+    mount: links::Mounts,
     engine: Arc<Mutex<Engine>>,
     shared: Arc<Shared>,
     mountpoint: PathBuf,
@@ -451,9 +483,10 @@ impl App {
         let engine = Arc::new(Mutex::new(engine));
         Ok(Self {
             setup: connection::Setup::default(),
+            reader: document::Reader::default(),
             notices: notifications::Center::default(),
             pairing: pairing::Coordinator::default(),
-            mount: Mount::new(),
+            mount: links::Mounts::default(),
             shared: Arc::new(Shared::new(engine.clone())),
             engine,
             mountpoint,
@@ -475,11 +508,20 @@ impl App {
         } else {
             PathBuf::from(dest)
         };
-        if !path.is_absolute() || path.file_name().is_none() || path.starts_with(&self.mountpoint) {
+        let reserved = |p: &Path| -> Result<bool> {
+            let e = self.lock()?;
+            if !e.demo() && e.settings.scoped() {
+                return Ok(e.settings.links.iter().any(|l| {
+                    (l.mount() || l.sync()) && p.starts_with(l.destination(&self.mountpoint))
+                }));
+            }
+            Ok(p.starts_with(&self.mountpoint))
+        };
+        if !path.is_absolute() || path.file_name().is_none() || reserved(&path)? {
             return Err(tr("请指定挂载目录外的完整本地文件路径。").into());
         }
         let parent = local(path.parent().ok_or(tr("导出路径无效。"))?.canonicalize())?;
-        if parent.starts_with(&self.root) || parent.starts_with(&self.mountpoint) {
+        if parent.starts_with(&self.root) || reserved(&parent)? {
             return Err(tr("请选择缓存和挂载目录之外的保存位置。").into());
         }
         let target = parent.join(path.file_name().ok_or(tr("导出路径无效。"))?);
@@ -548,6 +590,12 @@ impl App {
             (engine.entry(kw)?, engine.cache.eviction_epoch())
         };
         let mut result = match action {
+            "pdf_open" => {
+                if !e.path.to_ascii_lowercase().ends_with(".pdf") {
+                    return Err(tr("PDF 文件无效或已损坏。").into());
+                }
+                self.reader.open(self.shared.acquire(&e, false)?)?
+            }
             "preview" => self.preview(&e)?,
             "export" => self.export(kw, &e)?,
             "pin" => {
@@ -587,14 +635,78 @@ impl App {
         Ok(result)
     }
 
-    fn session(&self) -> Result<pairing::Session> {
+    // In a per-folder profile a sync plan can only refer to a saved row.
+    // Resolve the local destination here, including for the first review.
+    fn transfer(&mut self, action: &str, mut kw: Value) -> Result<Value> {
+        let mut selected = None;
+        let mut scoped = false;
+        if matches!(action, "sync_plan" | "upload_plan") {
+            let cfg = self.lock()?.settings.clone();
+            scoped = cfg.scoped();
+            if scoped && action == "sync_plan" {
+                let link = kw["folder"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|i| cfg.links.get(i))
+                    .filter(|l| l.sync())
+                    .ok_or(tr("请选择已配置的双向同步文件夹。"))?;
+                let dir = link.destination(&self.mountpoint);
+                if !cfg.allows(&link.space, Some(&link.path))
+                    || !self.lock()?.source.writable(&link.space)
+                {
+                    return Err(tr("当前连接为只读。").into());
+                }
+                if link.local.is_none() && !dir.exists() {
+                    use std::os::unix::fs::DirBuilderExt;
+                    if location(&dir)? != dir {
+                        return Err(tr("本地目录不可用。").into());
+                    }
+                    local(
+                        std::fs::DirBuilder::new()
+                            .mode(0o700)
+                            .recursive(true)
+                            .create(&dir),
+                    )?;
+                }
+                kw = json!({"local":dir,"path":link.path});
+                selected = Some(link.space.clone());
+            }
+            if scoped {
+                let local = Path::new(field(&kw, "local")?);
+                if cfg
+                    .links
+                    .iter()
+                    .any(|l| l.mount() && links::overlaps(local, &l.destination(&self.mountpoint)))
+                {
+                    return Err(tr("不能使用 PineDock 的缓存、历史、挂载目录或其父目录。").into());
+                }
+                if action == "upload_plan" && !cfg.allows(&cfg.space, Some(field(&kw, "path")?)) {
+                    return Err(tr("当前文件夹为只读。").into());
+                }
+            }
+        }
+        let session = self.session(selected.as_deref())?;
+        // The legacy FUSE root occupies the entire mountpoint. In a scoped
+        // profile only individual children are mounts, checked above.
+        let excluded = if scoped { &self.root } else { &self.mountpoint };
+        let result = self
+            .pairing
+            .command(action, &kw, &session, &self.root, excluded)?;
+        if action == "sync_apply" && kw["auto"] == true && self.lock()?.settings.scoped() {
+            session.source.observe();
+        }
+        Ok(result)
+    }
+
+    fn session(&self, selected: Option<&str>) -> Result<pairing::Session> {
         let engine = self.lock()?;
+        let space = selected.unwrap_or_else(|| engine.space());
         Ok(pairing::Session {
             name: engine
                 .settings
                 .spaces
                 .iter()
-                .find(|s| s.id == engine.space())
+                .find(|s| s.id == space)
                 .map(|s| {
                     if s.personal {
                         tr("我的文件").to_owned()
@@ -604,13 +716,18 @@ impl App {
                 })
                 .unwrap_or_default(),
             source: engine.source.clone(),
-            scope: engine.scope(),
-            space: engine.space().to_owned(),
+            scope: if engine.demo() {
+                engine.scope()
+            } else {
+                engine.settings.scope_for(space)
+            },
+            space: space.to_owned(),
         })
     }
 
     /// Disconnect an interactive client without cancelling approved jobs.
     pub fn detach(&mut self) {
+        self.reader.clear();
         self.setup = connection::Setup::default();
         self.pairing.detach();
     }
@@ -668,19 +785,67 @@ impl App {
     fn dispatch(&mut self, action: &str, mut kw: Value) -> Result<Value> {
         if matches!(
             action,
-            "connect"
-                | "connection_check"
-                | "authorize"
-                | "choose_spaces"
-                | "demo"
-                | "offline"
-                | "links_save"
+            "connect" | "connection_check" | "authorize" | "choose_spaces" | "demo" | "offline"
         ) && self.mount.running()
         {
             return Err(tr("请先卸载当前空间，再切换连接。").into());
         }
         match action {
+            "folder_changes" => {
+                let engine = self.lock()?;
+                let watching = engine.source.observe();
+                Ok(
+                    json!({"space":engine.space(),"revision":engine.source.revision(engine.space()),"watching":watching}),
+                )
+            }
             "drive_profiles" => connection::profiles(),
+            "setup_folders" => self.setup.folders(&kw),
+            "folders" => {
+                let (id, path) = (field(&kw, "space")?, field(&kw, "path")?);
+                if !self.lock()?.settings.spaces.iter().any(|s| s.id == id) {
+                    return Err(tr("找不到此空间。").into());
+                }
+                let mut rows = self.shared.bind(id).listing(path, false)?;
+                rows.retain(|r| r["dir"] == true);
+                Ok(json!({"entries":rows}))
+            }
+            "links_save" => {
+                let links = links::parse(&kw["links"])?;
+                let cfg = self.lock()?.settings.clone();
+                if !cfg.scoped() && self.mount.running() {
+                    return Err(tr("请先卸载当前目录。").into());
+                }
+                if !cfg.scoped() && self.pairing.has_jobs() {
+                    return Err(tr("请先停止并移除相关同步任务。").into());
+                }
+                for row in cfg.links.iter().filter(|row| !links.contains(row)) {
+                    let path = row.destination(&self.mountpoint);
+                    if row.mount() && self.mount.at(&path) {
+                        return Err(tr("请先卸载当前目录。").into());
+                    }
+                    if row.sync() && self.pairing.uses(&path) {
+                        return Err(tr("请先停止并移除相关同步任务。").into());
+                    }
+                }
+                links::validate_edit(&links, &self.root, &self.mountpoint, Some(&self.mount))?;
+                if links::scoped(&links) {
+                    let spaces = self.lock()?.settings.spaces.clone();
+                    for link in links
+                        .iter()
+                        .filter(|l| l.path != "/" && !cfg.links.contains(l))
+                    {
+                        if !spaces.iter().any(|s| s.id == link.space) {
+                            return Err(tr("找不到此空间。").into());
+                        }
+                        self.shared
+                            .bind(&link.space)
+                            .ensure_index(&link.path, true)?;
+                    }
+                }
+                let result = self.lock()?.command(action, kw)?;
+                self.pairing.detach();
+                Ok(result)
+            }
             "connection_check" => self.setup.check(&kw),
             "cancel_login" => {
                 self.setup = connection::Setup::default();
@@ -697,7 +862,7 @@ impl App {
                         .lock()
                         .map_err(|_| tr("本地服务异常，请重新启动。"))?;
                     match action {
-                        "choose_spaces" => self.setup.select(&kw, &mut engine)?,
+                        "choose_spaces" => self.setup.select(&kw, &mut engine, &self.mountpoint)?,
                         "connect" => self.setup.connect(&mut kw, &mut engine)?,
                         _ => {
                             engine.command(action, kw)?;
@@ -705,6 +870,7 @@ impl App {
                     }
                 }
                 self.setup = connection::Setup::default();
+                self.reader.clear();
                 self.pairing.stop();
                 self.notices.stop();
                 Ok(json!({}))
@@ -716,6 +882,7 @@ impl App {
                 }
                 let result = engine.command(action, kw)?;
                 drop(engine);
+                self.reader.clear();
                 self.pairing.detach();
                 Ok(result)
             }
@@ -735,10 +902,7 @@ impl App {
             }
             "upload_plan" | "sync_plan" | "sync_review" | "sync_apply" | "sync_tick"
             | "sync_stop" => {
-                let session = self.session()?;
-                let result =
-                    self.pairing
-                        .command(action, &kw, &session, &self.root, &self.mountpoint);
+                let result = self.transfer(action, kw);
                 if matches!(action, "sync_apply" | "sync_tick" | "sync_stop") {
                     let prefs = self.lock()?.settings.notifications;
                     self.notices
@@ -771,7 +935,21 @@ impl App {
                     let mut value = engine.state()?;
                     value["notifications"] = json!(engine.settings.notifications);
                     value["update"] = self.notices.status(&engine.settings.releases);
-                    value["writable"] = json!(engine.source.writable(engine.space()));
+                    value["writable"] = json!(
+                        engine.source.writable(engine.space())
+                            && engine.settings.allows(engine.space(), None)
+                    );
+                    let scoped = !engine.demo() && engine.settings.scoped();
+                    value["perFolder"] = json!(scoped);
+                    let (watching, received) = engine.source.observation_status();
+                    value["folderWatch"] = json!({"watching":watching,"received":received});
+                    if !engine.demo() {
+                        value["locations"]=Value::Array(engine.settings.links.iter().enumerate().map(|(index,l)|{
+                            let local=l.destination(&self.mountpoint);
+                            let mounted=if scoped {l.mount()&&self.mount.at(&local)}else{self.mount.at(&self.mountpoint)};
+                            json!({"index":index,"local":if scoped && !l.mount() && !l.sync(){None}else{Some(local)},"mounted":mounted})
+                        }).collect());
+                    }
                     let mut status = self.pairing.status();
                     for key in ["sync", "tasks", "background"] {
                         value[key] = status[key].take();
@@ -796,27 +974,46 @@ impl App {
                 )?;
                 Ok(json!({"entries":entries}))
             }
-            "export" | "preview" | "pin" | "unpin" | "evict" => self.file_action(action, &kw),
-            "mount" => {
-                let library = {
-                    let e = self.lock()?;
-                    if !e.demo() && !e.settings.links.is_empty() {
-                        Some(links::Library::create(
-                            &self.shared,
-                            &e.settings.links,
-                            &e.settings.spaces,
-                        )?)
-                    } else {
-                        None
+            "pdf_read" | "pdf_close" => self.reader.command(action, &kw),
+            "pdf_open" | "export" | "preview" | "pin" | "unpin" | "evict" => {
+                self.file_action(action, &kw)
+            }
+            "mount" | "unmount" if kw.get("folder").is_some() => {
+                let settings = {
+                    let engine = self.lock()?;
+                    if engine.demo() {
+                        return Err(tr("找不到此空间。").into());
                     }
+                    engine.settings.clone()
                 };
-                let source: Arc<dyn mount::Source> = if let Some(library) = library {
-                    Arc::new(library)
+                let link = kw["folder"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|i| settings.links.get(i))
+                    .filter(|l| l.mount())
+                    .ok_or(tr("没有按需挂载的文件夹。"))?;
+                let dir = link.destination(&self.mountpoint);
+                if action == "mount" {
+                    self.mount
+                        .start_at(link, &self.mountpoint, &self.root, &self.shared)?;
+                    self.lock()?.source.observe();
+                    self.lock()?.log(&trf!("已挂载到 {}", dir.display()));
                 } else {
-                    self.shared.ensure_index("/", false)?;
-                    self.shared.clone()
+                    self.mount.stop_at(&dir)?;
+                    self.lock()?.log(tr("已卸载本机目录"));
+                }
+                Ok(json!({}))
+            }
+            "mount" => {
+                let cfg = {
+                    let engine = self.lock()?;
+                    (!engine.demo()).then(|| engine.settings.clone())
                 };
-                self.mount.start(&self.mountpoint, source)?;
+                self.mount
+                    .start(&self.mountpoint, &self.root, &self.shared, cfg.as_ref())?;
+                if cfg.as_ref().is_some_and(Settings::scoped) {
+                    self.lock()?.source.observe();
+                }
                 self.lock()?
                     .log(&trf!("已挂载到 {}", self.mountpoint.display()));
                 Ok(json!({}))

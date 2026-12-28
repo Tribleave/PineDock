@@ -20,13 +20,14 @@ import MoveList from './MoveList.vue';
 
 const props = defineProps<{
   panel: Panel;
+  setup?: boolean;
   space?: string;
   server: string;
   background: boolean;
   busy: boolean;
 }>();
 const emit = defineEmits<{ apply: [auto: boolean, reviews: number[]]; close: []; manage: [] }>();
-const auto = ref(!!props.panel.plan?.task);
+const auto = ref(props.panel.automatic ?? !!props.panel.plan?.task);
 const selection = ref<number[]>([]);
 const sync = computed(() => props.panel.kind === 'sync');
 const names = {
@@ -227,7 +228,7 @@ const summary = computed(() => {
       </button>
     </div>
     <div class="actions" v-else>
-      <button class="btn" v-if="result?.auto && sync" :disabled="busy" @click="emit('manage')">
+      <button class="btn" v-if="result?.auto && sync && !setup" :disabled="busy" @click="emit('manage')">
         <ArrowUpDown />{{ t('管理任务') }}
       </button>
       <button class="btn primary" :disabled="busy" @click="emit('close')">{{ t('完成') }}</button>

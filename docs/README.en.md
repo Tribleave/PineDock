@@ -1,10 +1,12 @@
 # PineDock
 
-[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.7.2/PineDock-0.7.2-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
+[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.8.0/PineDock-0.8.0-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
 
 PineDock is an independent Synology Drive client for Linux. Browse your personal files and team folders together, mount them on demand, or keep selected folders in sync. The Tauri desktop app and Ratatui terminal share one Rust engine, local cache and settings. Both interfaces support English and Simplified Chinese.
 
-Click a folder to expand it in place. Use the arrow keys to move through the tree. Drag a header divider to resize the columns or double-click to reset. Hover over a status icon for details. The online library checks the current folder and up to three expanded branches in rotation every 20 seconds and when the window regains focus. Press Ctrl R for an immediate refresh of all expanded folders. Select **Mounted** to open each local folder in a file manager or terminal.
+Click a folder to expand it in place. Use the arrow keys to move through the tree. Drag a header divider to resize the columns or double-click to reset. Hover over a status icon for details. When Drive reports a change, PineDock reloads the open folder and expanded branches in the affected space. It also checks when you return to the window. If notifications are unavailable it checks every 20 seconds. Press Ctrl+R for an immediate refresh.
+
+The desktop reader opens PDFs inside PineDock. Use the arrow keys to turn pages, zoom to read small type and press Ctrl+F to search across pages. The first open downloads the full file. The bundled PDF.js viewer reads local data in chunks and can reopen a cached copy offline. Search requires a text layer.
 
 ![Choose personal and team folders after signing in to a synthetic server](spaces.png)
 
@@ -13,9 +15,9 @@ Click a folder to expand it in place. Use the arrow keys to move through the tre
 Download the Linux archive and `SHA256SUMS` from the same release. Run the commands below from the download directory.
 
 ```sh
-grep '  PineDock-0.7.2-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.7.2-linux-x86_64.tar.gz
-cd PineDock-0.7.2-linux-x86_64
+grep '  PineDock-0.8.0-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.8.0-linux-x86_64.tar.gz
+cd PineDock-0.8.0-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux --gui
 ```
@@ -30,24 +32,37 @@ On first setup, `./pinedock-linux --gui --import-drive` looks for existing local
 
 1. Enter a reachable hostname or IP address and the Drive port (default 6690). If the certificate uses a different DNS name, enter that name under Advanced. The TLS chain must be trusted by the system. QuickConnect relay connections are unavailable.
 2. Sign in with your existing account, password and optional one-time code. On the desktop, you can import supported direct TLS connection details from a local Synology Drive installation. The importer checks the recorded server identity and certificate. It does not reuse passwords or login sessions.
-3. Choose one or more spaces. Only folders for which the server grants sync and download access appear. Folders restricted to read-only access are marked. **Each login starts with read-only access selected**, even if your account can write.
-4. Open a folder or a file. Listing reads metadata. The first preview, pin, export or file read downloads the full file. Reopening the same cached version reuses the local copy. On restart, saved metadata and cached files remain available offline. Sign in again to refresh them.
+3. Choose your personal space and any number of team folders. The server must allow sync and downloads. Read-only spaces are marked.
+4. In **Set up folders**, choose a remote folder, mode and local destination for each row. New connections start with read-only mounts, or **Browse only** if FUSE is unavailable. The next sign-in to the same account brings back your settings.
+
+![Read personal files on demand and sync a separate team folder](folders.en.png)
+
+Listing reads metadata. The first preview, pin, export or file read downloads the file. Reopening the same cached version reuses the local copy. On restart, saved metadata and cached files remain available offline. Sign in again to refresh them.
 
 When a narrow tile leaves little room, sign-in switches to one column. In the library, use the top-left button to show the sidebar and press Esc to close it. The menu beside each filename provides preview, pin and save actions.
 
 ### Mount several folders
 
-Open **Mount locally**. Each mapping binds a space and a remote directory to a local name inside `~/PineDock`. Map a whole team to `Studio` and a personal subfolder to `Notes`, for example. One shared read-only mount serves all mappings and remains stable when you switch the space in the browser. Unmount before editing mappings or reconnecting. Removing a mapping keeps your cache and NAS files. File manager thumbnails and indexers can trigger downloads.
+| Mode | Local destination | Behavior |
+| --- | --- | --- |
+| On demand (read-only) | A folder such as `~/PineDock/Personal` | Browse in your file manager or terminal. Reading a file downloads its content. |
+| Two-way sync | A separate folder such as `~/PineDock/Projects` | Keep full copies in a regular local directory. Review changes before starting. |
+| Browse only | None | Read files inside PineDock. |
+| Manual uploads | None | Choose individual files to add to the remote folder. |
+
+Use **Add folder** for several paths in one space. Select the remote folder in the tree. Click the local path to pick a directory, or click the pencil to rename the default folder under `~/PineDock`. Each read-only mount has its own destination. A single remote folder may have several read-only mounts.
+
+In **Folder settings**, open each location in a file manager or a terminal. To edit an active folder, unmount it or stop its task. You can leave other folders running. Removing a mapping keeps your files. Thumbnails and indexers can trigger downloads. Legacy shared mounts remain available until you configure folders again.
 
 ### Tune concurrency
 
-In Advanced during sign-in, or in **Preferences → General**, choose 3–16 connections. The limit applies at the next sign-in and covers all selected spaces. PineDock inherits the [protocol library's default of five](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/sproto/src/client.rs#L138-L144). File transfers can occupy up to three of those five slots, leaving two available for directory and other requests. Use **Reset to 5** to restore the default. Editing the connection count alone leaves cached files untouched. Changes in the sign-in wizard are saved only after a space opens successfully. The pool grows on demand. Increasing this limit does not split one large file into parallel downloads.
+In Advanced during sign-in, or in **Preferences → General**, choose 3–16 connections. The limit applies at the next sign-in and covers all selected spaces. PineDock inherits the [protocol library's default of five](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/sproto/src/client.rs#L138-L144). File transfers can occupy up to three of those five slots, leaving two available for directory and other requests. Use **Reset to 5** to restore the default. Editing the connection count alone leaves cached files untouched. Changes in the sign-in wizard are saved only after a space opens successfully. The pool grows on demand. All spaces share one additional connection for long polling. Increasing this limit does not split one large file into parallel downloads.
 
 The cache has a shared 2 GiB soft limit by default. Pinned versions can exceed it. Synced folders, history, untracked objects and temporary files need additional disk space. Cached data, local history, user names and metadata are stored without additional encryption. The default data directory is `~/.local/share/pinedock-v2` under `XDG_DATA_HOME`. Passwords and one-time codes are never saved to preferences.
 
 ## Upload and two-way sync
 
-To enable writes, explicitly select **Read/write** under **Access** during sign-in. Open a writable folder, choose an upload or a separate local directory, inspect the plan and confirm it. Mounts always remain read-only.
+Choose **Manual uploads** or **Two-way sync** for the specific remote folder during setup. If the entire session is read-only, sign in again to enable writes. A sync preview uses the local directory you already chose. It checks existing content to identify differences and conflicts. This can require downloads. Confirm each pair separately. Clear **Automatic sync** for a single run. Only a confirmed automatic task can use a remote notification to bring forward its next incremental check.
 
 | Change | Action |
 | --- | --- |
@@ -68,13 +83,14 @@ Automatic sync propagates new items and one-sided edits after approval. Moves an
 | Keys | Action |
 | --- | --- |
 | `c`, Tab, Enter | Sign in, move through the form and submit |
-| Space, `w`, Enter | Select spaces, toggle write access and continue |
+| Space, Enter | Select spaces and set up folders |
+| `1`–`4`, `e`, `a`, `x` | In folder settings, pick a mode, edit paths, add or remove a mapping |
 | `s`, `o` | Switch spaces or disconnect and browse offline |
 | `Shift+L`, `Shift+C` | Change language or shared connection limit |
-| `Shift+M`, `m` | Manage mappings or toggle a read-only mount |
+| `Shift+M`, `m` | Open folder settings. Use `m` on a row to mount or unmount it |
 | Enter, Esc, `/`, `r` | Open, go back, filter or refresh |
 | `p`, `x`, `l` | Pin, export or set the global cache limit |
-| `u`, `y`, `t` | Upload, compare a folder pair or manage jobs |
+| `u`, `y`, `t` | Upload, review the configured pair or manage jobs |
 | `n`, `?`, `q` | Notifications, keyboard help or quit |
 
 ## Background service and notifications
@@ -85,7 +101,7 @@ Sync attention alerts are enabled by default. Transfer summaries and daily GitHu
 
 ## Build and test
 
-Use Rust 1.89+, a C toolchain and GNU Make. The desktop build also requires Node.js 22.12+, npm, GTK 3 and WebKitGTK 4.1 development libraries. See the [distribution package lists](LINUX.md). Build individual components with `make tui`, `make desktop` or `make fuse`, or run `make all`. The explicit `--demo` flag opens a local fixture for development.
+Use Rust 1.89+, a C toolchain and GNU Make. The desktop build also requires Node.js 22.13+, npm, GTK 3 and WebKitGTK 4.1 development libraries. See the [distribution package lists](LINUX.md). Build individual components with `make tui`, `make desktop` or `make fuse`, or run `make all`. The explicit `--demo` flag opens a local fixture for development.
 
 `make test` runs Rust tests. With the terminal built, `make check-connect` exercises new accounts and multiple spaces through a local TLS peer and pseudo-terminal. `make check-sync` checks sync and patch interoperability with `rdiff`. `make check-notifications` uses a private D-Bus session. `make check-mount` needs kernel FUSE support. None of these tests require NAS credentials.
 

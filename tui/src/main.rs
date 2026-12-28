@@ -1,6 +1,7 @@
 //! PineDock's terminal client. The core lives entirely on one worker thread.
 use pinedock_core::i18n::tr;
 use pinedock_core::trf;
+mod folders;
 mod model;
 mod transfers;
 mod ui;
@@ -165,7 +166,7 @@ fn session(jobs: &Sender<Job>, replies: Receiver<Result<Reply, String>>) -> Resu
         }
         if let Some(job) = next.take() {
             browser.busy = Some(job.label());
-            if job.action != "sync_status" {
+            if !matches!(job.action, "sync_status" | "folder_changes") {
                 browser.message.clear();
             }
             if jobs.send(job).is_err() {

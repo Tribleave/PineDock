@@ -51,9 +51,10 @@ import logo from '../../assets/pinedock.svg';
 import { useColumns } from './columns';
 import { pageSize, useTree } from './tree';
 import TreeNotice from './TreeNotice.vue';
+import PdfReader from './PdfReader.vue';
 import ConnectView from './ConnectView.vue';
 import MountDialog from './MountDialog.vue';
-import { useDrive, spaceTitle, stamp, bytes, type Section, type FileItem } from './drive';
+import { useDrive, command, spaceTitle, stamp, bytes, type Section, type FileItem } from './drive';
 import { categories, kind, type Category } from './filetypes';
 import PreferencesDialog from './PreferencesDialog.vue';
 import TransferDialog from './TransferDialog.vue';
@@ -84,8 +85,19 @@ const {
   fileAction,
   setting,
 } = drive;
-const { panel, writable, tasks, activeCount, attention, stale, choose, review, apply, stop } =
-  useTransfers(drive);
+const {
+  panel,
+  writable,
+  tasks,
+  activeCount,
+  attention,
+  stale,
+  choose,
+  syncFolder,
+  review,
+  apply,
+  stop,
+} = useTransfers(drive);
 const sections = computed(
   () =>
     [
@@ -227,28 +239,64 @@ const treeRows = tree.rows;
 drive.attachTree(tree.refreshExpanded);
 watch(entries, (rows, old) => tree.prune(old, rows), { flush: 'sync' });
 let checkTimer: number | undefined;
+let signalTimer: number | undefined;
 let checking = false;
+let readingSignal = false;
 let lastCheck = 0;
-async function checkFolders() {
-  if (
-    checking ||
-    document.hidden ||
-    !state.value?.online ||
-    state.value.demo ||
-    modal.value ||
-    busy.value ||
-    tab.value !== 'all' ||
-    Date.now() - lastCheck < 2500
-  )
-    return;
+let lastSignal = 0;
+let revision = 0;
+let watching = false;
+function visibleLibrary() {
+  return (
+    !document.hidden &&
+    state.value?.online &&
+    !state.value.demo &&
+    !modal.value &&
+    !busy.value &&
+    tab.value === 'all'
+  );
+}
+watch(
+  [() => state.value?.space, () => state.value?.profile, () => state.value?.online],
+  () => {
+    revision = lastCheck = lastSignal = 0;
+    watching = false;
+  },
+  { flush: 'sync' },
+);
+async function checkFolders(reason?: Event | 'signal' | 'timer') {
+  if (checking || !visibleLibrary()) return false;
+  const age = Date.now() - lastCheck;
+  if (age < 2500 || (reason === 'timer' && watching && Date.now() - lastSignal < 5000 && age < 120000))
+    return false;
   checking = true;
   lastCheck = Date.now();
   try {
-    await drive.refreshAfterSync();
+    return await drive.refreshAfterSync(reason === 'signal');
   } catch {
-    /* A temporary disconnect should not empty the visible tree. */
+    // A temporary disconnect should not empty the visible tree.
+    return false;
   } finally {
     checking = false;
+  }
+}
+// This asks the local daemon for a counter, never the NAS. Only a change
+// re-reads the open tree. Leave the counter pending when a dialog intervenes.
+async function readSignal() {
+  const current = state.value;
+  if (readingSignal || !current || !visibleLibrary()) return;
+  readingSignal = true;
+  try {
+    const next = await command<{ space: string; revision: number; watching: boolean }>('folder_changes');
+    if (current !== state.value || next.space !== current.space) return;
+    watching = next.watching;
+    lastSignal = Date.now();
+    if (revision !== next.revision && (await checkFolders('signal')) && current === state.value)
+      revision = next.revision;
+  } catch {
+    watching = false;
+  } finally {
+    readingSignal = false;
   }
 }
 watch(
@@ -354,7 +402,8 @@ watch(modal, async (m) => {
 });
 onMounted(() => {
   init();
-  checkTimer = window.setInterval(checkFolders, 20000);
+  signalTimer = window.setInterval(readSignal, 1500);
+  checkTimer = window.setInterval(() => checkFolders('timer'), 20000);
   window.addEventListener('focus', checkFolders);
   document.addEventListener('visibilitychange', checkFolders);
   document.addEventListener('keydown', keys);
@@ -362,6 +411,7 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
   window.clearInterval(checkTimer);
+  window.clearInterval(signalTimer);
   window.removeEventListener('focus', checkFolders);
   document.removeEventListener('visibilitychange', checkFolders);
   document.removeEventListener('keydown', keys);
@@ -545,6 +595,20 @@ onBeforeUnmount(() => {
             >
               <Trash2 />{{ t('清理缓存') }}
             </button>
+            <template v-else-if="state.perFolder">
+              <button class="btn" @click="dialog('mount')"><HardDrive />{{ t('文件夹设置') }}</button>
+              <button
+                v-if="writable && tab === 'all'"
+                class="btn primary"
+                @click="choose('upload')"
+                :title="t('将文件上传到当前目录')"
+              >
+                <Upload />{{ t('上传文件') }}
+              </button>
+              <button v-else-if="!state.online" class="btn primary" @click="dialog('login')">
+                <Plus />{{ t('重新连接') }}
+              </button>
+            </template>
             <template v-else-if="writable && tab === 'all'">
               <button class="btn" @click="dialog('mount')" :title="t('只读挂载')">
                 <HardDrive />{{ state.mounted ? t('已挂载') : t('只读挂载') }}
@@ -884,6 +948,7 @@ onBeforeUnmount(() => {
           class="dialog"
           :class="{
             wide: modal === 'preview',
+            'pdf-dialog': modal === 'preview' && preview?.kind === 'pdf',
             'preferences-dialog': modal === 'prefs',
             'mapping-dialog': modal === 'mount',
             'transfer-dialog': modal === 'transfer' || modal === 'tasks',
@@ -922,7 +987,20 @@ onBeforeUnmount(() => {
               <span class="type" :class="kind(active)[1]"><component :is="kind(active)[0]" /></span>
               <h2 id="modal-title" class="cut">{{ active.name }}</h2>
             </div>
-            <div class="preview">
+            <PdfReader
+              v-if="
+                preview.kind === 'pdf' &&
+                preview.document &&
+                preview.length &&
+                preview.chunk &&
+                preview.data
+              "
+              :document-id="preview.document"
+              :length="preview.length"
+              :chunk="preview.chunk"
+              :data="preview.data"
+            />
+            <div v-else class="preview">
               <img v-if="preview.kind === 'image'" :src="preview.url" :alt="active.name" />
               <pre
                 v-else-if="
@@ -966,6 +1044,8 @@ onBeforeUnmount(() => {
             :path="path"
             :busy="!!busy"
             @save="drive.saveLinks"
+            @toggle="drive.toggleFolder"
+            @sync="syncFolder"
             @action="setting"
             @close="dialog()"
           />

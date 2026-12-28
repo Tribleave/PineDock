@@ -1047,6 +1047,12 @@ impl Coordinator {
         }
         (changed, paused, issues)
     }
+    pub fn uses(&self, dir: &Path) -> bool {
+        self.tasks.iter().any(|job| job.pair.local == dir)
+    }
+    pub fn has_jobs(&self) -> bool {
+        !self.tasks.is_empty()
+    }
     pub fn detach(&mut self) {
         self.pending = None;
     }
@@ -1137,7 +1143,11 @@ impl Coordinator {
         for _ in 0..self.tasks.len() {
             let index = self.turn % self.tasks.len();
             self.turn = index + 1;
-            if self.tasks[index].due(now) {
+            let job = &mut self.tasks[index];
+            if let Some(origin) = self.origins.get(&job.pair.scope) {
+                job.notify(origin.source.revision(&origin.space), now);
+            }
+            if job.due(now) {
                 return Some(index);
             }
         }

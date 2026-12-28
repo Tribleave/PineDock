@@ -1,10 +1,11 @@
 import { t } from './i18n';
+import { contains, writes } from './folders';
 // SPDX-License-Identifier: MIT
 import { computed, onScopeDispose, ref, watch } from 'vue';
 import { command, type SyncStatus, type useDrive } from './drive';
 
 type Kind = 'upload' | 'sync';
-type Pair = { spaceName?: string; local: string; path: string };
+type Pair = { space?: string; spaceName?: string; automatic?: boolean; local: string; path: string };
 export type ReviewedMove = {
   path: string;
   to: string;
@@ -12,7 +13,7 @@ export type ReviewedMove = {
   count: number;
   directory: boolean;
 };
-type Plan = Pair & {
+export type Plan = Pair & {
   task?: string;
   reviewCount?: number;
   reviews?: ReviewedMove[];
@@ -27,7 +28,7 @@ type Plan = Pair & {
     reason: string;
   }[];
 };
-type Outcome = {
+export type Outcome = {
   moved?: ReviewedMove[];
   savedBytes?: number;
   deltaUploads?: number;
@@ -39,6 +40,7 @@ type Outcome = {
   auto: boolean;
 };
 export type Panel = Pair & {
+  folder?: number;
   kind: Kind;
   plan?: Plan;
   result?: Outcome;
@@ -47,7 +49,15 @@ export type Panel = Pair & {
 
 export function useTransfers(drive: ReturnType<typeof useDrive>) {
   const { state, busy, modal, place, run, load, dialog, update, notify } = drive;
-  const writable = computed(() => state.value?.online && state.value.writable === true);
+  const writable = computed(() => {
+    const s = state.value;
+    return !!(
+      s?.online &&
+      s.writable &&
+      (!s.perFolder ||
+        s.links.some((l) => l.space === s.space && writes(l) && contains(l.path, place.value.path)))
+    );
+  });
   const panel = ref<Panel>();
   const tasks = computed(() => state.value?.tasks ?? []);
   const active = computed(() => tasks.value.filter((task) => task.active).length);
@@ -126,6 +136,34 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     });
   }
 
+  function syncFolder(folder: number) {
+    const s = state.value;
+    const row = s?.links[folder];
+    if (!s?.online || !s.perFolder || row?.mode !== 'sync' || busy.value) return;
+    const existing = tasks.value.find(
+      (t) => t.space === row.space && t.path === row.path && t.local === s.locations?.[folder].local,
+    );
+    if (existing) return review(existing.id);
+    return run(t('正在准备同步'), async () => {
+      const plan = await command<Plan>('sync_plan', { folder });
+      if (
+        plan.space !== row.space ||
+        plan.local !== s.locations?.[folder]?.local ||
+        plan.path !== row.path
+      )
+        throw new Error(t('同步任务已变化，请刷新后重新核对。'));
+      panel.value = {
+        kind: 'sync',
+        path: plan.path,
+        local: plan.local,
+        spaceName: plan.spaceName,
+        plan,
+        automatic: row.automatic,
+        folder,
+      };
+      dialog('transfer');
+    });
+  }
   function review(id: string) {
     const task = tasks.value.find((t) => t.id === id);
     if (!task || busy.value || !state.value?.online) return;
@@ -146,7 +184,12 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
 
   function apply(auto: boolean, reviews: number[] = []) {
     const p = panel.value;
-    if (!p?.plan || (!p.plan.task && !writable.value) || modal.value !== 'transfer' || busy.value)
+    if (
+      !p?.plan ||
+      (!p.plan.task && p.folder === undefined && !writable.value) ||
+      modal.value !== 'transfer' ||
+      busy.value
+    )
       return;
     const { kind, path, local, spaceName } = p;
     const id = p.plan.id;
@@ -185,5 +228,17 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     });
   }
 
-  return { panel, writable, tasks, activeCount: active, attention, stale, choose, review, apply, stop };
+  return {
+    syncFolder,
+    panel,
+    writable,
+    tasks,
+    activeCount: active,
+    attention,
+    stale,
+    choose,
+    review,
+    apply,
+    stop,
+  };
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { computed, reactive, shallowReactive } from 'vue';
-import { command, type FileItem } from './drive';
+import { command, sameListing, type FileItem } from './drive';
 
 export const pageSize = 100;
 type Branch = { pending: boolean; error: string; children: FileItem[]; limit: number };
@@ -30,7 +30,7 @@ export function useTree(
   }
   function collapse(path: string) {
     for (const key of branches.keys())
-      if (key === path || key.startsWith(path + '/')) branches.delete(key);
+      if (path === '/' || key === path || key.startsWith(path + '/')) branches.delete(key);
   }
   async function expand(path: string) {
     if (branches.has(path) && !branches.get(path)?.error) return;
@@ -103,23 +103,4 @@ export function useTree(
     return result;
   });
   return { rows, expand, collapse, toggle, clear, prune, refreshExpanded };
-}
-
-export function sameListing(a: FileItem[], b: FileItem[]) {
-  return (
-    a.length === b.length &&
-    a.every((item, i) => {
-      const n = b[i];
-      return (
-        item.path === n.path &&
-        item.rev === n.rev &&
-        item.dir === n.dir &&
-        item.mtime === n.mtime &&
-        item.size === n.size &&
-        item.pinned === n.pinned &&
-        item.cached === n.cached &&
-        item.stale === n.stale
-      );
-    })
-  );
 }

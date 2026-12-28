@@ -26,7 +26,7 @@ while (($#)); do
       service=1
       args+=("$1");;
     --doctor)
-      echo "PineDock 0.7.2 · $(uname -m) · $(getconf GNU_LIBC_VERSION || true)"
+      echo "PineDock 0.8.0 · $(uname -m) · $(getconf GNU_LIBC_VERSION || true)"
       for name in desktop tui; do
         if [[ -x "$bin/pinedock-$name" ]] && "$bin/pinedock-$name" --version >/dev/null; then
           pinedock_message "$name  组件就绪" "$name  ready"
@@ -56,7 +56,7 @@ while (($#)); do
         pinedock_message "已找到 FUSE 设备、辅助程序与桥接库，权限以实际挂载为准。" "FUSE device, helper and bridge found. Mount permissions may vary."
       else pinedock_message "未找到可用的 FUSE 设备、辅助程序或桥接库，仍可在客户端内浏览文件。" "FUSE device, helper or bridge missing. In-app browsing is still available."; fi
       exit 0 ;;
-    --version|-V) echo 'PineDock 0.7.2'; exit 0 ;;
+    --version|-V) echo 'PineDock 0.8.0'; exit 0 ;;
     *) args+=("$1");;
   esac
   shift

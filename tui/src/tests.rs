@@ -791,3 +791,79 @@ fn notification_preferences_can_be_tested_without_saving_or_accessing_the_nas() 
         json!({"alerts":true,"summary":true,"updates":false})
     );
 }
+
+#[test]
+fn configured_sync_uses_saved_scope_and_current_task_without_picker() {
+    let mut b = writable_browser();
+    b.state["hasSaved"] = json!(true);
+    b.state["perFolder"] = json!(true);
+    b.state["links"] = json!([
+        {"space":"first","path":"/","name":"Cloud","mode":"mount"},
+        {"space":"first","path":"/folder","name":"Team","mode":"sync"}
+    ]);
+    b.state["locations"] = json!([
+        {"index":0,"local":"/local/Cloud","mounted":true},
+        {"index":1,"local":"/local/Team","mounted":false}
+    ]);
+    b.path = "/folder/nested".into();
+    let job = key(&mut b, Char('y')).unwrap();
+    assert_eq!(job.action, "sync_plan");
+    assert_eq!(job.kw, json!({"folder":1}));
+    let result=job.execute(|a,_| match a {
+        "state"=>Ok(b.state.clone()),
+        "sync_plan"=>Ok(json!({"id":"plan","space":"other","path":"/folder","local":"/local/Team","items":[],"conflicts":0,"upload":0,"download":0,"unchanged":0})),
+        _=>panic!()
+    });
+    assert!(result.is_err());
+    b.state["tasks"] =
+        json!([{"space":"first","path":"/folder","local":"/local/Team","id":"saved"}]);
+    let review = key(&mut b, Char('y')).unwrap();
+    assert_eq!(review.action, "sync_review");
+    assert_eq!(review.kw, json!({"id":"saved"}));
+    key(&mut b, Char('M'));
+    for (w, h) in [(26, 9), (40, 12), (82, 24), (120, 36)] {
+        assert!(screen(&mut b, w, h).contains("Team"));
+    }
+    key(&mut b, Up);
+    let job = key(&mut b, Char('m')).unwrap();
+    assert_eq!(job.action, "unmount");
+    assert_eq!(job.kw, json!({"folder":0}));
+}
+
+#[test]
+fn terminal_consumes_a_directory_hint_once_and_preserves_filter() {
+    let mut b = writable_browser();
+    b.state["perFolder"] = json!(true);
+    let result = b
+        .job("channels", json!({"channels":5}))
+        .execute(|a, _| match a {
+            "state" => Ok(b.state.clone()),
+            "channels" => Ok(json!({})),
+            _ => panic!(),
+        });
+    b.complete(result);
+    key(&mut b, Char('/'));
+    b.paste("new");
+    key(&mut b, Enter);
+    let now = Instant::now() + Duration::from_secs(3);
+    let hint = json!({"space":"first","revision":2,"watching":true});
+    let job = b.automatic_job(now).unwrap();
+    let reply = job.execute(|a, kw| match a {
+        "folder_changes" => Ok(hint.clone()),
+        "list" => {
+            assert_eq!(kw["refresh"], true);
+            Ok(json!({"entries":[{"name":"new","path":"/new","rev":"1"}]}))
+        }
+        "state" => Ok(b.state.clone()),
+        _ => panic!(),
+    });
+    b.complete(reply);
+    assert_eq!(b.query, "new");
+    assert_eq!(b.current().unwrap()["path"], "/new");
+    let next = b.automatic_job(now + Duration::from_secs(3)).unwrap();
+    b.complete(next.execute(|a, _| {
+        assert_eq!(a, "folder_changes");
+        Ok(hint.clone())
+    }));
+    assert_eq!(b.current().unwrap()["path"], "/new");
+}

@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import { t } from './i18n';
-import { ref, nextTick, onMounted, onBeforeUnmount, computed, watch } from 'vue';
+import { ref, nextTick, onMounted, onBeforeUnmount, computed } from 'vue';
 import {
   ArrowRight,
   Check,
-  ArrowLeftRight,
   ExternalLink,
   ChevronRight,
   Server,
@@ -23,7 +22,10 @@ import logo from '../../assets/pinedock.svg';
 import lake from './illustrations/lake.svg';
 import moon from './illustrations/moon.svg';
 import LanguageSwitch from './LanguageSwitch.vue';
-import { command, type State, type Space, spaceTitle } from './drive';
+import FolderEditor from './FolderEditor.vue';
+import FolderStart from './FolderStart.vue';
+import { initialMappings, issue, writes } from './folders';
+import { command, type State, type Space, type Link, type Mapping, spaceTitle } from './drive';
 const props = defineProps<{ state: State }>();
 const emit = defineEmits<{ done: []; close: [] }>();
 const night = defineModel<boolean>('night', { required: true });
@@ -43,11 +45,28 @@ const secret = ref(''),
   build = ref(0);
 const spaces = ref<Space[]>([]),
   ids = ref<string[]>([]),
-  write = ref(false);
-const mayWrite = computed(() => spaces.value.some((s) => s.writable && ids.value.includes(s.id)));
-watch(mayWrite, (allowed) => {
-  if (!allowed) write.value = false;
-});
+  previous = ref<Link[]>([]),
+  rows = ref<Mapping[]>([]),
+  editing = ref(false),
+  started = ref<State>();
+const selected = computed(() =>
+  ids.value.map((id) => spaces.value.find((s) => s.id === id)!).filter(Boolean),
+);
+const invalid = computed(() => issue(rows.value, selected.value, props.state.mountpoint));
+const submitText = computed(() =>
+  rows.value.some((l) => l.mode === 'sync')
+    ? t('预览同步')
+    : rows.value.some((l) => l.mode === 'mount')
+      ? t('挂载并进入')
+      : t('进入文件库'),
+);
+function configureFolders() {
+  const keep = previous.value.filter((l) => !rows.value.some((r) => r.space === l.space));
+  rows.value = initialMappings(selected.value, [...rows.value, ...keep], !props.state.mountReason);
+  editing.value = false;
+  step.value = 3;
+  error.value = '';
+}
 const about = ref<HTMLDetailsElement>();
 function dismissAbout(event: Event) {
   if (about.value?.open && !about.value.contains(event.target as Node)) about.value.open = false;
@@ -127,7 +146,7 @@ function signIn() {
       await command('connection_check', { reference: reference.value });
       checkedAt = performance.now();
     }
-    const task = command<{ spaces: Space[]; warning?: string }>('authorize', {
+    const task = command<{ spaces: Space[]; warning?: string; savedFolders?: Link[] }>('authorize', {
       username: profile.value.username,
       password: secret.value,
       otp: otp.value,
@@ -141,20 +160,31 @@ function signIn() {
     spaces.value = result.spaces;
     ids.value = spaces.value.filter((s) => s.selected).map((s) => s.id);
     if (!ids.value.length && spaces.value.length === 1) ids.value = [spaces.value[0].id];
-    write.value = false;
+    previous.value = result.savedFolders || [];
+    rows.value = [];
     step.value = 2;
   });
 }
 function enter() {
+  if (editing.value || invalid.value || started.value) return;
   return run(async () => {
     const primary = ids.value.includes(props.state.space) ? props.state.space : ids.value[0];
     await command('choose_spaces', {
       ids: ids.value,
       primary,
-      readOnly: !write.value || !mayWrite.value,
+      readOnly: !rows.value.some(writes),
+      folders: rows.value,
     });
     complete = true;
-    emit('done');
+    if (!rows.value.some((l) => l.mode === 'sync' || l.mode === 'mount')) {
+      emit('done');
+      return;
+    }
+    try {
+      started.value = await command<State>('state');
+    } catch {
+      emit('done');
+    }
   });
 }
 function back() {
@@ -180,7 +210,8 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="app onboarding" :class="{ night }">
-    <div class="onboarding-bar">
+    <FolderStart v-if="started" :rows="rows" :state="started" @done="emit('done')" />
+    <div class="onboarding-bar" :inert="!!started">
       <details class="about" ref="about" @keydown.esc.prevent="closeAbout">
         <summary :title="t('关于 PineDock')" :aria-label="t('关于 PineDock')">
           <img :src="logo" alt="" /><span>PineDock</span>
@@ -206,7 +237,7 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
-    <div class="setup-wrap">
+    <div class="setup-wrap" :inert="!!started" :class="{ 'folder-setup': step === 3 }">
       <div class="setup-card" :data-step="step">
         <section class="scene">
           <div class="art"><img :src="night ? moon : lake" alt="" /></div>
@@ -215,7 +246,7 @@ onBeforeUnmount(() => {
             <ol>
               <li
                 :aria-label="line"
-                v-for="(line, i) in [t('验证服务器'), t('登录账号'), t('选择空间')]"
+                v-for="(line, i) in [t('验证服务器'), t('登录账号'), t('选择空间'), t('设置文件夹')]"
                 :key="i"
                 :aria-current="step === i ? 'step' : undefined"
                 :class="{ done: step > i }"
@@ -374,7 +405,7 @@ onBeforeUnmount(() => {
           </template>
           <template v-if="step === 2">
             <h2>{{ t('选择空间') }}</h2>
-            <form @submit.prevent="enter">
+            <form @submit.prevent="configureFolders">
               <div v-if="warning" role="alert" class="setup-error">{{ warning }}</div>
               <div class="space-list">
                 <label
@@ -395,35 +426,47 @@ onBeforeUnmount(() => {
                   >
                 </label>
               </div>
-              <div class="mode-row">
-                <span id="mode-label">{{ t('连接模式') }}</span>
-                <div class="modes" role="radiogroup" aria-labelledby="mode-label">
-                  <label :class="{ chosen: !write }">
-                    <input type="radio" v-model="write" name="mode" :value="false" />
-                    <Eye />{{ t('只读') }}
-                  </label>
-                  <label
-                    :class="{ chosen: write, disabled: !mayWrite }"
-                    :title="t('允许上传和双向同步')"
-                  >
-                    <input
-                      type="radio"
-                      v-model="write"
-                      name="mode"
-                      :value="true"
-                      :disabled="!mayWrite"
-                    />
-                    <ArrowLeftRight />{{ t('读写') }}
-                  </label>
-                </div>
-              </div>
               <div class="setup-actions">
                 <button type="button" class="btn" :disabled="busy" @click="back">{{ t('返回') }}</button>
                 <button class="btn primary" :disabled="busy || !ids.length">
-                  <LoaderCircle v-if="busy" class="rotating" />{{ t('进入文件库') }}<ArrowRight />
+                  {{ t('设置文件夹') }}<ArrowRight />
                 </button>
               </div>
             </form>
+          </template>
+          <template v-if="step === 3">
+            <h2>{{ t('设置文件夹') }}</h2>
+            <FolderEditor
+              v-model="rows"
+              :spaces="selected"
+              :point="state.mountpoint"
+              setup
+              :mountable="!state.mountReason"
+              :busy="busy"
+              @editing="editing = $event"
+            />
+            <div v-if="invalid" role="alert" class="setup-error">{{ invalid }}</div>
+            <div class="setup-actions">
+              <button
+                type="button"
+                class="btn"
+                :disabled="busy"
+                @click="
+                  step = 2;
+                  error = '';
+                "
+              >
+                {{ t('返回') }}
+              </button>
+              <button
+                type="button"
+                class="btn primary"
+                :disabled="busy || !!invalid || editing"
+                @click="enter"
+              >
+                <LoaderCircle v-if="busy" class="rotating" />{{ submitText }}<ArrowRight />
+              </button>
+            </div>
           </template>
           <div v-if="error" role="alert" class="setup-error">{{ error }}</div>
           <button
@@ -849,65 +892,6 @@ h2 {
 .space-option:hover {
   background: var(--pressed);
 }
-.mode-row,
-.modes,
-.onboarding-content .modes label {
-  display: flex;
-  align-items: center;
-}
-.mode-row {
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  font-weight: 500;
-}
-.modes {
-  background: var(--bar);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 3px;
-  gap: 2px;
-}
-.onboarding-content .modes label {
-  position: relative;
-  justify-content: center;
-  padding: 0 13px;
-  min-height: 34px;
-  gap: 6px;
-  color: var(--secondary);
-  border-radius: 9px;
-  cursor: pointer;
-  font-size: 14px;
-}
-.modes svg {
-  width: 16px;
-}
-.onboarding-content .modes .chosen {
-  color: var(--accent);
-  background: var(--base);
-  box-shadow: 0 1px 4px #3436741c;
-  font-weight: 600;
-}
-.modes label:hover:not(.disabled) {
-  color: var(--accent);
-}
-.modes input {
-  position: absolute;
-  opacity: 0;
-  width: 100%;
-  height: 100%;
-  inset: 0;
-  cursor: inherit;
-  margin: 0;
-}
-.modes label:has(:focus-visible) {
-  outline: 2px solid var(--accent);
-}
-.onboarding-content .modes .disabled {
-  cursor: default;
-  opacity: 0.45;
-}
-/* Tiled windows switch to a vertical layout. Text and controls keep their size. */
 @media (max-width: 920px), (max-width: 1080px) and (max-aspect-ratio: 1/1) {
   .setup-wrap {
     width: min(618px, 100%);
@@ -994,9 +978,6 @@ h2 {
     padding-block: 24px;
     gap: 16px;
   }
-  .space-list {
-    max-height: 210px;
-  }
 }
 @media (max-height: 780px) and (max-width: 920px) {
   .art,
@@ -1048,9 +1029,6 @@ h2 {
   }
   h1 {
     padding-left: 20px;
-  }
-  .onboarding-content .modes label {
-    padding-inline: 8px;
   }
 }
 @media (max-width: 480px) {
@@ -1130,21 +1108,11 @@ h2 {
   .setup-actions .btn {
     height: auto;
   }
-  .modes {
-    width: 100%;
-  }
-  .onboarding-content .modes label {
-    flex: 1;
-  }
 }
 @media (max-width: 300px) {
   .about summary span,
   .space-option svg {
     display: none;
-  }
-  .modes {
-    flex-direction: column;
-    align-items: stretch;
   }
   .setup-input {
     gap: 4px;
@@ -1152,6 +1120,52 @@ h2 {
   }
   .setup-ok {
     align-items: flex-start;
+  }
+}
+
+.folder-setup {
+  width: min(980px, 100%);
+}
+@media (min-width: 921px) and (min-aspect-ratio: 1/1), (min-width: 1081px) {
+  .folder-setup .setup-card {
+    grid-template-columns: 32% minmax(0, 1fr);
+  }
+  .folder-setup .scene-info {
+    padding: 34px 26px 16px;
+  }
+  .folder-setup .onboarding-content {
+    padding: 28px 32px;
+  }
+  .folder-setup .scene h1 {
+    font-size: 22px;
+    overflow-wrap: anywhere;
+  }
+  .folder-setup .scene-info {
+    position: sticky;
+    top: 0;
+  }
+}
+@media (max-width: 920px) {
+  .folder-setup .scene .art,
+  .folder-setup .scene h1 {
+    display: none;
+  }
+  .folder-setup .scene-info {
+    display: block;
+  }
+  .folder-setup .onboarding-content {
+    padding-block: 22px;
+  }
+  li:not([aria-current]) span {
+    display: none;
+  }
+}
+@media (max-width: 330px) {
+  .folder-setup .setup-actions {
+    flex-wrap: wrap;
+  }
+  .folder-setup .setup-actions .btn {
+    flex: 1 1 100%;
   }
 }
 </style>

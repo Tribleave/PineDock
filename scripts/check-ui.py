@@ -52,9 +52,13 @@ for fixture_name, width, height in [
     ("ui-connect.js", 800, 560),
     ("ui-connect.js", 1220, 820),
     ("ui-check.js", 1220, 820),
+    ("ui-pdf.js", 820, 660),
 ]:
     passed = False
     fixture = (scripts / fixture_name).read_text()
+    reader = fixture_name == "ui-pdf.js"
+    if reader:
+        fixture = (scripts / "ui-connect.js").read_text().split("function fits(")[0] + fixture
     html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><style>{styles.read_text()}</style></head>
 <body><div id="app"></div>
@@ -68,7 +72,9 @@ for fixture_name, width, height in [
     window.add(view)
     window.show_all()
     view.connect("notify::title", changed)
-    view.load_html(html, dist.as_uri() + "/")
+    if reader:
+        view.get_settings().set_allow_file_access_from_file_urls(True)
+    view.load_html(html, (dist.parent if reader else dist).as_uri() + "/")
     timer = GLib.timeout_add_seconds(45, timeout)
     Gtk.main()
     if not passed:

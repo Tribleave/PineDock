@@ -81,7 +81,7 @@ impl Shared {
         let key = format!("{scope}{path}");
         let lane = self.directories.get(&key)?;
         let _turn = lane.lock().map_err(|_| tr(CHANGED))?;
-        let (source, space, session) = {
+        let (source, space, session, revision) = {
             let mut engine = self.lock()?;
             if scope != self.scope(&engine) {
                 return Err(tr(CHANGED).into());
@@ -94,7 +94,16 @@ impl Shared {
                     Err(tr("这个目录还没有本地索引，请先连接 NAS。").into())
                 };
             }
-            if indexed && !refresh && engine.fresh.get(&key).is_some_and(|t| t.elapsed() < TTL) {
+            // Sample before I/O. A change while the listing is in flight must
+            // invalidate that result for the next lookup, even inside the TTL.
+            let revision = engine.source.revision(self.space(&engine));
+            if indexed
+                && !refresh
+                && engine
+                    .fresh
+                    .get(&key)
+                    .is_some_and(|(t, seen)| *seen == revision && t.elapsed() < TTL)
+            {
                 return Ok(());
             }
             engine.pending.insert(key.clone());
@@ -102,6 +111,7 @@ impl Shared {
                 engine.source.clone(),
                 self.space(&engine).to_owned(),
                 engine.version(&scope),
+                revision,
             )
         };
         let result = fetch(&source, &space, path);
@@ -133,8 +143,8 @@ impl Shared {
             engine.pending.retain(unchanged);
             engine.fresh.retain(|p, _| unchanged(p));
         }
-        engine.fresh.retain(|_, t| t.elapsed() < TTL);
-        engine.fresh.insert(key, Instant::now());
+        engine.fresh.retain(|_, (t, _)| t.elapsed() < TTL);
+        engine.fresh.insert(key, (Instant::now(), revision));
         Ok(())
     }
 

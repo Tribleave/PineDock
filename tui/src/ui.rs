@@ -551,10 +551,15 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
     let area = f.area();
     let Some(dialog) = &mut b.dialog else { return };
     let article = matches!(dialog, Dialog::Article { .. } | Dialog::Tasks { .. });
-    let w = (area.width - 2).min(if article { 100 } else { 68 });
+    let w = (area.width - 2).min(if article || matches!(dialog, Dialog::Folders) {
+        100
+    } else {
+        68
+    });
     let desired = match dialog {
         Dialog::Article { .. } | Dialog::Tasks { .. } => area.height.saturating_sub(2),
         Dialog::Enroll { spaces, .. } => spaces.len().min(20) as u16 + 7,
+        Dialog::Folders => b.draft.links.len().min(20) as u16 + 9,
         Dialog::Links(_) => rows(&b.state["links"]).len().min(20) as u16 + 7,
         Dialog::Choose(_) => rows(&b.state["spaces"]).len().min(20) as u16 + 6,
         Dialog::Notifications(_) => 15,
@@ -770,16 +775,8 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
             };
             put(f, x, base, width, info, fg(DIM));
         }
-        Dialog::Enroll {
-            spaces,
-            index,
-            write,
-        } => {
-            let header = if *write {
-                tr("选择空间 · 允许上传和双向同步")
-            } else {
-                tr("选择空间 · 只读")
-            };
+        Dialog::Enroll { spaces, index, .. } => {
+            let header = tr("选择空间");
             put(f, x, y, width, header, strong(MINT));
             put(f, x, y + 1, width, &b.message, fg(DIM));
             let start = (*index + 1).saturating_sub(cap);
@@ -821,7 +818,80 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 x,
                 base,
                 width,
-                tr("空格 勾选   w 允许写入   ↵ 进入   Esc 取消"),
+                tr("空格 勾选   ↵ 设置文件夹   Esc 取消"),
+                fg(DIM),
+            );
+        }
+        Dialog::Folders => {
+            use crate::folders::{destination, title};
+            let draft = &b.draft;
+            let i = draft.index;
+            let live = !draft.enrolling && !draft.dirty;
+            let cap = cap.saturating_sub(3).max(1);
+            b.page = cap;
+            let start = (i + 1).saturating_sub(cap);
+            put(f, x, y, width, tr("文件夹设置"), strong(MINT));
+            put(
+                f,
+                x,
+                y + 1,
+                width,
+                tr("1 按需只读   2 双向同步   3 仅浏览   4 手动上传"),
+                fg(SKY),
+            );
+            for (j, l) in draft.links.iter().enumerate().skip(start).take(cap) {
+                let space = draft
+                    .spaces
+                    .iter()
+                    .find(|s| s["id"] == l["space"])
+                    .map_or("?", |s| text(&s["name"]));
+                let mark = if live && yes(&b.state["locations"][j]["mounted"]) {
+                    "●"
+                } else {
+                    " "
+                };
+                let row = format!(
+                    "{mark} {}   {}  {}",
+                    title(l),
+                    clean(space),
+                    clean(text(&l["path"]))
+                );
+                let cy = y + 2 + (j - start) as u16;
+                if i == j {
+                    paint(f, Rect::new(x, cy, width, 1), ACTIVE);
+                }
+                put(
+                    f,
+                    x,
+                    cy,
+                    width,
+                    &row,
+                    if i == j { strong(MINT) } else { fg(INK) },
+                );
+            }
+            let local = clean(&destination(&draft.links[i], &b.state));
+            put(f, x, base - 2, width, &fit(&local, width, true), fg(SKY));
+            let hint = if b.error {
+                b.message.as_str()
+            } else if live {
+                tr("m 挂载或卸载   y 同步   Esc 返回")
+            } else {
+                tr("↵ 保存   Esc 返回")
+            };
+            put(
+                f,
+                x,
+                base - 1,
+                width,
+                hint,
+                fg(if b.error { AMBER } else { MINT }),
+            );
+            put(
+                f,
+                x,
+                base,
+                width,
+                tr("e 编辑位置   a 添加同空间目录   x 移除"),
                 fg(DIM),
             );
         }
@@ -926,6 +996,7 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                     tr("共享连接数"),
                     tr("3–16 · 目录预留 2 个连接 · 重连后生效"),
                 ),
+                Purpose::Location(_) => (tr("文件夹设置"), tr("本地目录名或绝对路径")),
                 Purpose::Link(_) => (tr("挂载目录映射"), tr("远端目录 → 本地目录名")),
                 Purpose::Login => (tr("连接 Synology Drive"), tr("动态码和 TLS 域名可选")),
                 Purpose::Sync => (tr("双向同步当前目录"), tr("本地目录绝对路径")),

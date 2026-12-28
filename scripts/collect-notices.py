@@ -81,7 +81,7 @@ def rust(dest, target, rows, missing):
 def frontend(dest, rows, missing):
     modules = ROOT / "frontend/node_modules"
     locked = json.loads((ROOT / "frontend/package-lock.json").read_text())["packages"]
-    names = {"@tauri-apps/api", "@lucide/vue", "vue", "vite"}
+    names = {"@tauri-apps/api", "@lucide/vue", "vue", "vite", "pdfjs-dist"}
     names.update(k.removeprefix("node_modules/") for k in locked if k.startswith("node_modules/@vue/"))
     rows.extend(["", "Frontend, including Vue build packages and Vite", ""])
     for name in sorted(names):
@@ -92,6 +92,9 @@ def frontend(dest, rows, missing):
             raise SystemExit(f"Version mismatch for {name}. Run npm ci in frontend first.")
         rows.append(f"{name} {version} {package['license']} https://www.npmjs.com/package/{name}/v/{version}")
         files = {f for f in root.iterdir() if f.is_file() and f.name.upper().startswith(PREFIXES)}
+        if name == "pdfjs-dist":
+            for folder in ["cmaps","standard_fonts","wasm","iccs"]:
+                files.update((root / folder).glob("LICENSE*"))
         if not files:
             missing.append(name)
         copy(root, files, dest / "frontend" / f"{name}-{version}")

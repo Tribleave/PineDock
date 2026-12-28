@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Direct Synology Drive transport and compile-time demonstration data.
 use crate::i18n::tr;
+use crate::watch::Observer;
 use crate::{Result, check_path, local};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -75,6 +76,7 @@ pub(crate) struct Drive {
     writes: HashMap<String, WriteRoot>,
     pub channels: usize,
     pub discovery_warning: Option<&'static str>,
+    observer: Observer,
     runtime: Runtime,
 }
 
@@ -114,6 +116,7 @@ pub(crate) fn safe(e: Error) -> &'static str {
 
 impl Drive {
     pub(crate) fn restrict(&mut self, allowed: &[Space], read_only: bool) {
+        self.observer.restrict(allowed);
         self.writes
             .retain(|id, _| !read_only && allowed.iter().any(|s| &s.id == id));
     }
@@ -150,7 +153,8 @@ impl Drive {
         expected: Option<&sproto::client::KnownServer>,
     ) -> Result<(Self, Vec<Space>)> {
         let runtime = local(
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
                 .enable_all()
                 .build(),
         )?;
@@ -173,12 +177,14 @@ impl Drive {
                 expected,
             ))
             .map_err(safe)?;
+        let mut observer = Observer::new(client.clone());
         let mut spaces = Vec::new();
         let mut writes = HashMap::new();
         let home = runtime.block_on(client.personal_root());
         if let Ok(root) = &home
             && root.download_allowed
         {
+            observer.add(root.view_id, root.node_id);
             if let Some(grant) = WriteRoot::personal(root) {
                 writes.insert(root.view_id.to_string(), grant);
             }
@@ -194,9 +200,10 @@ impl Drive {
                 let id = share.view_id.to_string();
                 if share.can_sync
                     && share.can_download
-                    && share.node_id.is_some()
+                    && let Some(node) = share.node_id
                     && !spaces.iter().any(|s| s.id == id)
                 {
+                    observer.add(share.view_id, node);
                     if let Some(grant) = WriteRoot::team(share) {
                         writes.insert(id.clone(), grant);
                     }
@@ -227,6 +234,7 @@ impl Drive {
         Ok((
             Self {
                 session: ReadSession::new(client),
+                observer,
                 discovery_warning,
                 writes,
                 channels,
@@ -295,6 +303,27 @@ fn demo_listing(path: &str) -> Result<Vec<Node>> {
 }
 
 impl Source {
+    pub(crate) fn revision(&self, space: &str) -> u64 {
+        match self {
+            Self::Drive(d) => d.observer.revision(space),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn observation_status(&self) -> (bool, u64) {
+        match self {
+            Self::Drive(d) => d.observer.status(),
+            _ => (false, 0),
+        }
+    }
+
+    pub(crate) fn observe(&self) -> bool {
+        match self {
+            Self::Drive(d) => d.observer.start(&d.runtime),
+            _ => false,
+        }
+    }
+
     pub fn restore_id(&self) -> &str {
         match self {
             Self::Demo => "demo",

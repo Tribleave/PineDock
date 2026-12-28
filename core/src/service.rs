@@ -346,7 +346,17 @@ fn accept(
             Mode::Stop => return Ok(Some(stream)),
             Mode::Status => command(app, "sync_status", json!({})).and_then(|mut status| {
                 let state = app.call("state", json!({}))?;
-                for key in ["online", "demo", "mounted", "notifications", "update"] {
+                for key in [
+                    "online",
+                    "demo",
+                    "mounted",
+                    "notifications",
+                    "update",
+                    "mountpoint",
+                    "locations",
+                    "perFolder",
+                    "folderWatch",
+                ] {
                     status[key] = state[key].clone();
                 }
                 status["version"] = json!(VERSION);

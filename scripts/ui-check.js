@@ -20,7 +20,7 @@ data[2781].name = '文档.pdf';
 data[2781].path = '/文档.pdf';
 const report = {};
 let notifications = {alerts:true,summary:false,updates:false};
-let release = {current:'0.7.2',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
+let release = {current:'0.8.0',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
 const reviewItems = [
   {
     path: 'previous.cpp',
@@ -50,7 +50,7 @@ let epoch = 0;
 let writable = false;
 let spaceId = '1';
 let tasks = [];
-let pollStatus = null, pollFolders = null;
+let pollStatus = null, pollFolders = null, pollSignal = null, upstream = 0;
 const pair = { local: '/tmp/example', path: '/work' };
 const task = {
   id: 'work',
@@ -83,6 +83,7 @@ const status = () => ({
 const realTimer = window.setInterval.bind(window);
 const realClear = window.clearInterval.bind(window);
 window.setInterval = (fn, ms, ...args) => {
+  if (ms === 1500) { pollSignal = fn; return -150; }
   if (ms === 20000) { pollFolders = fn; return -200; }
   if (ms !== 4000) return realTimer(fn, ms, ...args);
   if (pollStatus) throw Error('Duplicate status interval');
@@ -99,6 +100,7 @@ window.onerror = (m) => {
 window.__TAURI_INTERNALS__ = {
   invoke: async (cmd, { action, kw }) => {
     ops.push(action);
+    if (action === 'folder_changes') return {space:spaceId, revision:upstream,watching:true};
     if (action === 'notification_settings') {
       if (Object.keys(kw).sort().join(',') !== 'alerts,summary,updates') throw Error('unexpected flags');
       notifications = copy(kw);
@@ -477,10 +479,16 @@ async function transfers() {
   const oldName = data[0].name;
   data[0].name='newarrival.cpp';
   data[0].path='/work/'+data[0].name;
-  await pollFolders();
+  await pollSignal();
+  expectCalls('unchangedSignal',['folder_changes']);
+  upstream++;
+  await pollSignal();
   await until(()=>$('.entry .filename')?.innerText.includes('newarrival.cpp'),'refresh nested folder');
   if (rootToggle.getAttribute('aria-expanded')!=='true') throw Error('refresh closed the folder');
-  expectCalls('automaticFolders',['list','list']);
+  expectCalls('automaticFolders',['folder_changes','list','list']);
+  await pollFolders();
+  await pollSignal();
+  expectCalls('coalescedRefresh',['folder_changes']);
   data[0].name=oldName;
   data[0].path='/'+oldName;
   $('.tree-note button').click();

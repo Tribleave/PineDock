@@ -141,6 +141,30 @@ impl Client {
         guard.poison_on_err(result)
     }
 
+    /// Ephemeral start point for a notification subscription. This is never a
+    /// durable sync cursor. The request follows drive-native's watermark action.
+    pub async fn notification_head(&self, root: &Watch) -> Result<EventCursor> {
+        validate_path(&root.path)?;
+        if root.view_id == 0 || root.node_id == 0 || self.restore_identity().is_empty() {
+            return Err(Error::InvalidConfig("unbound notification root".into()));
+        }
+        let req = self.build_request(
+            "get_max_sync_id",
+            pmap! {
+                "view_id" => root.view_id, "root_node_id" => root.node_id,
+                "root_node_path" => root.path.as_str(), "path" => root.path.as_str(),
+                "server_id" => pmap! { "restore_id" => self.restore_identity() },
+            },
+        );
+        let mut guard = self.pool.acquire().await?;
+        let result = async {
+            let response = guard.channel().request(frame::SCMD_REQUEST, &req).await?;
+            integer(&response, "max_sync_id").map(EventCursor)
+        }
+        .await;
+        guard.poison_on_err(result)
+    }
+
     /// A server-side blocking notification request; no directory polling.
     /// Cancellation drops its channel so a delayed response cannot pollute the pool.
     pub async fn wait_changes(&self, watches: &[Watch], digest: &str) -> Result<Notification> {

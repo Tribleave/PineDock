@@ -62,9 +62,26 @@ def exercise():
             assert not displayed("fixture") and not displayed("123452")
             assert peer.auths == 1 and not peer.views and not peer.transfers
             send(b"j j \r")
+            wait("Folder settings")
+            assert not peer.transfers and not peer.views
+            # Research is read-only. Scan the list and assign two other
+            # modes to the first two spaces before entering the library.
+            send(b"jj2")
+            wait("read-only")
+            send(b"3k2e")
+            wait("Local folder name")
+            send(b"\t\x15Projects\r")
+            wait("Projects")
+            send(b"k3\r")
+            wait("Run once")
+            assert not peer.transfers and not (home / "PineDock/Projects/project.txt").exists()
+            send(b"\x1b")
             wait("project.txt")
             saved = json.loads(prefs.read_text())
-            assert len(saved["spaces"]) == 3 and not peer.transfers and peer.views == [9]
+            assert len(saved["spaces"]) == 3 and not peer.transfers
+            assert [l["mode"] for l in saved["links"]] == ["browse","sync","browse"]
+            assert saved["links"][1]["name"] == "Projects"
+            assert not (home / "PineDock/Projects/project.txt").exists()
             assert "fixture" not in str(saved) and "123452" not in str(saved)
             send(b"?")
             wait("Browse")
@@ -79,7 +96,7 @@ def exercise():
             wait("Language updated")
             assert json.loads(prefs.read_text())["language"] == "en"
             send(b"M")
-            wait("Mount mappings")
+            wait("Folder settings")
             assert not peer.transfers
             send(b"qq")
             assert child.wait(timeout=6) == 0

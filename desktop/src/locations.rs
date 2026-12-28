@@ -10,6 +10,16 @@ fn target(state: &Value, args: &Value) -> Result<PathBuf, String> {
             .and_then(|tasks| tasks.iter().find(|task| task["id"] == id))
             .ok_or(unavailable)?;
         PathBuf::from(task["local"].as_str().ok_or(unavailable)?)
+    } else if state["perFolder"] == true {
+        let id = args["folder"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(unavailable)?;
+        let location = &state["locations"][id];
+        if location["mounted"] != true && state["links"][id]["mode"] != "sync" {
+            return Err(unavailable.into());
+        }
+        PathBuf::from(location["local"].as_str().ok_or(unavailable)?)
     } else {
         if state["mounted"] != true {
             return Err(unavailable.into());

@@ -29,6 +29,12 @@ class Peer(fx["Peer"]):
         self.identity = "fixture-restore"
         self.auths = 0
         self.unavailable = set()
+        self.with_subfolder = False
+        self.observed = []
+        self.notifications = threading.Condition(self.lock)
+        self.changed = []
+        self.listening = False
+        self.supports_push = False
 
     def serve(self, command, request):
         action = request["action"]
@@ -50,10 +56,38 @@ class Peer(fx["Peer"]):
             return dict(view_list=[dict(name=name, view_id=view, file_id=str(view * 10),
                         capabilities=dict(can_write=True, can_download=True, can_sync=True))
                         for view, name in [(10, "Studio"), (11, "Research"), (12, "Restricted"), (13, "Ghost")]])
+        if action == "get_max_sync_id":
+            if not self.supports_push:
+                return None
+            view = request["view_id"]
+            assert request["root_node_id"] == 90 + view
+            assert request["path"] == request["root_node_path"] == "/"
+            assert request["server_id"]["restore_id"] == self.identity
+            return dict(max_sync_id=self.items[view].rev)
+        if action == "long_poll":
+            assert self.supports_push and request["timeout"] == 400
+            subscribed = request["subscribe"]
+            assert all(row["path"] == "/" and row["recursive"] and
+                       row["node_id"] == row["view_id"] + 90 for row in subscribed)
+            self.observed.append({row["view_id"]:row["sync_id"] for row in subscribed})
+            if self.notifications.wait_for(lambda: self.changed or not self.listening, timeout=15):
+                if not self.listening:
+                    return None
+                views, self.changed = self.changed, []
+                return dict(changes=views)
+            return dict(changes=[])
         if action == "list":
             view = request["view_id"]
             self.views.append(view)
-            return dict(total_count=1, node_list=[self.items[view].node("/" + NAME)])
+            node = self.items[view].node("/" + NAME)
+            if self.with_subfolder and view == 11:
+                if request["path"] == "/":
+                    node.update(file_type="dir", path="/Reports", name="Reports",
+                                file_size=0, file_hash="", node_id=9801, file_id="9801")
+                else:
+                    assert request["path"] == "/Reports"
+                    node.update(path="/Reports/" + NAME)
+            return dict(total_count=1, node_list=[node])
         if action == "download":
             node = next(n for n in self.items.values() if request["path"] == "id:" + n.fid)
             self.transfers.append(("full-down", len(node.data)))
@@ -61,9 +95,12 @@ class Peer(fx["Peer"]):
         if action == "pull_event":
             view = request["view_id"]
             assert view in (9, 10) and request["node_id"] == 90 + view
-            return dict(next_sync_id=1, event_list=[dict(path="/", type="modify", file_id=str(view * 10),
-                        sync_id=1, file=dict(parent_id="0", file_type="dir", file_hash="", file_size=0,
-                                            is_removed=False, max_id=1, mtime=1))])
+            self.event_reads += 1
+            root = dict(path="/", type="modify", file_id=str(view * 10), sync_id=1,
+                        file=dict(parent_id="0", file_type="dir", file_hash="", file_size=0,
+                                  is_removed=False, max_id=1, mtime=1))
+            return dict(next_sync_id=1+len(self.events),event_list=[
+                e for e in [root,*self.events] if e["sync_id"]>request["sync_id"]])
         assert command not in (1, 0x1A), action
         return super().serve(command, request)
 
@@ -258,6 +295,197 @@ def first_run(mount):
               "connection limits and independent sync jobs verified. Kernel mount:", mount)
 
 
+def per_folder(mount):
+    with setup() as (peer, env, _, home), service(env) as call:
+        peer.with_subfolder = True
+        authenticate(call, peer)
+        call("setup_folders", space="12", path="/", error=True)
+        call("setup_folders", space="11", path="/../bad", error=True)
+        folders = call("setup_folders", space="11", path="/")["entries"]
+        assert [r["path"] for r in folders] == ["/Reports"]
+        assert not call("setup_folders", space="11", path="/Reports")["entries"]
+        assert not peer.transfers
+        local = home / "团队 文档 $test"
+        local.mkdir()
+        point = home / "PineDock"
+        personal, sync = point / "Personal", point / "Studio"
+        links = [
+            dict(space="9", mode="mount", path="/", name="Personal"),
+            dict(space="10", mode="sync", path="/", name="Studio", automatic=True),
+            dict(space="11", mode="mount", path="/Reports", name="Reports", local=str(local)),
+        ]
+        ids = ["9", "10", "11"]
+        duplicate = [dict(row) for row in links]
+        duplicate[2]["local"] = str(sync)
+        call("choose_spaces", ids=ids, folders=duplicate, readOnly=False, error=True)
+        duplicate[2].update(local=str(home / "data"), mode="mount")
+        call("choose_spaces", ids=ids, folders=duplicate, readOnly=False, error=True)
+        duplicate[2].update(local=str(local), mode="sync")
+        call("choose_spaces", ids=ids, folders=duplicate, readOnly=False, error=True)
+        call("choose_spaces", ids=ids, folders=links + [dict(links[1], name="Part", path="/part")],
+             readOnly=False, error=True)
+        call("choose_spaces", ids=ids, folders=links, readOnly=True, error=True)
+        assert not call("state")["hasSaved"]
+        call("choose_spaces", ids=ids, folders=links, readOnly=False)
+        state = call("state")
+        assert state["perFolder"] and state["links"] == links and not state["writable"]
+        assert [x["local"] for x in state["locations"]] == [str(personal), str(sync), str(local)]
+        assert not call("folders", space="11", path="/Reports")["entries"]
+        assert not peer.transfers
+        call("sync_plan", local=str(home), path="/", error=True)
+        call("sync_plan", folder=0, error=True)
+        call("upload_plan", local=str(home / "peer.crt"), path="/", error=True)
+        call("links_save", links=[dict(space="9", name="Test", path="/")], error=True)
+        if mount:
+            # A failure on a later mount must not leave earlier folders active.
+            bad = dict(links[2], local=str(home / "missing"))
+            bad_path = Path(bad["local"])
+            bad_path.mkdir()
+            call("links_save", links=[links[0], links[1], bad])
+            (bad_path / "keep").write_bytes(b"local")
+            call("mount", error=True)
+            assert not personal.is_mount() and (bad_path / "keep").read_bytes() == b"local"
+            call("links_save", links=links)
+            call("mount")
+            assert not point.is_mount() and personal.is_mount() and local.is_mount()
+            call("unmount",folder=1,error=True)
+            call("unmount",folder=2)
+            assert personal.is_mount() and not local.is_mount() and not os.listdir(local)
+            call("mount",folder=2)
+            assert personal.is_mount() and local.is_mount()
+            assert [x["mounted"] for x in call("state")["locations"]] == [True,False,True]
+            for folder in [personal,local]:
+                assert os.statvfs(folder).f_flag & os.ST_RDONLY
+                assert os.listdir(folder) == [NAME]
+                assert subprocess.check_output(["sh", "-c", "pwd"], cwd=folder).decode().strip() == str(folder)
+                if __import__("shutil").which("gio"):
+                    assert NAME in subprocess.check_output(["gio","list",str(folder)],text=True)
+            assert not peer.transfers
+        try:
+            plan = call("sync_plan", folder=1, path="/ignored", local=str(home))
+            assert plan["space"] == "10" and plan["local"] == str(sync)
+            assert not list(sync.iterdir()) and not peer.transfers
+            assert call("state")["space"] == "9"
+            result = call("sync_apply", id=plan["id"], auto=True)
+            assert result["downloaded"] == 1 and result["uploaded"] == 0
+            assert (sync / NAME).read_bytes() == peer.items[10].data
+            call("space", id="11")
+            assert not call("state")["writable"]
+            if mount:
+                call("links_save",links=[dict(links[0],name="Changed"),*links[1:]],error=True)
+                call("links_save",links=[links[0],dict(links[1],name="Changed"),links[2]],error=True)
+                second = home / "More reports"
+                second.mkdir()
+                bigger = [*links,dict(links[2],local=str(second))]
+                call("links_save",links=bigger)
+                call("mount",folder=3)
+                assert second.is_mount() and personal.is_mount()
+                assert (second / NAME).read_bytes() == peer.items[11].data
+                call("unmount",folder=3)
+                call("links_save",links=links)
+                assert (local / NAME).read_bytes() == peer.items[11].data
+                assert (personal / NAME).read_bytes() == peer.items[9].data
+                assert len(peer.transfers)==3
+            call("sync_stop")
+        finally:
+            if mount:
+                call("unmount")
+                assert not local.is_mount() and not personal.is_mount()
+                assert (sync / NAME).read_bytes() == peer.items[10].data
+        plan = call("sync_plan", folder=1)
+        call("links_save", links=links)
+        call("sync_apply", id=plan["id"], auto=True, error=True)
+        saved = authenticate(call, peer)["savedFolders"]
+        assert saved == links
+        call("cancel_login")
+        print("Per-folder setup, read-only subtrees, direct sync review and independent locations verified.", mount)
+
+
+def push_updates():
+    # The remote side wakes one subscription while ordinary directory requests
+    # remain available. Never enumerate a subtree just to start watching.
+    with setup() as (peer, env, _, _), service(env) as call:
+        peer.supports_push = peer.listening = True
+        authenticate(call, peer)
+        call("choose_spaces", ids=["9", "11"], readOnly=True)
+        assert not call("state")["writable"]
+        try:
+            call("folder_changes")
+            fx["wait_for"](lambda: len(peer.observed) == 1, timeout=5)
+            status = call("folder_changes")
+            assert status == dict(space="9",revision=1,watching=True), status
+            assert peer.observed == [{9:1,11:1}]
+            call("list",path="/")
+            call("space",id="11")
+            old = call("list",path="/")["entries"][0]["size"]
+            history = list(peer.views)
+            call("list",path="/")
+            assert history == peer.views, "fresh listing wasn't reused"
+            with peer.notifications:
+                peer.items[11].update(b"An updated research document on the remote system")
+                peer.changed = [11]
+                peer.notifications.notify_all()
+            fx["wait_for"](lambda: call("folder_changes")["revision"] == 2, timeout=5)
+            assert history == peer.views, "a hint must not crawl the remote tree"
+            assert call("list",path="/")["entries"][0]["size"] != old
+            assert peer.views == history + [11], "only the changed view should be invalidated"
+            call("space",id="9")
+            assert call("folder_changes") == status
+            fx["wait_for"](lambda: len(peer.observed) == 2, timeout=5)
+            assert peer.observed[1] == {9:1,11:2}
+            live = json.loads(subprocess.check_output([APP, "--status"], env=env, text=True))
+            assert live["folderWatch"] == {"watching": True, "received": 1}
+            assert "locations" in live and not live["mounted"]
+            with peer.notifications:
+                peer.listening = False
+                peer.notifications.notify_all()
+            fx["wait_for"](lambda: not call("folder_changes")["watching"], timeout=5)
+            # The ordinary refresh path remains usable with the listener down.
+            assert call("list",path="/",refresh=True)["entries"]
+            assert not peer.transfers and "pull_event" not in peer.commands
+            assert not call("sync_status")["tasks"]
+        finally:
+            with peer.notifications:
+                peer.listening = False
+                peer.notifications.notify_all()
+        print("Read-only long poll, per-view cache invalidation, rearm and fallback verified.")
+
+
+def push_sync():
+    with setup() as (peer, env, _, home), service(env) as call:
+        peer.supports_push = peer.listening = True
+        authenticate(call,peer)
+        links = [dict(space="9",mode="browse",path="/",name="Personal"),
+                 dict(space="10",mode="sync",path="/",name="Studio")]
+        call("choose_spaces",ids=["9","10"],readOnly=False,folders=links)
+        plan = call("sync_plan",folder=1)
+        assert not peer.transfers and not peer.observed
+        call("sync_apply",id=plan["id"],auto=True)
+        target = home / "PineDock/Studio" / NAME
+        try:
+            fx["wait_for"](lambda: call("sync_status")["tasks"][0]["incremental"] and peer.observed, timeout=8)
+            assert target.read_bytes() == peer.items[10].data
+            with peer.notifications:
+                before=peer.event_reads
+                remote=peer.items[10]
+                remote.update(b"New remote contents without a manual refresh")
+                path="/"+NAME
+                peer.events=[dict(path=path,type="modify",file_id=remote.fid,sync_id=2,
+                                  file=dict(remote.node(path),parent_id="100"))]
+                peer.changed = [10]
+                peer.notifications.notify_all()
+            # This must beat the normal 30 s event poll while browsing another view.
+            fx["wait_for"](lambda: peer.event_reads>before and target.read_bytes()==remote.data, timeout=10)
+            assert call("state")["space"]=="9"
+            assert len(peer.transfers)==2 and all(t[0]=="full-down" for t in peer.transfers)
+            call("sync_stop")
+        finally:
+            with peer.notifications:
+                peer.listening=False
+                peer.notifications.notify_all()
+        print("Approved team task woke on a remote hint while browsing personal files.")
+
+
 def imported():
     with setup(True) as (peer, env, db, _), service(env) as call:
         before = db.read_bytes()
@@ -292,4 +520,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("This test requires Python assertions.")
     first_run("--mount" in sys.argv)
+    per_folder("--mount" in sys.argv)
+    push_updates()
+    push_sync()
     imported()

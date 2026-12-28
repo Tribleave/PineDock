@@ -2,8 +2,8 @@
 //! Connection discovery is optional. Never open a task database, reuse a
 //! session, or copy another application's TLS exceptions.
 use super::{Drive, Engine, Profile, Result, Settings, Source, Space, field, number};
-use crate::i18n::tr;
 use crate::source::safe;
+use crate::{i18n::tr, links};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -412,10 +412,30 @@ impl Setup {
             .collect();
         self.endpoint = None;
         let warning = login.drive.discovery_warning;
+        let saved = if same {
+            json!(previous.links)
+        } else {
+            json!([])
+        };
         self.login = Some(login);
-        Ok(json!({"spaces":spaces,"warning":warning}))
+        Ok(json!({"spaces":spaces,"warning":warning,"savedFolders":saved}))
     }
-    pub fn select(&mut self, kw: &Value, engine: &mut Engine) -> Result<()> {
+    pub fn folders(&mut self, kw: &Value) -> Result<Value> {
+        self.expire();
+        let login = self.login.as_mut().ok_or(tr(EXPIRED))?;
+        let id = field(kw, "space")?;
+        if !login.spaces.iter().any(|s| s.id == id) {
+            return Err(tr("找不到此空间。").into());
+        }
+        let path = field(kw, "path")?;
+        super::check_path(path)?;
+        let rows=login.drive.listing(id,path)?.into_iter().filter(|n|n.dir).map(|n|{
+            json!({"name":n.name,"dir":true,"rev":n.version,"path":format!("{}/{}",path.trim_end_matches('/'),n.name)})
+        }).collect::<Vec<_>>();
+        login.endpoint.created = Instant::now();
+        Ok(json!({"entries":rows}))
+    }
+    pub fn select(&mut self, kw: &Value, engine: &mut Engine, point: &Path) -> Result<()> {
         let login = self.login.as_ref().ok_or(tr(EXPIRED))?;
         if login.endpoint.created.elapsed() > LIFETIME {
             return Err(tr(EXPIRED).into());
@@ -433,10 +453,28 @@ impl Setup {
         if let Some(i) = spaces.iter().position(|s| kw["primary"] == s.id) {
             spaces.swap(0, i);
         }
-        let read_only = kw["readOnly"].as_bool().unwrap_or(true);
+        let mut read_only = kw["readOnly"].as_bool().unwrap_or(true);
+        let configured = if let Some(rows) = kw.get("folders") {
+            let links = links::parse(rows)?;
+            links::validate_modes(&links, &spaces, |id| login.drive.granted(id))?;
+            links::validate_locations(&links, &engine.root, point)?;
+            if read_only && links.iter().any(links::Link::writes) {
+                return Err(tr("当前连接为只读。").into());
+            }
+            read_only = !links.iter().any(links::Link::writes);
+            let mut seen = std::collections::HashSet::new();
+            for l in &links {
+                if l.path != "/" && seen.insert((&l.space, &l.path)) {
+                    login.drive.listing(&l.space, &l.path)?;
+                }
+            }
+            Some(links)
+        } else {
+            None
+        };
         // If a root cannot be listed, keep the authenticated chooser alive so
         // the user can retry a different view without resubmitting credentials.
-        login.prepare(engine, spaces, read_only, false)?;
+        login.prepare(engine, spaces, read_only, false, configured)?;
         self.login.take().ok_or(tr(EXPIRED))?.activate(engine)
     }
     pub fn connect(&mut self, kw: &mut Value, engine: &mut Engine) -> Result<()> {
@@ -448,6 +486,7 @@ impl Setup {
             spaces,
             kw["readOnly"].as_bool().unwrap_or(true),
             true,
+            None,
         )?;
         login.activate(engine)
     }
@@ -465,10 +504,12 @@ impl Login {
         spaces: Vec<Space>,
         read_only: bool,
         legacy: bool,
+        configured: Option<Vec<links::Link>>,
     ) -> Result<()> {
         let first = spaces.first().ok_or(tr("没有可用的空间。"))?.id.clone();
         let same = self.same_account(&engine.settings);
-        let links = super::links::defaults(&spaces, same.then_some(&engine.settings), legacy);
+        let links = configured
+            .unwrap_or_else(|| links::defaults(&spaces, same.then_some(&engine.settings), legacy));
         let pending = Settings {
             last: Some(self.endpoint.profile.clone()),
             channels: self.drive.channels,

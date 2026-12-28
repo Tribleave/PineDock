@@ -8,6 +8,10 @@ PineDock 支持原生读取、条件上传、新建目录和单次核对的改�
 
 PineDock 在提交密码前先用系统信任链与验证域名探测服务器。导入本机直连记录时，额外核对证书签名和服务器标识。登录与后续新建连接也会检查相应身份。未导入的手动连接仍需通过标准 TLS 验证。网络池上限由宿主传入，所有空间共用，文件传输保留两个位置给其他请求。详见[连接预算](../docs/SYNC-DESIGN.md#多空间与连接预算)。
 
+## 目录变更通知
+
+[通知请求](src/actions/native.rs)参考 [Drive Native 的水位查询](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/sproto/src/actions/watermark.rs)。选中空间共享一条长轮询连接。`get_max_sync_id` 返回的值只用于开始和续订通知，持久同步任务仍独立消费 `pull_event`。详见[自动刷新](../docs/SYNC-DESIGN.md#目录自动刷新)。
+
 ## 下载时的目录校验
 
 [ReadSession](src/read_session.rs) 为单次登录保存按空间和父目录区分的文件元数据。每次主动列目录都会访问服务器。下载前可以复用从首次请求起不足 25 秒的完整目录记录，读取不会延长有效期。同一目录并发读取首次缺失时，共享一次查询。

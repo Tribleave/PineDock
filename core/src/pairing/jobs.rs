@@ -85,6 +85,7 @@ pub(super) struct Job {
     watch: Option<Watcher>,
     dirty: Dirty,
     pub(super) poll_at: Instant,
+    remote_revision: u64,
     repair_at: Instant,
     incremental: bool,
     error: Option<String>,
@@ -119,6 +120,7 @@ impl Job {
             // Bootstrap after the first transfer. Reconcile the window between
             // the confirmation scan and installing the inotify watches.
             poll_at: now + QUIET,
+            remote_revision: 0,
             repair_at: now + QUIET,
             incremental: false,
             error: None,
@@ -182,6 +184,17 @@ impl Job {
                 self.watch = None;
             }
             self.dirty.push(now, changes);
+        }
+    }
+    // A view notification can only bring forward a normal event poll. Keep
+    // local debounce, identity checks, the event journal and the full repair
+    // timer independent. Never turn noisy hints into repeated full scans.
+    pub(super) fn notify(&mut self, revision: u64, now: Instant) {
+        if self.remote_revision != revision {
+            self.remote_revision = revision;
+            if self.incremental {
+                self.poll_at = self.poll_at.min(now + QUIET);
+            }
         }
     }
     pub(super) fn due(&mut self, now: Instant) -> bool {

@@ -2,6 +2,7 @@
 //! The desktop owns all local path selectors and sends commands to one worker.
 //! The renderer can request a plan but cannot supply a local source or destination.
 mod locations;
+mod selection;
 use pinedock_core::i18n::tr;
 use pinedock_core::service;
 use serde_json::{Value, json};
@@ -67,6 +68,14 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
         return Err(tr("请求格式无效").into());
     }
     let op = match action.as_str() {
+        "preview"
+            if kw["path"]
+                .as_str()
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(".pdf")) =>
+        {
+            "pdf_open"
+        }
+        "pdf_read" | "pdf_close" => &action,
         "open_releases" => {
             // The renderer cannot choose the destination, a local file or
             // command arguments. Only an explicit button opens a browser.
@@ -85,7 +94,11 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             });
             return Ok(json!({}));
         }
-        "notification_test" | "check_update" | "update_status" if kw == json!({}) => &action,
+        "folder_changes" | "notification_test" | "check_update" | "update_status"
+            if kw == json!({}) =>
+        {
+            &action
+        }
         "notification_settings" => &action,
         "save" => {
             let file = kw["path"]
@@ -103,6 +116,24 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             };
             kw = json!({"path":kw["path"],"rev":kw["rev"],"dest":local_path(dest.path())?});
             "export"
+        }
+        "choose_folder" => {
+            let Some(dir) = rfd::AsyncFileDialog::new()
+                .set_title(tr("选择本地文件夹"))
+                .pick_folder()
+                .await
+            else {
+                return Ok(json!({"cancelled":true}));
+            };
+            kw = json!({"local":local_path(dir.path())?});
+            "remember_folder"
+        }
+        "sync_plan" if kw.get("folder").is_some() => {
+            let index = kw["folder"]
+                .as_u64()
+                .ok_or(tr("请选择已配置的双向同步文件夹。"))?;
+            kw = json!({"folder":index});
+            "sync_plan"
         }
         "upload_plan" | "sync_plan" => {
             let dialog = rfd::AsyncFileDialog::new();
@@ -127,10 +158,11 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             kw = transfer_args(&action, &kw, None)?;
             &action
         }
-        "open_location" | "language" | "channels" | "general_settings" | "links_save"
-        | "drive_profiles" | "connection_check" | "authorize" | "choose_spaces"
-        | "cancel_login" | "state" | "space" | "demo" | "offline" | "list" | "cached" | "pin"
-        | "unpin" | "evict" | "preview" | "limit" | "release" | "mount" | "unmount" => &action,
+        "setup_folders" | "folders" | "open_location" | "language" | "channels"
+        | "general_settings" | "links_save" | "drive_profiles" | "connection_check"
+        | "authorize" | "choose_spaces" | "cancel_login" | "state" | "space" | "demo"
+        | "offline" | "list" | "cached" | "pin" | "unpin" | "evict" | "preview" | "limit"
+        | "release" | "mount" | "unmount" => &action,
         _ => return Err(tr("不支持的操作").into()),
     };
     let (tx, rx) = oneshot::channel();
@@ -186,16 +218,24 @@ fn run() -> Result<(), String> {
             }
         };
         let _ = ready.send(Ok(()));
+        let mut selection = selection::Selection::default();
         while let Some(Job(action, kw, reply)) = app.receive(&rx) {
             if action == "quit" {
                 break;
             }
-            let mut result = if action == "open_location" {
+            let mut result = if action == "remember_folder" {
+                selection.remember(kw)
+            } else if matches!(action.as_str(), "choose_spaces" | "links_save") {
+                app.call("state", json!({}))
+                    .and_then(|state| selection.validate(&action, &kw, &state))
+                    .and_then(|_| app.call(&action, kw))
+            } else if action == "open_location" {
                 app.call("state", json!({}))
                     .and_then(|state| locations::open(&state, &kw))
             } else {
                 app.call(&action, kw)
             };
+            selection.observe(&action, &result);
             // Only a fresh setup launched with the explicit desktop flag may
             // request discovery. Keep this one-shot UI hint out of the daemon.
             if action == "state"
