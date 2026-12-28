@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: MIT
+//! Linux-only, optional read-only FUSE bridge. No FUSE link dependency for the UI.
+use crate::Engine;
+use libc::{EINVAL, EIO, EISDIR, ENOENT, ENOMEM, EOVERFLOW};
+use libloading::Library;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    env,
+    ffi::{CStr, CString, c_char, c_int, c_void},
+    fs::{self, File, OpenOptions},
+    os::fd::AsRawFd,
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    },
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+type Handle = *mut c_void;
+type Context = *const c_void;
+type Emit = unsafe extern "C" fn(Handle, *const c_char) -> c_int;
+
+struct Bridge {
+    mount: unsafe extern "C" fn(*const c_char, Context) -> Handle,
+    serve: unsafe extern "C" fn(Handle) -> c_int,
+    stop: unsafe extern "C" fn(Handle),
+    close: unsafe extern "C" fn(Handle),
+    emit: Emit,
+    _library: Library,
+}
+
+impl Bridge {
+    fn load(dir: &Path) -> Result<Self, String> {
+        for name in ["pinedock-fuse.so", "pinedock-fuse3.so"] {
+            // Only load the explicitly configured or packaged bridge, never a bare soname.
+            if let Ok(bridge) = unsafe { Self::load_one(&dir.join(name)) } {
+                return Ok(bridge);
+            }
+        }
+        Err(
+            "无法加载挂载组件，请安装 FUSE 3.12 或更高版本，或在源码包运行 ./fuse/build.sh。"
+                .into(),
+        )
+    }
+
+    unsafe fn load_one(path: &Path) -> Result<Self, libloading::Error> {
+        // These signatures match fuse/bridge.c. Keep the library alive through pd_close.
+        unsafe {
+            let lib = Library::new(path)?;
+            Ok(Self {
+                mount: *lib.get(b"pd_mount_v2")?,
+                serve: *lib.get(b"pd_loop")?,
+                stop: *lib.get(b"pd_stop")?,
+                close: *lib.get(b"pd_close")?,
+                emit: *lib.get(b"pd_emit")?,
+                _library: lib,
+            })
+        }
+    }
+}
+
+fn available() -> Result<Bridge, String> {
+    if !Path::new("/dev/fuse").exists() {
+        return Err("缺少 /dev/fuse，请启用 FUSE 内核模块并允许应用访问该设备。".into());
+    }
+    if OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/fuse")
+        .is_err()
+    {
+        return Err("无法访问 /dev/fuse，请检查当前用户的设备权限。".into());
+    }
+    if !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|dir| {
+        dir.join("fusermount3")
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }) {
+        return Err("未找到 fusermount3，请安装 fuse3。".into());
+    }
+    let dir = env::var_os("PINEDOCK_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::current_exe().ok()?.parent().map(Path::to_owned))
+        .ok_or("找不到挂载组件目录。")?;
+    if !dir.is_absolute() {
+        return Err("请将 PINEDOCK_BIN 设置为绝对路径。".into());
+    }
+    Bridge::load(&dir)
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Metadata {
+    directory: i64,
+    size: i64,
+    mtime: i64,
+}
+
+#[repr(C)]
+struct Callbacks {
+    ready: unsafe extern "C" fn(Context),
+    lookup: unsafe extern "C" fn(Context, *const c_char, *mut Metadata) -> c_int,
+    list: unsafe extern "C" fn(Context, *const c_char, Handle) -> c_int,
+    read: unsafe extern "C" fn(Context, *const c_char, u64, Handle, usize, i64) -> c_int,
+    release: unsafe extern "C" fn(Context, u64) -> c_int,
+}
+
+trait Source: Send + Sync {
+    fn list(&self, path: &str) -> Result<Vec<Value>, c_int>;
+    fn open(&self, path: &str) -> Result<File, c_int>;
+}
+
+impl Source for Mutex<Engine> {
+    fn list(&self, path: &str) -> Result<Vec<Value>, c_int> {
+        lock(self)?.listing(path, false).map_err(|_| EIO)
+    }
+    fn open(&self, path: &str) -> Result<File, c_int> {
+        lock(self)?.open(path).map_err(|_| EIO)
+    }
+}
+
+fn lock<T>(value: &Mutex<T>) -> Result<MutexGuard<'_, T>, c_int> {
+    value.lock().map_err(|_| EIO)
+}
+
+struct Listing {
+    path: String,
+    expires: Instant,
+    entries: HashMap<String, Metadata>,
+}
+
+// The address registered with C points to this stable allocation. The C code reads
+// only the first repr(C) field, then passes the original pointer back unchanged.
+#[repr(C)]
+struct Registration {
+    callbacks: Callbacks,
+    source: Arc<dyn Source>,
+    emit: Emit,
+    ready: mpsc::Sender<bool>,
+    listing: Mutex<Option<Listing>>,
+    files: Mutex<HashMap<u64, Arc<File>>>,
+}
+
+impl Registration {
+    fn new(source: Arc<dyn Source>, emit: Emit, ready: mpsc::Sender<bool>) -> Self {
+        Self {
+            callbacks: Callbacks {
+                ready: notify_ready,
+                lookup,
+                list,
+                read,
+                release,
+            },
+            source,
+            emit,
+            ready,
+            listing: Mutex::new(None),
+            files: Mutex::new(HashMap::new()),
+        }
+    }
+
+    // A directory scan often causes a stat for each child. Index one listing
+    // briefly so these calls don't repeatedly query the complete directory.
+    fn rows<T>(
+        &self,
+        path: &str,
+        visit: impl FnOnce(&HashMap<String, Metadata>) -> Result<T, c_int>,
+    ) -> Result<T, c_int> {
+        let mut snapshot = lock(&self.listing)?;
+        if snapshot
+            .as_ref()
+            .is_none_or(|s| s.path != path || s.expires <= Instant::now())
+        {
+            let mut entries = HashMap::new();
+            for row in self.source.list(path)? {
+                let Some(name) = row["name"].as_str().filter(|name| component(name)) else {
+                    continue;
+                };
+                let directory = row["dir"].as_bool().ok_or(EIO)?;
+                let size = if directory {
+                    0
+                } else {
+                    row["size"].as_i64().filter(|n| *n >= 0).ok_or(EOVERFLOW)?
+                };
+                entries.entry(name.to_owned()).or_insert(Metadata {
+                    directory: i64::from(directory),
+                    size,
+                    mtime: row["mtime"].as_i64().unwrap_or(0),
+                });
+            }
+            *snapshot = Some(Listing {
+                path: path.to_owned(),
+                expires: Instant::now() + Duration::from_secs(1),
+                entries,
+            });
+        }
+        visit(&snapshot.as_ref().ok_or(EIO)?.entries)
+    }
+}
+
+fn component(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && name.len() <= 255 && !name.contains(['/', '\0'])
+}
+
+// C owns all buffer and path pointers for exactly the duration of the callback.
+// Libfuse supplies NUL-terminated paths and a writable read buffer of the given size.
+unsafe fn path_of<'a>(raw: *const c_char) -> Result<&'a str, c_int> {
+    if raw.is_null() {
+        return Err(EINVAL);
+    }
+    let path = unsafe { CStr::from_ptr(raw) }
+        .to_str()
+        .map_err(|_| libc::EILSEQ)?;
+    if path == "/"
+        || path
+            .strip_prefix('/')
+            .is_some_and(|s| s.split('/').all(component))
+    {
+        Ok(path)
+    } else {
+        Err(EINVAL)
+    }
+}
+
+fn guard(f: impl FnOnce() -> Result<c_int, c_int>) -> c_int {
+    catch_unwind(AssertUnwindSafe(f))
+        .unwrap_or(Err(EIO))
+        .unwrap_or_else(|e| -e)
+}
+
+unsafe extern "C" fn notify_ready(ctx: Context) {
+    let _ = guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        reg.ready.send(true).map_err(|_| EIO)?;
+        Ok(0)
+    });
+}
+
+unsafe extern "C" fn lookup(ctx: Context, raw: *const c_char, out: *mut Metadata) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        let path = unsafe { path_of(raw) }?;
+        let meta = if path == "/" {
+            Metadata {
+                directory: 1,
+                ..Default::default()
+            }
+        } else {
+            let (parent, name) = path.rsplit_once('/').ok_or(EINVAL)?;
+            reg.rows(if parent.is_empty() { "/" } else { parent }, |rows| {
+                rows.get(name).copied().ok_or(ENOENT)
+            })?
+        };
+        unsafe { out.write(meta) };
+        Ok(0)
+    })
+}
+
+unsafe extern "C" fn list(ctx: Context, raw: *const c_char, out: Handle) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        reg.rows(unsafe { path_of(raw) }?, |rows| {
+            for name in rows.keys() {
+                let name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
+                if unsafe { (reg.emit)(out, name.as_ptr()) } != 0 {
+                    return Err(ENOMEM);
+                }
+            }
+            Ok(0)
+        })
+    })
+}
+
+unsafe extern "C" fn read(
+    ctx: Context,
+    raw: *const c_char,
+    id: u64,
+    out: Handle,
+    len: usize,
+    offset: i64,
+) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        let path = unsafe { path_of(raw) }?;
+        if path == "/" {
+            return Err(EISDIR);
+        }
+        if offset < 0 || len > c_int::MAX as usize {
+            return Err(EINVAL);
+        }
+        if len == 0 {
+            return Ok(0);
+        }
+        let file = {
+            let mut files = lock(&reg.files)?;
+            if let Some(file) = files.get(&id) {
+                file.clone()
+            } else {
+                let file = Arc::new(reg.source.open(path)?);
+                files.insert(id, file.clone());
+                file
+            }
+        };
+        // pread accepts uninitialized output and doesn't share a seek cursor.
+        loop {
+            let n = unsafe { libc::pread(file.as_raw_fd(), out, len, offset) };
+            if n >= 0 {
+                return Ok(n as i32);
+            }
+            let error = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(EIO);
+            if error != libc::EINTR {
+                return Err(error);
+            }
+        }
+    })
+}
+
+unsafe extern "C" fn release(ctx: Context, id: u64) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        lock(&reg.files)?.remove(&id);
+        Ok(0)
+    })
+}
+
+// Only libfuse's thread-safe exit request runs concurrently with the event loop.
+// Removal and destruction of the handle are serialized with stop by the mutex.
+struct Live(Handle);
+unsafe impl Send for Live {}
+
+struct Session {
+    bridge: Bridge,
+    registration: Arc<Registration>,
+    handle: Mutex<Option<Live>>,
+}
+
+impl Session {
+    fn run(&self) {
+        let raw = match self
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            Some(live) => live.0,
+            None => return,
+        };
+        unsafe { (self.bridge.serve)(raw) };
+        self.close();
+        let _ = self.registration.ready.send(false);
+    }
+
+    fn stop(&self) {
+        if let Some(live) = self
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            unsafe { (self.bridge.stop)(live.0) };
+        }
+    }
+
+    fn close(&self) {
+        let live = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(live) = live {
+            unsafe { (self.bridge.close)(live.0) };
+            // A lazy or external unmount can bypass individual release callbacks.
+            self.registration
+                .files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Also covers failure to spawn the event loop after a successful mount.
+        self.close();
+    }
+}
+
+fn prepare(path: &Path) -> Result<CString, String> {
+    let access = "无法创建或访问挂载目录，请检查路径和权限。";
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|_| access)?;
+    let meta = fs::symlink_metadata(path).map_err(|_| access)?;
+    if !meta.is_dir()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || fs::read_dir(path).map_err(|_| access)?.next().is_some()
+    {
+        return Err("请选择当前用户拥有的空目录，不能使用符号链接。".into());
+    }
+    let path = path.canonicalize().map_err(|_| access)?;
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(|_| access)?;
+    // Linux statx also identifies a bind mount on the same device.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            0,
+            libc::STATX_BASIC_STATS,
+            &mut st,
+        )
+    } == 0
+        && st.stx_attributes & libc::STATX_ATTR_MOUNT_ROOT as u64 != 0
+    {
+        return Err("该目录已挂载，请选择其他空目录。".into());
+    }
+    Ok(name)
+}
+
+#[derive(Default)]
+pub(crate) struct Mount {
+    worker: Option<(Arc<Session>, JoinHandle<()>)>,
+}
+
+impl Mount {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn running(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|(_, thread)| !thread.is_finished())
+    }
+
+    pub fn reason(&self) -> String {
+        if self.running() {
+            String::new()
+        } else {
+            available().err().unwrap_or_default()
+        }
+    }
+
+    pub fn start(&mut self, mountpoint: &Path, engine: Arc<Mutex<Engine>>) -> Result<(), String> {
+        if self.running() {
+            return Err("请先卸载当前目录。".into());
+        }
+        self.stop()?;
+        let bridge = available()?;
+        let path = prepare(mountpoint)?;
+        let (tx, rx) = mpsc::channel();
+        let registration = Arc::new(Registration::new(engine, bridge.emit, tx));
+        let raw = unsafe { (bridge.mount)(path.as_ptr(), Arc::as_ptr(&registration).cast()) };
+        if raw.is_null() {
+            return Err(
+                "挂载失败，请检查目录写入权限、/dev/fuse 和 fusermount3，或改用应用内浏览。".into(),
+            );
+        }
+        let session = Arc::new(Session {
+            bridge,
+            registration,
+            handle: Mutex::new(Some(Live(raw))),
+        });
+        let worker = session.clone();
+        let thread = thread::Builder::new()
+            .name("PineDock-FUSE".into())
+            .spawn(move || worker.run())
+            .map_err(|_| "无法启动挂载服务线程。")?;
+        self.worker = Some((session, thread));
+        if rx.recv_timeout(Duration::from_secs(10)) != Ok(true) || !self.running() {
+            self.stop()?;
+            return Err("FUSE 服务启动失败，请检查内核支持和设备权限。".into());
+        }
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        if let Some((session, thread)) = self.worker.take() {
+            session.stop();
+            thread
+                .join()
+                .map_err(|_| "挂载服务异常退出，请检查挂载目录。")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        io::Write,
+        os::unix::fs::symlink,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Default)]
+    struct Sample(AtomicUsize);
+    impl Source for Sample {
+        fn list(&self, path: &str) -> Result<Vec<Value>, c_int> {
+            assert_eq!(path, "/文档");
+            Ok(["文稿", "文稿", "", ".", "..", "a/b", "a\0b"]
+                .into_iter()
+                .map(|name| json!({"name":name,"dir":false,"size":6,"mtime":22}))
+                .collect())
+        }
+        fn open(&self, path: &str) -> Result<File, c_int> {
+            assert_eq!(path, "/文档/文稿");
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(b"ab\0def").unwrap();
+            Ok(file)
+        }
+    }
+
+    unsafe extern "C" fn collect(output: Handle, name: *const c_char) -> c_int {
+        unsafe {
+            (*output.cast::<Vec<String>>())
+                .push(CStr::from_ptr(name).to_string_lossy().into_owned())
+        };
+        0
+    }
+
+    #[test]
+    fn lazy_read_and_release() {
+        let sample = Arc::new(Sample::default());
+        let (tx, rx) = mpsc::channel();
+        let reg = Registration::new(sample.clone(), collect, tx);
+        let ctx = std::ptr::from_ref(&reg).cast();
+        let mut meta = Metadata::default();
+        let path = c"/文档/文稿".as_ptr();
+        let mut names = Vec::<String>::new();
+        let mut bytes = [0u8; 8];
+        let buf = bytes.as_mut_ptr().cast();
+        unsafe {
+            (reg.callbacks.ready)(ctx);
+            assert!(rx.recv().unwrap());
+            assert_eq!(lookup(ctx, c"/".as_ptr(), &mut meta), 0);
+            assert_eq!(meta.directory, 1);
+            assert_eq!(
+                list(
+                    ctx,
+                    c"/文档".as_ptr(),
+                    std::ptr::from_mut(&mut names).cast()
+                ),
+                0
+            );
+            assert_eq!(names, ["文稿"]);
+            assert_eq!(lookup(ctx, path, &mut meta), 0);
+            assert_eq!((meta.directory, meta.size, meta.mtime), (0, 6, 22));
+            assert_eq!(lookup(ctx, c"/文档/other".as_ptr(), &mut meta), -ENOENT);
+            for name in [c"/../a", c"//a", c"./a", c"/a/"] {
+                assert_eq!(lookup(ctx, name.as_ptr(), &mut meta), -EINVAL);
+            }
+            assert_eq!(read(ctx, path, 1, buf, 1, -1), -EINVAL);
+            assert_eq!(read(ctx, path, 1, buf, 0, 0), 0);
+            assert_eq!(sample.0.load(Ordering::SeqCst), 0);
+            assert_eq!(read(ctx, path, 1, buf, 3, 2), 3);
+            assert_eq!(&bytes[..3], b"\0de");
+            assert_eq!(read(ctx, path, 1, buf, 8, 0), 6);
+            assert_eq!(&bytes[..6], b"ab\0def");
+            assert_eq!(read(ctx, path, 1, buf, 1, 6), 0);
+            assert_eq!(sample.0.load(Ordering::SeqCst), 1);
+            assert_eq!(release(ctx, 1), 0);
+            assert!(reg.files.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn protects_existing_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let point = tmp.path().join("mount");
+        prepare(&point).unwrap();
+        let link = tmp.path().join("link");
+        symlink(&point, &link).unwrap();
+        assert!(prepare(&link).is_err());
+        fs::write(point.join("keep"), "keep").unwrap();
+        assert!(prepare(&point).is_err());
+        assert_eq!(fs::read(point.join("keep")).unwrap(), b"keep");
+        let mut mount = Mount::new();
+        assert!(!mount.running());
+        mount.stop().unwrap();
+        mount.stop().unwrap();
+    }
+}

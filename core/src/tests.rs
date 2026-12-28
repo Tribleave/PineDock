@@ -1,0 +1,412 @@
+//! Local-only tests. The seeded NAS profile uses the same typed settings,
+//! immutable cache and mounted read path as a real client, with demo bytes.
+use super::*;
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+};
+use tempfile::TempDir;
+
+fn app_at(tmp: &TempDir) -> App {
+    App::new(tmp.path().join("data"), tmp.path().join("mount"), false).unwrap()
+}
+fn fixture() -> (TempDir, App) {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app_at(&tmp);
+    (tmp, app)
+}
+fn list(app: &mut App, path: &str) -> Vec<Value> {
+    app.call("list", json!({"path":path})).unwrap()["entries"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+fn find(app: &mut App, name: &str) -> Value {
+    list(app, "/")
+        .into_iter()
+        .find(|e| e["name"] == name)
+        .unwrap()
+}
+fn kw(e: &Value) -> Value {
+    json!({"path":e["path"],"rev":e["rev"]})
+}
+const PLAN: &str = "山径徒步计划.md";
+const SCRIPT: &str = "照片索引.py";
+
+#[test]
+fn demo_and_previews_use_the_public_contract() {
+    fn assert_send<T: Send>() {}
+    assert_send::<App>();
+    let (_tmp, mut app) = fixture();
+    let state = app.call("state", json!({})).unwrap();
+    assert_eq!(state["profile"], "演示空间");
+    assert_eq!(state["space"], "home");
+    assert_eq!(state["last"]["port"], 6690);
+    assert_eq!(state["stats"]["count"], 3);
+    assert_eq!(state["nativeReady"], true);
+    assert_eq!(state["mounted"], false);
+    let row = find(&mut app, "湖畔清晨.png");
+    assert_eq!(row["cached"], false);
+    let thumb = app.call("preview", kw(&row)).unwrap();
+    assert!(
+        thumb["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,iVBOR")
+    );
+    assert_eq!(find(&mut app, "湖畔清晨.png")["cached"], true);
+    let plan = find(&mut app, PLAN);
+    assert_eq!(plan["pinned"], true);
+    let preview = app.call("preview", kw(&plan)).unwrap();
+    assert_eq!(preview["text"], include_str!("../../demo/山径徒步计划.md"));
+    assert!(
+        list(&mut app, "/旅行影像")
+            .iter()
+            .all(|e| e["cached"] == false)
+    );
+    assert!(app.call("delete", kw(&plan)).is_err());
+    assert!(app.call("list", json!({"path":"/a/../b"})).is_err());
+    assert!(app.call("offline", Value::Null).is_err());
+}
+
+#[test]
+fn release_and_low_quota_keep_pins_and_open_handles() {
+    let (_tmp, mut app) = fixture();
+    let script = find(&mut app, SCRIPT);
+    let mut handle = app.lock().unwrap().open("/照片索引.py").unwrap();
+    assert_eq!(find(&mut app, SCRIPT)["cached"], true);
+    assert!(
+        app.call("release", json!({})).unwrap()["bytes"]
+            .as_i64()
+            .unwrap()
+            > 0
+    );
+    let mut bytes = Vec::new();
+    handle.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, include_bytes!("../../demo/照片索引.py"));
+    app.call("limit", json!({"limit":1})).unwrap();
+    app.call("preview", kw(&script)).unwrap();
+    assert_eq!(find(&mut app, SCRIPT)["cached"], false);
+    app.call("pin", kw(&script)).unwrap();
+    assert_eq!(find(&mut app, SCRIPT)["pinned"], true);
+    assert!(app.call("evict", kw(&script)).is_err());
+    app.call("unpin", kw(&script)).unwrap();
+    assert_eq!(find(&mut app, SCRIPT)["cached"], false);
+    assert!(app.call("limit", json!({"limit":0})).is_err());
+}
+
+#[test]
+fn export_never_overwrites_or_writes_into_managed_paths() {
+    let (tmp, mut app) = fixture();
+    let mut request = kw(&find(&mut app, PLAN));
+    let dest = tmp.path().join("copy");
+    request["dest"] = json!(dest);
+    app.call("export", request.clone()).unwrap();
+    assert_eq!(
+        fs::read(&dest).unwrap(),
+        include_bytes!("../../demo/山径徒步计划.md")
+    );
+    fs::write(&dest, b"local").unwrap();
+    assert!(app.call("export", request.clone()).is_err());
+    assert_eq!(fs::read(&dest).unwrap(), b"local");
+    let alias = tmp.path().join("alias");
+    symlink(&app.root, &alias).unwrap();
+    for path in [
+        alias.join("export"),
+        app.mountpoint.join("export"),
+        app.root.join("objects/export"),
+        PathBuf::from("relative"),
+    ] {
+        request["dest"] = json!(path);
+        assert!(app.call("export", request.clone()).is_err());
+    }
+}
+
+#[test]
+fn owner_lock_paths_and_private_settings() {
+    let (tmp, mut app) = fixture();
+    assert!(App::new(app.root.clone(), app.mountpoint.clone(), false).is_err());
+    assert!(App::new(app.root.clone(), app.root.join("mnt"), false).is_err());
+    let file = app.root.join("preferences.json");
+    let original = fs::read(&file).unwrap();
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&app.root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let err=app.call("connect",json!({"host":"https://invalid/","username":"u","password":"private","otp":"otp-secret"})).unwrap_err();
+    assert!(!err.contains("private") && !err.contains("otp-secret"));
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let state = app.call("state", Value::Null).unwrap();
+    assert_eq!(state["demo"], true);
+    assert!(!state.to_string().contains("private"));
+    drop(app);
+    drop(app_at(&tmp));
+}
+
+fn seed_offline(app: &App) {
+    let mut engine = app.lock().unwrap();
+    let spaces = vec![
+        Space {
+            id: "1".into(),
+            name: "我的文件".into(),
+        },
+        Space {
+            id: "2".into(),
+            name: "团队".into(),
+        },
+    ];
+    let settings = Settings {
+        last: Some(Profile {
+            host: "test.invalid".into(),
+            port: 6690,
+            username: "abc".into(),
+            server_name: String::new(),
+        }),
+        space: "1".into(),
+        spaces,
+        ..engine.settings.clone()
+    };
+    for space in ["1", "2"] {
+        let scope = Settings {
+            space: space.into(),
+            ..settings.clone()
+        }
+        .scope();
+        let nodes = Source::Demo.listing(space, "/").unwrap();
+        engine.cache.remember(&scope, "/", nodes).unwrap();
+        if space == "1" {
+            let entry = engine
+                .cache
+                .lookup(&scope, "/山径徒步计划.md", None)
+                .unwrap();
+            engine
+                .cache
+                .acquire(&entry, true, &Source::Demo, space, settings.limit)
+                .unwrap();
+        }
+    }
+    engine.save(settings).unwrap();
+}
+
+#[test]
+fn offline_reopen_and_account_isolation() {
+    let (tmp, mut app) = fixture();
+    let sample = find(&mut app, PLAN);
+    seed_offline(&app);
+    drop(app);
+    let mut app = app_at(&tmp);
+    let state = app.call("state", Value::Null).unwrap();
+    assert_eq!(state["profile"], "test.invalid");
+    assert_eq!(state["online"], false);
+    assert_eq!(state["hasSaved"], true);
+    assert!(app.call("preview", kw(&sample)).is_err());
+    let plan = find(&mut app, PLAN);
+    assert_ne!(plan["rev"], sample["rev"]);
+    assert_eq!(app.call("preview", kw(&plan)).unwrap()["kind"], "text");
+    let uncached = find(&mut app, SCRIPT);
+    assert!(app.call("preview", kw(&uncached)).is_err());
+    assert!(app.call("list", json!({"path":"/旅行影像"})).is_err());
+    app.call("space", json!({"id":"2"})).unwrap();
+    assert_eq!(find(&mut app, PLAN)["cached"], false);
+    assert!(app.call("preview", kw(&plan)).is_err());
+    app.call("demo", json!({})).unwrap();
+    assert_eq!(find(&mut app, PLAN)["rev"], sample["rev"]);
+    app.call("offline", json!({})).unwrap();
+    assert_eq!(app.call("state", Value::Null).unwrap()["space"], "2");
+}
+
+#[test]
+fn changed_pin_preserves_stale_copy_and_rejects_stale_actions() {
+    let (_tmp, mut app) = fixture();
+    let old = find(&mut app, PLAN);
+    let mut rows = Source::Demo.listing("home", "/").unwrap();
+    rows.iter_mut()
+        .find(|node| node.name == PLAN)
+        .unwrap()
+        .version = "new".into();
+    app.lock()
+        .unwrap()
+        .cache
+        .remember("sample:v1", "/", rows)
+        .unwrap();
+    let new = find(&mut app, PLAN);
+    assert_ne!(new["rev"], old["rev"]);
+    assert_eq!(new["cached"], false);
+    assert!(app.call("preview", kw(&new)).is_err());
+    assert!(app.call("pin", kw(&old)).is_err());
+    assert_eq!(app.call("preview", kw(&old)).unwrap()["kind"], "text");
+    assert!(
+        app.call("cached", Value::Null).unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["stale"] == true && e["rev"] == old["rev"])
+    );
+    app.call("evict", kw(&old)).unwrap();
+    assert!(app.call("preview", kw(&old)).is_err());
+}
+
+#[test]
+fn same_size_corruption_is_rejected_offline_and_refetched_online() {
+    let (_tmp, mut app) = fixture();
+    let plan = find(&mut app, PLAN);
+    let data = include_bytes!("../../demo/山径徒步计划.md");
+    for obj in fs::read_dir(app.root.join("objects")).unwrap().flatten() {
+        if fs::read(obj.path()).unwrap() == data {
+            fs::write(obj.path(), vec![b'x'; data.len()]).unwrap();
+        }
+    }
+    {
+        let mut engine = app.lock().unwrap();
+        let e = engine.entry(&kw(&plan)).unwrap();
+        assert!(
+            engine
+                .cache
+                .acquire(&e, false, &Source::Offline, "home", MIB)
+                .is_err()
+        );
+    }
+    let text = app.call("preview", kw(&plan)).unwrap();
+    assert_eq!(text["text"], include_str!("../../demo/山径徒步计划.md"));
+}
+
+#[test]
+fn directory_replacement_invalidates_descendants_and_duplicate_listing_is_atomic() {
+    let (_tmp, app) = fixture();
+    let mut engine = app.lock().unwrap();
+    let mut rows = Source::Demo.listing("home", "/").unwrap();
+    let scope = engine.scope();
+    engine.listing("/旅行影像", false).unwrap();
+    let mut duplicates = rows.clone();
+    duplicates.push(rows[0].clone());
+    assert!(engine.cache.remember(&scope, "/", duplicates).is_err());
+    assert!(engine.cache.indexed(&scope, "/旅行影像").unwrap());
+    rows.iter_mut().find(|n| n.name == "旅行影像").unwrap().id = "replacement".into();
+    engine.cache.remember(&scope, "/", rows).unwrap();
+    assert!(!engine.cache.indexed(&scope, "/旅行影像").unwrap());
+}
+
+#[test]
+fn lru_limit_reclaims_least_recent_unpinned_copy() {
+    let (_tmp, mut app) = fixture();
+    let first = find(&mut app, "林间声音笔记.txt");
+    let second = find(&mut app, SCRIPT);
+    app.call("preview", kw(&second)).unwrap();
+    app.call("preview", kw(&first)).unwrap();
+    let stats = app.call("state", Value::Null).unwrap()["stats"].clone();
+    let budget = stats["used"].as_i64().unwrap() - second["size"].as_i64().unwrap();
+    app.call("limit", json!({"limit":budget})).unwrap();
+    assert_eq!(find(&mut app, SCRIPT)["cached"], false);
+    assert_eq!(find(&mut app, "林间声音笔记.txt")["cached"], true);
+    assert_eq!(
+        app.call("state", Value::Null).unwrap()["stats"]["used"],
+        budget
+    );
+}
+
+#[test]
+fn startup_preserves_unindexed_data_and_refuses_symlinked_object_directory() {
+    let (tmp, app) = fixture();
+    let objects = app.root.join("objects");
+    drop(app);
+    let orphan = objects.join("data-unindexed");
+    fs::write(&orphan, b"recover me").unwrap();
+    let abandoned = objects.join("part-abcdefghijklmnopqrstuvwx");
+    fs::create_dir(&abandoned).unwrap();
+    fs::write(abandoned.join("complete"), b"unfinished").unwrap();
+    drop(app_at(&tmp));
+    assert_eq!(fs::read(&orphan).unwrap(), b"recover me");
+    assert!(!abandoned.exists());
+    let other = tmp.path().join("old");
+    fs::rename(&objects, &other).unwrap();
+    symlink(&other, &objects).unwrap();
+    assert!(App::new(tmp.path().join("data"), tmp.path().join("mount"), false).is_err());
+}
+
+#[test]
+fn account_key_changes_for_each_login_boundary() {
+    let saved = Settings {
+        last: Some(Profile {
+            host: "example.invalid".into(),
+            port: 6690,
+            username: "alice".into(),
+            server_name: String::new(),
+        }),
+        space: "1".into(),
+        ..Settings::default()
+    };
+    let original = saved.scope();
+    for change in ["host", "port", "username", "server_name", "space"] {
+        let mut other = saved.clone();
+        let p = other.last.as_mut().unwrap();
+        match change {
+            "host" => p.host = "other.invalid".into(),
+            "port" => p.port = 7777,
+            "username" => p.username = "other".into(),
+            "server_name" => p.server_name = "cert.invalid".into(),
+            _ => other.space = "2".into(),
+        }
+        assert_ne!(original, other.scope());
+    }
+}
+
+#[test]
+fn invalid_settings_never_fall_back_to_a_new_profile() {
+    let (tmp, app) = fixture();
+    let path = app.root.join("preferences.json");
+    drop(app);
+    fs::write(&path, b"incomplete").unwrap();
+    assert!(App::new(tmp.path().join("data"), tmp.path().join("mount"), false).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"incomplete");
+}
+
+#[test]
+fn four_refreshes_of_a_large_folder_keep_the_same_single_download() {
+    let (_tmp, mut app) = fixture();
+    let mut nodes: Vec<_> = Source::Demo
+        .listing("home", "/")
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.name == SCRIPT)
+        .collect();
+    for n in 0..2784 {
+        nodes.push(source::Node {
+            id: format!("item-{n}"),
+            name: format!("{n:04}.cpp"),
+            size: 200,
+            mtime: 1,
+            dir: false,
+            version: "same".into(),
+        });
+    }
+    let scope = "sample:v1";
+    // Force four replacements of the metadata index before and after first use.
+    for pass in 0..8 {
+        let mut engine = app.lock().unwrap();
+        engine.cache.remember(scope, "/", nodes.clone()).unwrap();
+        let rows = engine.cache.entries(scope, Some("/")).unwrap();
+        assert_eq!(rows.len(), 2785);
+        let row = rows.iter().find(|r| r["name"] == SCRIPT).unwrap();
+        if pass < 4 {
+            assert!(rows.iter().all(|row| row["cached"] == false));
+        } else {
+            let old_count = engine.activity.len();
+            let e = engine.entry(&kw(row)).unwrap();
+            let _ = engine.acquire(&e, false).unwrap();
+            assert_eq!(engine.activity.len(), old_count + usize::from(pass == 4));
+        }
+    }
+    assert_eq!(
+        app.call("cached", Value::Null).unwrap()["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["stale"] == false)
+            .count(),
+        1
+    );
+}

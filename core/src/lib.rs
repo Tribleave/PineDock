@@ -1,0 +1,528 @@
+// SPDX-License-Identifier: MIT
+//! Shared synchronous command surface for desktop, terminal and FUSE.
+mod cache;
+mod mount;
+mod source;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use cache::{Cache, Entry};
+use mount::Mount;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use source::{Drive, Profile, Source, Space};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::File,
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use tempfile::NamedTempFile;
+
+type Result<T> = std::result::Result<T, String>;
+const MIB: i64 = 1024 * 1024;
+const TTL: Duration = Duration::from_secs(30);
+
+fn local<T>(r: io::Result<T>) -> Result<T> {
+    r.map_err(|e| format!("本地读写失败，请检查路径、权限和剩余空间。({})", e.kind()))
+}
+
+fn check_path(path: &str) -> Result<()> {
+    if path == "/"
+        || (path.starts_with('/')
+            && !path.contains('\0')
+            && path[1..].split('/').all(|s| !matches!(s, "" | "." | "..")))
+    {
+        Ok(())
+    } else {
+        Err("需要规范的 Drive 绝对路径。".into())
+    }
+}
+
+fn field<'a>(kw: &'a Value, name: &str) -> Result<&'a str> {
+    kw.get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| "操作参数不完整。".into())
+}
+fn number(v: &Value) -> Result<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .ok_or_else(|| "数值无效。".into())
+}
+
+// Persist a strictly typed allowlist. Passwords, OTPs, session tokens and
+// protocol responses are never part of either settings or activity records.
+#[derive(Clone, Serialize, Deserialize)]
+struct Settings {
+    last: Option<Profile>,
+    spaces: Vec<Space>,
+    space: String,
+    sample_v1: bool,
+    limit: i64,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            last: None,
+            spaces: vec![],
+            space: String::new(),
+            sample_v1: false,
+            limit: 2048 * MIB,
+        }
+    }
+}
+
+impl Settings {
+    fn load(root: &Path) -> Result<Self> {
+        let path = root.join("preferences.json");
+        if path.is_symlink() {
+            return Err("设置文件不能是符号链接。".into());
+        }
+        if !local(path.try_exists())? {
+            return Ok(Self::default());
+        }
+        let prefs: Self =
+            serde_json::from_reader(local(File::open(path))?).map_err(|_| "无法解析偏好设置。")?;
+        if !(1..=1i64 << 60).contains(&prefs.limit)
+            || (prefs.last.is_some() && !prefs.spaces.iter().any(|s| s.id == prefs.space))
+        {
+            return Err("已保存的空间或缓存配置无效。".into());
+        }
+        Ok(prefs)
+    }
+    fn scope(&self) -> String {
+        let data = json!([self.last, self.space]);
+        format!("{:x}", Sha256::digest(data.to_string().as_bytes()))
+    }
+}
+
+pub(crate) struct Engine {
+    root: PathBuf,
+    cache: Cache,
+    source: Source,
+    settings: Settings,
+    fresh: HashMap<String, Instant>,
+    activity: VecDeque<Value>,
+}
+
+impl Engine {
+    fn save(&mut self, pending: Settings) -> Result<()> {
+        let mut tmp = local(NamedTempFile::new_in(&self.root))?;
+        serde_json::to_writer_pretty(&mut tmp, &pending).map_err(|_| "无法保存偏好设置。")?;
+        local(tmp.as_file().sync_all())?;
+        local(
+            tmp.persist(self.root.join("preferences.json"))
+                .map_err(|e| e.error),
+        )?;
+        self.settings = pending;
+        Ok(())
+    }
+    fn log(&mut self, message: &str) {
+        self.activity.push_front(
+            json!({"time":chrono::Local::now().format("%H:%M:%S").to_string(),"message":message}),
+        );
+        self.activity.truncate(120);
+    }
+    fn demo(&self) -> bool {
+        matches!(self.source, Source::Demo)
+    }
+    fn space(&self) -> &str {
+        if self.demo() {
+            "home"
+        } else {
+            &self.settings.space
+        }
+    }
+    fn scope(&self) -> String {
+        if self.demo() {
+            "sample:v1".into()
+        } else {
+            self.settings.scope()
+        }
+    }
+    fn select(&mut self, source: Source) -> Result<()> {
+        if matches!(source, Source::Offline) && self.settings.last.is_none() {
+            return Err("还没有保存的 NAS 连接。".into());
+        }
+        self.source = source;
+        self.activity.clear();
+        self.fresh.clear();
+        match self.source {
+            Source::Demo => {
+                self.log("已打开本地演示空间");
+                if !self.settings.sample_v1 {
+                    self.listing("/", true)?;
+                    for path in ["/山径徒步计划.md", "/拍摄器材清单.csv", "/林间声音笔记.txt"]
+                    {
+                        let e = self.cache.lookup(&self.scope(), path, None)?;
+                        self.acquire(&e, !path.ends_with(".txt"))?;
+                    }
+                    self.save(Settings {
+                        sample_v1: true,
+                        ..self.settings.clone()
+                    })?;
+                }
+            }
+            Source::Drive(_) => {
+                self.log("已连接 Drive，当前为只读模式");
+                self.fresh.insert("/".into(), Instant::now());
+            }
+            Source::Offline => self.log("已切换到离线副本"),
+        }
+        Ok(())
+    }
+    fn connect(&mut self, kw: &mut Value) -> Result<()> {
+        let port = kw.get("port").map(number).transpose()?.unwrap_or(6690);
+        let profile = Profile {
+            host: field(kw, "host")?.trim().into(),
+            server_name: kw["server_name"].as_str().unwrap_or_default().trim().into(),
+            username: field(kw, "username")?.trim().into(),
+            port: u16::try_from(port).map_err(|_| "端口无效。")?,
+        };
+        let Value::String(password) = kw
+            .get_mut("password")
+            .map(Value::take)
+            .unwrap_or(Value::Null)
+        else {
+            return Err("请提供密码。".into());
+        };
+        let otp = kw["otp"].as_str().unwrap_or_default().trim().to_string();
+        if profile.host.is_empty()
+            || profile.host.contains(['/', '@', '?', '#', '\0'])
+            || profile.host.chars().any(char::is_whitespace)
+            || profile.port == 0
+            || profile.username.is_empty()
+            || password.is_empty()
+        {
+            return Err("请输入 NAS 主机名或 IP、有效端口、账号和密码。".into());
+        }
+        let (drive, spaces) = Drive::connect(&profile, password, otp)?;
+        let space = spaces.first().ok_or("没有可用的空间。")?.id.clone();
+        let pending = Settings {
+            last: Some(profile),
+            space,
+            spaces,
+            ..self.settings.clone()
+        };
+        let source = Source::Drive(Box::new(drive));
+        let nodes = source.listing(&pending.space, "/")?;
+        self.cache.remember(&pending.scope(), "/", nodes)?;
+        self.save(pending)?;
+        self.select(source)
+    }
+    fn ensure_index(&mut self, path: &str, refresh: bool) -> Result<()> {
+        check_path(path)?;
+        let scope = self.scope();
+        let indexed = self.cache.indexed(&scope, path)?;
+        if matches!(self.source, Source::Offline) {
+            return if indexed {
+                Ok(())
+            } else {
+                Err("这个目录还没有本地索引，请先连接 NAS。".into())
+            };
+        }
+        if refresh || !indexed || !self.fresh.get(path).is_some_and(|t| t.elapsed() < TTL) {
+            let nodes = self.source.listing(self.space(), path)?;
+            self.cache.remember(&scope, path, nodes)?;
+            self.fresh.retain(|_, t| t.elapsed() < TTL);
+            self.fresh.insert(path.into(), Instant::now());
+        }
+        Ok(())
+    }
+    pub fn listing(&mut self, path: &str, refresh: bool) -> Result<Vec<Value>> {
+        self.ensure_index(path, refresh)?;
+        self.cache.entries(&self.scope(), Some(path))
+    }
+    fn acquire(&mut self, e: &Entry, pin: bool) -> Result<File> {
+        let space = self.space().to_owned();
+        let (file, downloaded) =
+            self.cache
+                .acquire(e, pin, &self.source, &space, self.settings.limit)?;
+        if downloaded {
+            self.log(&format!("已读取 {}", e.node.name))
+        }
+        Ok(file)
+    }
+    pub fn open(&mut self, path: &str) -> Result<File> {
+        check_path(path)?;
+        let (parent, _) = path.rsplit_once('/').ok_or("文件路径无效。")?;
+        self.ensure_index(if parent.is_empty() { "/" } else { parent }, false)?;
+        let e = self.cache.lookup(&self.scope(), path, None)?;
+        self.acquire(&e, false)
+    }
+    fn entry(&self, kw: &Value) -> Result<Entry> {
+        self.cache
+            .lookup(&self.scope(), field(kw, "path")?, Some(field(kw, "rev")?))
+    }
+    fn preview(&mut self, e: &Entry) -> Result<Value> {
+        let ext = Path::new(&e.path)
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let binary = json!({"kind":"binary","truncated":false});
+        if e.node.size > 16 * MIB {
+            return Ok(binary);
+        }
+        let image = match ext.as_str() {
+            "png" | "webp" | "gif" => Some(ext.as_str()),
+            "jpg" | "jpeg" => Some("jpeg"),
+            "" | "txt" | "md" | "csv" | "tsv" | "json" | "toml" | "xml" | "log" | "c" | "py"
+            | "cpp" | "sh" | "rs" | "html" | "js" | "go" | "css" | "yaml" | "yml" | "conf"
+            | "ini" | "svg" | "tex" | "java" | "h" => None,
+            _ => return Ok(binary),
+        };
+        let file = self.acquire(e, false)?;
+        let mut bytes = Vec::new();
+        if let Some(kind) = image {
+            local(file.take(16 * MIB as u64).read_to_end(&mut bytes))?;
+            let url = format!("data:image/{kind};base64,{}", STANDARD.encode(bytes));
+            return Ok(json!({"kind":"image","url":url,"truncated":false}));
+        }
+        const LIMIT: usize = 128 * 1024;
+        local(file.take(LIMIT as u64 + 1).read_to_end(&mut bytes))?;
+        if bytes.contains(&0) {
+            return Ok(binary);
+        }
+        let truncated = bytes.len() > LIMIT;
+        bytes.truncate(LIMIT);
+        let text =
+            String::from_utf8_lossy(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes));
+        Ok(json!({"kind":"text","text":text,"truncated":truncated}))
+    }
+    fn state(&self) -> Result<Value> {
+        let last = self.settings.last.clone().unwrap_or_else(|| Profile {
+            host: String::new(),
+            port: 6690,
+            username: String::new(),
+            server_name: String::new(),
+        });
+        let spaces = if self.demo() {
+            json!([{"id":"home","name":"个人空间"}])
+        } else {
+            json!(self.settings.spaces)
+        };
+        Ok(json!({
+            "profile":if self.demo(){"演示空间"}else{last.host.as_str()},
+            "demo":self.demo(),"online":!matches!(self.source,Source::Offline),
+            "spaces":spaces,"space":self.space(),"stats":self.cache.stats(&self.scope(),self.settings.limit)?,
+            "activity":self.activity,"last":last,"hasSaved":self.settings.last.is_some(),"nativeReady":true
+        }))
+    }
+
+    fn command(&mut self, action: &str, mut kw: Value) -> Result<Value> {
+        match action {
+            "state" => return self.state(),
+            "list" => {
+                return Ok(
+                    json!({"entries":self.listing(field(&kw,"path")?,kw["refresh"].as_bool().unwrap_or(false))?}),
+                );
+            }
+            "cached" => return Ok(json!({"entries":self.cache.entries(&self.scope(),None)?})),
+            "preview" => return self.preview(&self.entry(&kw)?),
+            "pin" | "unpin" | "evict" => {
+                let e = self.entry(&kw)?;
+                let message = match action {
+                    "pin" => {
+                        self.acquire(&e, true)?;
+                        "已固定"
+                    }
+                    "unpin" => {
+                        self.cache.unpin(&e, self.settings.limit)?;
+                        "已取消固定"
+                    }
+                    _ => {
+                        self.cache.evict(&e)?;
+                        "已从本机移除"
+                    }
+                };
+                self.log(&format!("{message} {}", e.node.name));
+            }
+            "demo" => self.select(Source::Demo)?,
+            "offline" => self.select(Source::Offline)?,
+            "connect" => self.connect(&mut kw)?,
+            "space" => {
+                let id = field(&kw, "id")?;
+                if self.demo() {
+                    if id != "home" {
+                        return Err("找不到此空间。".into());
+                    }
+                } else {
+                    if !self.settings.spaces.iter().any(|s| s.id == id) {
+                        return Err("找不到此空间。".into());
+                    }
+                    self.save(Settings {
+                        space: id.into(),
+                        ..self.settings.clone()
+                    })?;
+                }
+                self.fresh.clear();
+            }
+            "limit" => {
+                let limit = number(&kw["limit"])?;
+                if !(1..=1i64 << 60).contains(&limit) {
+                    return Err("缓存容量无效。".into());
+                }
+                self.save(Settings {
+                    limit,
+                    ..self.settings.clone()
+                })?;
+                self.cache.trim(limit, None)?;
+                self.log("已更新缓存上限");
+            }
+            "release" => {
+                let freed = self.cache.trim(self.settings.limit, Some(&self.scope()))?;
+                self.log("已清理当前空间的未固定缓存");
+                return Ok(json!({"bytes":freed}));
+            }
+            _ => return Err("不支持此操作。".into()),
+        }
+        Ok(json!({}))
+    }
+}
+
+/// Resolve existing ancestors even before the user creates a mountpoint.
+/// Refusing parent traversal keeps overlap checks valid for missing paths.
+fn location(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path.components().any(|p| p == Component::ParentDir)
+    {
+        return Err("请指定独立的绝对目录路径。".into());
+    }
+    for base in path.ancestors() {
+        if local(base.try_exists())? {
+            let suffix = path.strip_prefix(base).map_err(|_| "目录无效。")?;
+            let canonical = local(base.canonicalize())?;
+            return Ok(if suffix.as_os_str().is_empty() {
+                canonical
+            } else {
+                canonical.join(suffix)
+            });
+        }
+    }
+    Err("目录无效。".into())
+}
+
+pub struct App {
+    mount: Mount,
+    engine: Arc<Mutex<Engine>>,
+    mountpoint: PathBuf,
+    root: PathBuf,
+}
+
+impl App {
+    pub fn new(root: PathBuf, mountpoint: PathBuf, demo: bool) -> Result<Self> {
+        if root.is_symlink() || mountpoint.is_symlink() {
+            return Err("缓存与挂载目录不能是符号链接。".into());
+        }
+        let root = location(&root)?;
+        let mountpoint = location(&mountpoint)?;
+        if root.starts_with(&mountpoint) || mountpoint.starts_with(&root) {
+            return Err("缓存与挂载目录必须相互独立。".into());
+        }
+        let mut cache = Cache::new(&root)?;
+        let settings = Settings::load(&root)?;
+        cache.trim(settings.limit, None)?;
+        let source = if demo || settings.last.is_none() {
+            Source::Demo
+        } else {
+            Source::Offline
+        };
+        let mut engine = Engine {
+            root: root.clone(),
+            cache,
+            source: Source::Offline,
+            settings,
+            fresh: HashMap::new(),
+            activity: VecDeque::new(),
+        };
+        engine.select(source)?;
+        Ok(Self {
+            mount: Mount::new(),
+            engine: Arc::new(Mutex::new(engine)),
+            mountpoint,
+            root,
+        })
+    }
+    fn lock(&self) -> Result<MutexGuard<'_, Engine>> {
+        self.engine
+            .lock()
+            .map_err(|_| "本地服务异常，请重新启动。".into())
+    }
+
+    // Resolve user paths and copy outside the lock used by FUSE callbacks.
+    // An alias to the active mount must not deadlock the calling thread.
+    fn export(&self, kw: &Value) -> Result<Value> {
+        let dest = field(kw, "dest")?;
+        let path = if let Some(tail) = dest.strip_prefix("~/") {
+            PathBuf::from(std::env::var_os("HOME").ok_or("找不到用户目录。")?).join(tail)
+        } else {
+            PathBuf::from(dest)
+        };
+        if !path.is_absolute() || path.file_name().is_none() || path.starts_with(&self.mountpoint) {
+            return Err("请指定挂载目录外的完整本地文件路径。".into());
+        }
+        let parent = local(path.parent().ok_or("导出路径无效。")?.canonicalize())?;
+        if parent.starts_with(&self.root) || parent.starts_with(&self.mountpoint) {
+            return Err("请选择缓存和挂载目录之外的保存位置。".into());
+        }
+        let target = parent.join(path.file_name().ok_or("导出路径无效。")?);
+        let exists = "此文件已存在，请换一个文件名。";
+        if target.is_symlink() || local(target.try_exists())? {
+            return Err(exists.into());
+        }
+        let mut tmp = local(NamedTempFile::new_in(&parent))?;
+        let (mut file, e) = {
+            let mut engine = self.lock()?;
+            let e = engine.entry(kw)?;
+            (engine.acquire(&e, false)?, e)
+        };
+        let copied = local(io::copy(&mut file, &mut tmp))?;
+        if copied != e.node.size as u64 {
+            return Err("文件大小已变化，未导出。".into());
+        }
+        local(tmp.as_file().sync_all())?;
+        tmp.persist_noclobber(target)
+            .map_err(|e| match e.error.kind() {
+                io::ErrorKind::AlreadyExists => exists,
+                _ => "无法发布导出副本，请检查目标文件系统和剩余空间。",
+            })?;
+        self.lock()?.log(&format!("已另存副本 {}", e.node.name));
+        Ok(json!({}))
+    }
+
+    pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
+        if matches!(action, "connect" | "demo" | "offline" | "space") && self.mount.running() {
+            return Err("请先卸载当前空间，再切换连接。".into());
+        }
+        match action {
+            "state" => {
+                let mut value = self.lock()?.state()?;
+                value["mounted"] = json!(self.mount.running());
+                value["mountReason"] = json!(self.mount.reason());
+                value["mountpoint"] = json!(self.mountpoint.to_string_lossy());
+                Ok(value)
+            }
+            "export" => self.export(&kw),
+            "mount" => {
+                self.lock()?.ensure_index("/", false)?;
+                self.mount.start(&self.mountpoint, self.engine.clone())?;
+                self.lock()?
+                    .log(&format!("已挂载到 {}", self.mountpoint.display()));
+                Ok(json!({}))
+            }
+            "unmount" => {
+                self.mount.stop()?;
+                self.lock()?.log("已卸载本机目录");
+                Ok(json!({}))
+            }
+            _ => self.lock()?.command(action, kw),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

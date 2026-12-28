@@ -1,0 +1,19 @@
+name: 功能建议 / Feature request
+description: 描述希望改善的工作流程
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景 / Use case
+      description: 请勿填写真实账号、主机或文件路径。
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: 建议的交互 / Proposed behavior
+      description: 桌面、终端和离线时应如何工作？是否涉及远端写入？
+    validations:
+      required: true

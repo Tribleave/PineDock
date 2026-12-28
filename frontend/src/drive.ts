@@ -1,0 +1,256 @@
+import { invoke } from '@tauri-apps/api/core';
+import { computed, ref } from 'vue';
+
+export type Section = 'all' | 'pins' | 'cache' | 'activity';
+export type Modal = '' | 'login' | 'prefs' | 'preview' | 'clear' | 'mount' | 'evict';
+export type FileItem = {
+  name: string;
+  path: string;
+  rev: string;
+  dir: boolean;
+  size: number;
+  mtime: number;
+  pinned: boolean;
+  cached: boolean;
+  stale: boolean;
+};
+type Profile = { host: string; port: number; username: string; server_name: string };
+type State = {
+  demo: boolean;
+  online: boolean;
+  profile: string;
+  mounted: boolean;
+  mountpoint: string;
+  mountReason?: string;
+  hasSaved: boolean;
+  last: Profile;
+  spaces: { id: string; name: string }[];
+  space: string;
+  stats: { count: number; used: number; pinned: number; limit: number };
+  activity: { time: string; message: string }[];
+};
+type Place = { section: Section; path: string };
+type Preview = { kind: string; text?: string; url?: string; truncated: boolean };
+const start: Place = { section: 'all', path: '/' };
+const command = <T = unknown>(action: string, kw: object = {}) => invoke<T>('perform', { action, kw });
+export function bytes(size: number) {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+  let i = 0;
+  while (size >= 1024 && i < units.length - 1) {
+    size /= 1024;
+    i++;
+  }
+  return Number(size.toFixed(1)) + ' ' + units[i];
+}
+export function stamp(t: number, full = false) {
+  if (!t) return '—';
+  const d = new Date(t * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return (
+    [d.getFullYear(), pad(d.getMonth() + 1), pad(d.getDate())].join('-') +
+    (full ? ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) : '')
+  );
+}
+export function useDrive() {
+  const state = ref<State>(),
+    entries = ref<FileItem[]>([]),
+    active = ref<FileItem>(),
+    preview = ref<Preview>();
+  const history = ref<Place[]>([start]),
+    index = ref(0),
+    place = computed(() => history.value[index.value]);
+  const busy = ref(''),
+    toast = ref(''),
+    error = ref(''),
+    modal = ref<Modal>(''),
+    query = ref(''),
+    page = ref(1);
+  const secret = ref({ password: '', otp: '' });
+  const profile = ref<Profile>({ host: '', port: 6690, username: '', server_name: '' });
+  const limit = ref(2),
+    gib = 1024 ** 3;
+  let timer: number | undefined;
+  function notify(message: string) {
+    window.clearTimeout(timer);
+    toast.value = message;
+    timer = window.setTimeout(() => (toast.value = ''), 3600);
+  }
+  function dialog(next: Modal = '') {
+    modal.value = next;
+    secret.value = { password: '', otp: '' };
+    error.value = '';
+    if (next === 'login' && state.value) profile.value = { ...state.value.last };
+    if (next === 'prefs' && state.value) limit.value = state.value.stats.limit / gib;
+    if (next !== 'preview') preview.value = undefined;
+  }
+  async function run(label: string, task: () => Promise<void>) {
+    if (busy.value) return;
+    busy.value = label;
+    error.value = '';
+    toast.value = '';
+    try {
+      await task();
+    } catch (e) {
+      error.value = String(e);
+    } finally {
+      busy.value = '';
+    }
+  }
+  async function update() {
+    state.value = await command<State>('state');
+  }
+  async function load(where = place.value, refresh = false) {
+    const { section, path } = where;
+    let rows: FileItem[] = [];
+    if (section !== 'activity') {
+      const r =
+        section === 'all'
+          ? await command<{ entries: FileItem[] }>('list', { path, refresh })
+          : await command<{ entries: FileItem[] }>('cached');
+      rows = section === 'pins' ? r.entries.filter((e) => e.pinned) : r.entries;
+    }
+    entries.value = rows;
+    await update();
+  }
+  function resetView() {
+    query.value = '';
+    page.value = 1;
+    document.querySelector('main')?.scrollTo(0, 0);
+  }
+  async function initial() {
+    await update();
+    entries.value = [];
+    history.value = [start];
+    index.value = 0;
+    resetView();
+    await load();
+  }
+  function navigate(where: Place, target?: number) {
+    return run('正在读取目录', async () => {
+      await load(where);
+      if (target !== undefined) index.value = target;
+      else if (where.section !== place.value.section || where.path !== place.value.path) {
+        history.value.splice(index.value + 1, Infinity, where);
+        index.value++;
+      }
+      resetView();
+    });
+  }
+  function refresh() {
+    return run('正在刷新', async () => {
+      await load(place.value, true);
+      notify('已刷新');
+    });
+  }
+  function switchTo(action: 'connect' | 'demo' | 'offline' | 'space', id?: string) {
+    return run(action === 'connect' ? '正在验证并连接 NAS' : '正在切换空间', async () => {
+      try {
+        await command(
+          action,
+          action === 'connect'
+            ? { ...profile.value, ...secret.value, port: Number(profile.value.port) }
+            : action === 'space'
+              ? { id }
+              : {},
+        );
+      } finally {
+        secret.value = { password: '', otp: '' };
+      }
+      dialog();
+      await initial();
+    });
+  }
+  function fileAction(
+    action: 'save' | 'preview' | 'pin' | 'unpin' | 'evict',
+    file: FileItem,
+    confirmed = false,
+  ) {
+    if (busy.value) return;
+    if (action === 'evict' && !confirmed) {
+      active.value = file;
+      dialog('evict');
+      return;
+    }
+    return run(
+      {
+        save: '正在另存副本',
+        preview: '正在读取文件',
+        pin: '正在固定文件',
+        unpin: '正在取消固定',
+        evict: '正在释放空间',
+      }[action],
+      async () => {
+        const res = await command<Preview & { cancelled?: boolean }>(action, {
+          path: file.path,
+          rev: file.rev,
+        });
+        if (res.cancelled) return;
+        if (action === 'preview') {
+          dialog('preview');
+          preview.value = res;
+        } else {
+          if (modal.value !== 'preview') dialog();
+          notify(
+            { save: '副本已保存', pin: '已固定到本机', unpin: '已取消固定', evict: '已移除本地副本' }[
+              action
+            ],
+          );
+        }
+        active.value = {
+          ...file,
+          cached: true,
+          pinned: action === 'pin' ? true : action === 'unpin' ? false : file.pinned,
+        };
+        await load();
+      },
+    );
+  }
+  function setting(action: 'mount' | 'unmount' | 'limit' | 'release') {
+    return run('正在更新', async () => {
+      if (
+        action === 'limit' &&
+        (!Number.isFinite(limit.value) || limit.value <= 0 || limit.value > 1048576)
+      )
+        throw new Error('请输入有效的缓存容量。');
+      const r = await command<{ bytes: number }>(
+        action,
+        action === 'limit' ? { limit: Math.round(limit.value * gib) } : {},
+      );
+      dialog();
+      await load();
+      notify(
+        {
+          mount: '已挂载到 ' + state.value?.mountpoint,
+          unmount: '挂载已解除',
+          limit: '缓存上限已更新',
+          release: '已释放 ' + bytes(r.bytes || 0),
+        }[action],
+      );
+    });
+  }
+  return {
+    state,
+    entries,
+    history,
+    index,
+    place,
+    busy,
+    toast,
+    error,
+    modal,
+    profile,
+    secret,
+    limit,
+    active,
+    preview,
+    query,
+    page,
+    init: () => run('正在打开文件库', initial),
+    dialog,
+    navigate,
+    refresh,
+    switchTo,
+    fileAction,
+    setting,
+  };
+}

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+source packaging/paths.sh
+for path in "$app" "${links[@]}"; do
+    [[ ! -e $path && ! -L $path ]] || die "目标已存在，未覆盖 $path。更新前请先卸载旧版本。"
+done
+# Exec supports double quoting, but desktop launchers also interpret field codes.
+case "$launcher" in
+    *[$'\n\r\t"\\`$%=']*) die "主目录中含桌面启动器无法安全识别的字符，请直接运行程序。" ;;
+esac
+for file in pinedock-linux bin/pinedock-desktop bin/pinedock-tui assets/pinedock.svg \
+            packaging/pinedock.desktop LICENSE sproto/LICENSE sproto/LICENSE-drive-native; do
+    [[ -f $file && ! -L $file ]] || die "缺少 $file，请使用完整的发行包或先构建。"
+done
+mkdir -p -- "$local_base/lib"
+# Only this private staging directory is removed on failure.
+stage=$(mktemp -d -- "$local_base/lib/.pinedock-install-XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+tree=$stage/app
+mkdir -m 700 -- "$tree"
+shopt -s nullglob
+payload=(pinedock-linux bin/pinedock-desktop bin/pinedock-tui bin/pinedock-fuse*.so
+         assets packaging LICENSE* sproto/LICENSE* NOTICE* THIRD_PARTY* THIRD-PARTY* README*)
+for dir in notices licenses docs; do
+    if [[ -d $dir ]]; then payload+=("$dir"); fi
+done
+cp -R --no-dereference --parents -- "${payload[@]}" "$tree/"
+[[ -z $(find "$tree" ! -type f ! -type d -print -quit) ]] || die "安装包内含符号链接或特殊文件，安装已取消。"
+find "$tree" -depth -mindepth 1 -type d -empty -delete
+chmod 755 "$tree"/{pinedock-linux,bin/pinedock-desktop,bin/pinedock-tui,packaging/install.sh,packaging/uninstall.sh}
+while IFS= read -r line; do
+    if [[ $line == Exec=* ]]; then
+        printf 'Exec="%s" --gui\n' "$launcher"
+    else
+        printf '%s\n' "$line"
+    fi
+done < "$tree/packaging/pinedock.desktop" > "$tree/pinedock.desktop"
+(
+    cd -- "$tree"
+    printf 'PineDock-0.2\0%s\0' "$data"
+    find . -type f -print0 | xargs -0 -r sha256sum --zero --
+) > "$stage/manifest"
+mv -- "$stage/manifest" "$tree/.pinedock-files"
+for link in "${links[@]}"; do mkdir -p -- "$(dirname -- "$link")"; done
+mv -T -n -- "$tree" "$app"
+[[ ! -e $tree ]] || die "安装目录已存在，未覆盖 $app。"
+for i in "${!links[@]}"; do
+    if ! ln -sT -- "${targets[i]}" "${links[i]}"; then
+        printf '创建启动入口失败，正在撤销安装。\n' >&2
+        "$app/packaging/uninstall.sh"
+        exit 1
+    fi
+done
+printf '已安装 PineDock。可从应用菜单启动，或运行 "%s" --gui\n' "$launcher"

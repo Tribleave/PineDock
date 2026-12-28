@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+*.svg linguist-detectable=false
+sproto/** linguist-vendored
+scripts/license-texts/** linguist-vendored
+demo/** linguist-documentation
