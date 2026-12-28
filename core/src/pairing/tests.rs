@@ -28,6 +28,7 @@ impl Peer {
         self.seq.set(version);
         let mut all = self.entries.borrow_mut();
         let n = Node {
+            native: None,
             id: all
                 .get(path)
                 .map(|v| v.0.id.clone())
@@ -95,6 +96,7 @@ impl Remote for Peer {
         old: Option<&Node>,
         src: &Path,
         parent: Option<&str>,
+        _basis: Option<DownloadBasis>,
     ) -> Result<Node> {
         self.check_parent(path, parent);
         let current = self.entries.borrow().get(path).map(|e| e.0.version.clone());
@@ -411,7 +413,7 @@ fn large_directory_repeated_cycles_do_not_resend_or_redownload() {
         let result = l.tick().unwrap();
         assert_eq!(
             result,
-            json!({"uploaded":0,"downloaded":0,"conflicts":0,"auto":true,"issues":[]})
+            json!({"uploaded":0,"downloaded":0,"conflicts":0,"auto":true,"issues":[],"savedBytes":0,"deltaUploads":0,"deltaDownloads":0})
         );
     }
     assert_eq!(l.peer.reads.get(), 2785);
@@ -593,4 +595,47 @@ fn idle_scan_benchmark() {
             );
         }
     }
+}
+
+#[test]
+fn old_database_is_upgraded_without_copying_or_losing_the_last_common_baseline() {
+    let mut l = Lab::new();
+    l.write("note", "old");
+    l.peer.set("/note", "old");
+    l.start();
+    l.controller.stop();
+    let db = Connection::open(l.root.join("pairs.sqlite3")).unwrap();
+    db.execute_batch("DROP TABLE file_state").unwrap();
+    let reads = l.peer.reads.get();
+    let writes = l.peer.writes.get();
+    l.peer
+        .entries
+        .borrow_mut()
+        .get_mut("/note")
+        .unwrap()
+        .0
+        .native = Some((u64::MAX - 3, u64::MAX - 1));
+    let p = l.plan();
+    assert_eq!(p["unchanged"], 1);
+    l.apply(&p, false).unwrap();
+    let (ino, sync, max): (String, String, String) = db
+        .query_row(
+            "SELECT inode,sync_id,max_id FROM file_state WHERE path='note'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!(ino.parse::<u64>().unwrap() > 0);
+    assert_eq!(
+        (sync, max),
+        ((u64::MAX - 3).to_string(), (u64::MAX - 1).to_string())
+    );
+    assert_eq!(l.peer.reads.get(), reads);
+    assert_eq!(l.peer.writes.get(), writes);
+    l.write("note", "local");
+    l.peer.set("/note", "another");
+    let p = l.plan();
+    assert_eq!(p["conflicts"], 1);
+    assert_eq!(p["upload"], 0);
+    assert_eq!(p["download"], 0);
 }

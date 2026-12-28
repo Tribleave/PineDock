@@ -8,6 +8,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sproto::{
+    actions::{native::NativeVersion, transfer::DownloadBasis},
+    read_session::DeltaStats,
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::File,
@@ -76,12 +80,25 @@ trait Remote {
     }
     fn list(&self, path: &str) -> Result<Vec<Node>>;
     fn get(&self, path: &str, node: &Node, dest: &Path) -> Result<String>;
+    fn get_update(
+        &self,
+        path: &str,
+        node: &Node,
+        dest: &Path,
+        _basis: Option<DownloadBasis>,
+    ) -> Result<String> {
+        self.get(path, node, dest)
+    }
+    fn delta_stats(&self) -> DeltaStats {
+        DeltaStats::default()
+    }
     fn put(
         &self,
         path: &str,
         expected: Option<&Node>,
         file: &Path,
         parent: Option<&str>,
+        basis: Option<DownloadBasis>,
     ) -> Result<Node>;
     fn mkdir(&self, path: &str, parent: Option<&str>) -> Result<Node>;
 }
@@ -106,15 +123,29 @@ impl Remote for Session {
     fn get(&self, path: &str, node: &Node, dest: &Path) -> Result<String> {
         self.source.download(&self.space, path, node, dest)
     }
+    fn get_update(
+        &self,
+        path: &str,
+        node: &Node,
+        dest: &Path,
+        basis: Option<DownloadBasis>,
+    ) -> Result<String> {
+        self.source
+            .download_update(&self.space, path, node, dest, basis)
+    }
+    fn delta_stats(&self) -> DeltaStats {
+        self.source.delta_stats(&self.space)
+    }
     fn put(
         &self,
         path: &str,
         expected: Option<&Node>,
         file: &Path,
         parent: Option<&str>,
+        basis: Option<DownloadBasis>,
     ) -> Result<Node> {
         self.source
-            .upload(&self.space, path, expected, file, parent)
+            .upload(&self.space, path, expected, file, parent, basis)
     }
     fn mkdir(&self, path: &str, parent: Option<&str>) -> Result<Node> {
         self.source.mkdir(&self.space, path, parent)
@@ -255,10 +286,23 @@ struct Base {
     version: String,
     hash: String,
     dir: bool,
+    inode: Option<u64>,
+    native: Option<(u64, u64)>,
 }
 impl Base {
-    fn new(node: &Node, hash: &str) -> Self {
+    fn basis(&self, file: File) -> Option<DownloadBasis> {
+        let (sync_id, max_id) = self.native?;
+        Some(DownloadBasis {
+            file,
+            file_id: self.id.clone(),
+            version: NativeVersion { sync_id, max_id },
+            sha256: self.hash.clone(),
+        })
+    }
+    fn new(node: &Node, hash: &str, inode: Option<u64>) -> Self {
         Self {
+            inode,
+            native: node.native,
             id: node.id.clone(),
             version: node.version.clone(),
             hash: hash.into(),
@@ -268,7 +312,7 @@ impl Base {
     // 0.4.0 left the digest of a directory empty. Bind it on the
     // next reviewed run. Its device is already part of Pair.device.
     fn directory(node: &Node, inode: u64) -> Self {
-        Self::new(node, &format!("dir:{inode}"))
+        Self::new(node, &format!("dir:{inode}"), Some(inode))
     }
 }
 fn sql<T>(r: rusqlite::Result<T>) -> Result<T> {
@@ -303,6 +347,11 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS files(
             key TEXT NOT NULL,path TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,
             digest TEXT NOT NULL,dir INTEGER NOT NULL,PRIMARY KEY(key,path));
+            CREATE TABLE IF NOT EXISTS file_state(
+            key TEXT NOT NULL,path TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,
+            inode TEXT,sync_id TEXT,max_id TEXT,PRIMARY KEY(key,path));
+            CREATE INDEX IF NOT EXISTS files_by_id ON files(key,id);
+            CREATE INDEX IF NOT EXISTS files_by_inode ON file_state(key,inode);
             CREATE TABLE IF NOT EXISTS holds(
             key TEXT NOT NULL,path TEXT NOT NULL,pending INTEGER NOT NULL,
             signature TEXT NOT NULL,PRIMARY KEY(key,path));",
@@ -353,10 +402,17 @@ impl Journal {
     }
     fn read(&self, paths: Option<&BTreeSet<&String>>) -> Result<BTreeMap<String, Base>> {
         self.select(
-            "SELECT path,id,version,digest,dir FROM files WHERE key=?1",
+            "SELECT path,id,version,digest,dir,inode,sync_id,max_id FROM files
+                LEFT JOIN file_state USING (key,path,id,version) WHERE key=?1",
             paths,
             |r| {
+                let number = |idx: usize| -> rusqlite::Result<Option<u64>> {
+                    Ok(r.get::<_, Option<String>>(idx)?
+                        .and_then(|s| s.parse().ok()))
+                };
                 Ok(Base {
+                    inode: number(5)?,
+                    native: number(6)?.zip(number(7)?),
                     id: r.get(1)?,
                     version: r.get(2)?,
                     hash: r.get(3)?,
@@ -418,6 +474,18 @@ impl Journal {
             params![key, path, base.id, base.version, base.hash, base.dir],
         ))?;
         sql(db.execute(
+            "INSERT OR REPLACE INTO file_state VALUES (?,?,?,?,?,?,?)",
+            params![
+                key,
+                path,
+                base.id,
+                base.version,
+                base.inode.map(|v| v.to_string()),
+                base.native.map(|v| v.0.to_string()),
+                base.native.map(|v| v.1.to_string())
+            ],
+        ))?;
+        sql(db.execute(
             "DELETE FROM holds WHERE key=? AND path=?",
             params![key, path],
         ))?;
@@ -461,7 +529,7 @@ fn same_bytes(
     n: &Node,
     file: &Local,
 ) -> Result<bool> {
-    let Local::File { size, hash } = file else {
+    let Local::File { size, hash, .. } = file else {
         return Ok(false);
     };
     if *size != n.size as u64 {
@@ -589,7 +657,9 @@ impl Plan {
                     } else if base.is_none() && hold.is_some() {
                         Some((Conflict, "上次目录类型冲突，请核对后使用新的配对目录"))
                     } else {
-                        if base.is_none_or(|b| b.hash.is_empty()) || hold.is_some() {
+                        if base.is_none_or(|b| b.hash.is_empty() || b.inode.is_none())
+                            || hold.is_some()
+                        {
                             settled = Some(bound);
                         }
                         None
@@ -625,6 +695,7 @@ impl Plan {
                         }
                         Some(b) if b.id == n.id && b.version == n.version => {
                             if *hash == b.hash {
+                                matched = b.inode != file.inode() || b.native != n.native;
                                 None
                             } else {
                                 Some((Upload, "仅本地内容有变化"))
@@ -650,7 +721,7 @@ impl Plan {
                         }
                     };
                     if matched {
-                        settled = Some(Base::new(n, hash));
+                        settled = Some(Base::new(n, hash, file.inode()));
                     }
                     choice
                 }
@@ -741,14 +812,17 @@ impl Plan {
             Upload => {
                 let file = here.ok_or(CHANGED)?;
                 let tmp = self.tree.snapshot(rel, file, work)?;
-                if let Some(n) = there {
+                let basis = if let Some(n) = there {
                     let prev = self.previous.get(rel).ok_or(CHANGED)?;
-                    self.tree.backup_remote(rel, &prev.hash, remote, &path, n)?;
-                }
+                    let old = self.tree.backup_remote(rel, &prev.hash, remote, &path, n)?;
+                    prev.basis(old)
+                } else {
+                    None
+                };
                 if let Some(j) = &self.journal {
                     j.intent(rel, file.hash().ok_or(CHANGED)?)?;
                 }
-                let n = remote.put(&path, there, tmp.path(), self.parent_id(rel)?)?;
+                let n = remote.put(&path, there, tmp.path(), self.parent_id(rel)?, basis)?;
                 if n.dir
                     || n.name != rel.rsplit('/').next().unwrap()
                     || n.id.is_empty()
@@ -758,12 +832,14 @@ impl Plan {
                 {
                     return Err("远端写入结果未确认，已停止。请刷新后核对。".into());
                 }
-                Base::new(&n, file.hash().ok_or(CHANGED)?)
+                Base::new(&n, file.hash().ok_or(CHANGED)?, file.inode())
             }
             Download => {
                 let n = there.ok_or(CHANGED)?;
-                let got = self.tree.receive(rel, here, remote, &path, n)?;
-                Base::new(n, &got)
+                let (got, ino) =
+                    self.tree
+                        .receive(rel, here, remote, &path, n, self.previous.get(rel))?;
+                Base::new(n, &got, Some(ino))
             }
             MkdirLocal => {
                 self.tree.mkdir(rel)?;
@@ -803,6 +879,7 @@ impl Plan {
         if let Some(j) = &mut self.journal {
             j.bind(&self.pair, &self.settled, &self.conflicts)?;
         }
+        let before = remote.delta_stats();
         let (mut uploaded, mut downloaded, mut conflicts) = (0, 0, 0);
         let mut issues = vec![];
         for item in std::mem::take(&mut self.items) {
@@ -826,8 +903,12 @@ impl Plan {
                 downloaded += 1;
             }
         }
+        let after = remote.delta_stats();
         Ok(
-            json!({"uploaded":uploaded,"downloaded":downloaded,"conflicts":conflicts,"issues":issues,"auto":auto}),
+            json!({"uploaded":uploaded,"downloaded":downloaded,"conflicts":conflicts,"issues":issues,"auto":auto,
+            "deltaUploads":after.uploads.saturating_sub(before.uploads),
+            "deltaDownloads":after.downloads.saturating_sub(before.downloads),
+            "savedBytes":after.saved.saturating_sub(before.saved)}),
         )
     }
 }

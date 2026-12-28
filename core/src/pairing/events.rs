@@ -255,7 +255,14 @@ mod tests {
         fn get(&self, _: &str, _: &Node, _: &Path) -> Result<String> {
             unreachable!()
         }
-        fn put(&self, _: &str, _: Option<&Node>, _: &Path, _: Option<&str>) -> Result<Node> {
+        fn put(
+            &self,
+            _: &str,
+            _: Option<&Node>,
+            _: &Path,
+            _: Option<&str>,
+            _: Option<sproto::actions::transfer::DownloadBasis>,
+        ) -> Result<Node> {
             unreachable!()
         }
         fn mkdir(&self, _: &str, _: Option<&str>) -> Result<Node> {

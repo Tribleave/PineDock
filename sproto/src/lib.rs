@@ -7,6 +7,7 @@ pub(crate) mod pstream;
 pub mod actions;
 pub(crate) mod channel;
 pub mod client;
+mod delta;
 pub(crate) mod error;
 pub(crate) mod frame;
 pub(crate) mod pool;

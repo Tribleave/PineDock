@@ -7,7 +7,7 @@ use crate::{
     actions::{
         list::{FileType, NodeInfo},
         native::{NativeVersion, validate_path},
-        transfer::{ContentVersion, VerifiedContent},
+        transfer::{ContentVersion, DownloadBasis, Layout, VerifiedContent},
     },
 };
 use sha2::{Digest, Sha256};
@@ -98,12 +98,35 @@ impl Snapshots {
 
 type RefreshGates = HashMap<(u64, String), Weak<Gate<()>>>;
 
+/// Verified payload savings, scoped to a single login and view. These
+/// figures exclude metadata, backups, and any failed or unconfirmed writes.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaStats {
+    pub downloads: u64,
+    pub uploads: u64,
+    pub saved: u64,
+}
+
+#[derive(Default)]
+struct Capability {
+    layout: Option<Layout>,
+    disabled: bool,
+    stats: DeltaStats,
+}
+
+pub struct DownloadTarget<'a> {
+    pub id: &'a str,
+    pub revision: &'a str,
+    pub size: u64,
+}
+
 /// One client's session and directory metadata. No rows are shared between
 /// logins. Only readers of the same directory share a refresh gate. No cache
 /// lock crosses network I/O, and independent directories do not wait on it.
 pub struct ReadSession {
     client: Client,
     snapshots: Mutex<Snapshots>,
+    delta: Mutex<HashMap<u64, Capability>>,
     refresh: Mutex<RefreshGates>,
 }
 
@@ -112,7 +135,43 @@ impl ReadSession {
         Self {
             client,
             snapshots: Mutex::default(),
+            delta: Mutex::default(),
             refresh: Mutex::default(),
+        }
+    }
+
+    pub fn delta_stats(&self, view: u64) -> DeltaStats {
+        self.delta
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&view).map(|c| c.stats))
+            .unwrap_or_default()
+    }
+
+    fn layout(&self, view: u64) -> Option<Layout> {
+        self.delta
+            .lock()
+            .ok()?
+            .get(&view)
+            .filter(|c| !c.disabled)?
+            .layout
+    }
+
+    fn observe(&self, view: u64, content: &VerifiedContent) {
+        if let Some(layout) = content.patch
+            && let Ok(mut map) = self.delta.lock()
+        {
+            let c = map.entry(view).or_default();
+            // No guessing between inconsistent size conventions.
+            if c.layout.is_some_and(|old| old != layout) {
+                c.disabled = true;
+            }
+            c.layout = Some(layout);
+            c.stats.downloads += 1;
+            c.stats.saved = c
+                .stats
+                .saved
+                .saturating_add(content.remote.size.saturating_sub(content.wire_size));
         }
     }
 
@@ -173,6 +232,25 @@ impl ReadSession {
         size: u64,
         dest: &Path,
     ) -> Result<VerifiedContent> {
+        self.download_version_at(
+            view,
+            path,
+            DownloadTarget { id, revision, size },
+            dest,
+            None,
+        )
+        .await
+    }
+
+    pub async fn download_version_at(
+        &self,
+        view: u64,
+        path: &str,
+        target: DownloadTarget<'_>,
+        dest: &Path,
+        basis: Option<DownloadBasis>,
+    ) -> Result<VerifiedContent> {
+        let DownloadTarget { id, revision, size } = target;
         validate_path(path)?;
         let (parent, name) = path.rsplit_once('/').ok_or(Error::StaleFile)?;
         if name.is_empty() {
@@ -204,8 +282,13 @@ impl ReadSession {
             size: node.file_size,
             hash: node.hash,
         };
-        let result = self.client.download_checked(&expect, dest).await;
-        if result.is_err() {
+        let result = match basis {
+            Some(base) => self.client.download_update(&expect, dest, base).await,
+            None => self.client.download_checked(&expect, dest).await,
+        };
+        if let Ok(verified) = &result {
+            self.observe(view, verified);
+        } else {
             // The next read must refresh. Never replay a failed download.
             self.cache()?.invalidate(view, parent);
         }

@@ -5,6 +5,7 @@
 use super::{ContentVersion, FileType, NativeVersion, NodeInfo, ReadSession, validate_path};
 use crate::{
     Client, Error, Result,
+    actions::transfer::{DownloadBasis, Layout},
     actions::{
         list::ShareInfo,
         native::{EventBatch, EventCursor, EventKind, PersonalRoot, Watch},
@@ -178,21 +179,65 @@ impl Snapshot {
             sha256: sha256.finalize().into(),
         })
     }
-    async fn matches(&self, client: &Client, remote: &ContentVersion) -> Result<bool> {
-        // MD4 is the wire checksum. Do not use it alone as proof of equality.
+    async fn matches(
+        &self,
+        session: &ReadSession,
+        view: u64,
+        remote: &ContentVersion,
+        basis: Option<DownloadBasis>,
+    ) -> Result<bool> {
         if self.size != remote.size || self.hash != remote.hash {
             return Ok(false);
         }
         let tmp = tempfile::tempdir()?;
-        let verified = client
-            .download_checked(remote, &tmp.path().join("verify"))
-            .await?;
-        Ok(verified.sha256
-            == self
+        let path = tmp.path().join("verify");
+        let verified = match basis {
+            Some(base) => session.client.download_update(remote, &path, base).await?,
+            None => session.client.download_checked(remote, &path).await?,
+        };
+        // Wire checksums are insufficient. Verify the complete readback
+        // against the original immutable local snapshot, even for a patch.
+        if verified.sha256
+            != self
                 .sha256
                 .iter()
                 .map(|b| format!("{b:02x}"))
-                .collect::<String>())
+                .collect::<String>()
+        {
+            return Ok(false);
+        }
+        session.observe(view, &verified);
+        Ok(true)
+    }
+}
+
+struct Patch {
+    wire: Snapshot,
+    layout: Layout,
+    base_size: u64,
+}
+
+async fn prepare_patch(
+    snapshot: &mut Snapshot,
+    base: &DownloadBasis,
+    layout: Layout,
+) -> Result<Option<Patch>> {
+    let old = base.file.try_clone()?;
+    let base_size = old.metadata()?.len();
+    let stage = snapshot.file.try_clone().await?.into_std().await;
+    let (size, hash) = (snapshot.size, snapshot.sha256);
+    let candidate =
+        tokio::task::spawn_blocking(move || crate::delta::prepare(old, stage, size, hash))
+            .await
+            .map_err(|_| Error::WriteRefused)??;
+    snapshot.file.rewind().await?;
+    match candidate {
+        None => Ok(None),
+        Some(file) => Ok(Some(Patch {
+            wire: Snapshot::prepare(file).await?,
+            layout,
+            base_size,
+        })),
     }
 }
 
@@ -267,6 +312,7 @@ fn upload_request(
     name: &str,
     base: Option<&NodeInfo>,
     body: Option<&Snapshot>,
+    patch: Option<&Patch>,
 ) -> Result<PObject> {
     // Drive's overwrite_client policy chooses the NAS side on conflict.
     // Zero/zero means conditional creation, never an unconditional update.
@@ -283,13 +329,29 @@ fn upload_request(
         "is_dir"=>body.is_none(),"file_type"=>if body.is_some(){"file"}else{"dir"}
     };
     if let Some(snapshot) = body {
-        fields.as_map_mut().ok_or(Error::WriteRefused)?.insert(
-            "file".into(),
+        let file = if let Some(p) = patch {
+            if base.is_none() || p.wire.size >= snapshot.size {
+                return Err(Error::WriteRefused);
+            }
+            let size = match p.layout {
+                Layout::ContentSize => snapshot.size,
+                Layout::PayloadSize => p.wire.size,
+            };
+            pmap! {
+                "data"=>PObject::Binary{length:p.wire.size}, "size"=>size,
+                "base_size"=>p.base_size, "real_size"=>snapshot.size,
+                "hash"=>snapshot.hash.as_str(), "refer"=>false,"is_delta"=>true
+            }
+        } else {
             pmap! {
                 "data"=>PObject::Binary{length:snapshot.size},"size"=>snapshot.size,
                 "hash"=>snapshot.hash.as_str(),"refer"=>false,"is_delta"=>false
-            },
-        );
+            }
+        };
+        fields
+            .as_map_mut()
+            .ok_or(Error::WriteRefused)?
+            .insert("file".into(), file);
     }
     Ok(client.build_request("upload", fields))
 }
@@ -347,8 +409,26 @@ impl ReadSession {
         staged: File,
         parent: Option<&str>,
     ) -> Result<NodeInfo> {
+        self.upload_version_at(root, path, expected, staged, parent, None)
+            .await
+    }
+
+    /// The optional basis comes from a verified backup of this very version.
+    /// New files, small changes to unrelated data and unrecognised peers use
+    /// the full snapshot. A failed send never falls through to another upload.
+    pub async fn upload_version_at(
+        &self,
+        root: &WriteRoot,
+        path: &str,
+        expected: Option<(&str, &str)>,
+        staged: File,
+        parent: Option<&str>,
+        basis: Option<DownloadBasis>,
+    ) -> Result<NodeInfo> {
         let body = Snapshot::prepare(staged).await?;
-        self.commit(root, path, expected, Some(body), parent).await
+        let basis = basis.filter(|_| expected.is_some() && body.size >= crate::delta::MIN_SIZE);
+        self.commit(root, path, expected, Some(body), parent, basis)
+            .await
     }
     pub async fn mkdir_at(
         &self,
@@ -356,7 +436,7 @@ impl ReadSession {
         path: &str,
         parent: Option<&str>,
     ) -> Result<NodeInfo> {
-        self.commit(root, path, None, None, parent).await
+        self.commit(root, path, None, None, parent, None).await
     }
 
     async fn commit(
@@ -366,9 +446,26 @@ impl ReadSession {
         expected: Option<(&str, &str)>,
         mut body: Option<Snapshot>,
         reviewed_parent: Option<&str>,
+        basis: Option<DownloadBasis>,
     ) -> Result<NodeInfo> {
         let (parent, name) = split(path)?;
         let view = root.view;
+        let mut patch = match (body.as_mut(), basis.as_ref(), self.layout(view)) {
+            (Some(snapshot), Some(base), Some(layout)) => {
+                let check = Snapshot::prepare(base.file.try_clone()?).await?;
+                if check
+                    .sha256
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+                    != base.sha256
+                {
+                    return Err(Error::StaleFile);
+                }
+                prepare_patch(snapshot, base, layout).await?
+            }
+            _ => None,
+        };
         let _gate = self.gate(view, parent)?.lock_owned().await;
         self.cache()?.invalidate(view, parent);
         if parent != "/" && reviewed_parent.is_none() {
@@ -393,17 +490,28 @@ impl ReadSession {
                     && self.revision(view, n) == version => {}
             _ => return Err(Error::StaleFile),
         }
+        if let Some(base) = &basis
+            && current.as_ref().is_none_or(|n| {
+                n.file_id != base.file_id
+                    || n.sync_id != base.version.sync_id
+                    || n.max_id != base.version.max_id
+                    || base.file.metadata().map(|m| m.len()).ok() != Some(n.file_size)
+            })
+        {
+            return Err(Error::StaleFile);
+        }
         let request = upload_request(
             &self.client,
             &parent_id,
             name,
             current.as_ref(),
             body.as_ref(),
+            patch.as_ref(),
         )?;
         let mut guard = self.client.pool.acquire_transfer().await?;
         let channel = guard.channel();
         let reply = async {
-            if let Some(snapshot) = body.as_mut() {
+            if let Some(snapshot) = patch.as_mut().map(|p| &mut p.wire).or(body.as_mut()) {
                 tokio::time::timeout(
                     Duration::from_secs(1800),
                     channel.send_binary(&request, &mut snapshot.file, &snapshot.sha256),
@@ -457,13 +565,15 @@ impl ReadSession {
                 if n.file_type != FileType::File
                     || !staged
                         .matches(
-                            &self.client,
+                            self,
+                            view,
                             &ContentVersion {
                                 file_id: n.file_id.clone(),
                                 version: accepted.version,
                                 size: n.file_size,
                                 hash: n.hash.clone(),
                             },
+                            basis,
                         )
                         .await?
                 {
@@ -471,6 +581,15 @@ impl ReadSession {
                 }
             } else if n.file_type != FileType::Dir || accepted.dir_node != Some(n.node_id) {
                 return Err(Error::WriteUnconfirmed);
+            }
+            if let Some(p) = patch
+                && let Ok(mut map) = self.delta.lock()
+            {
+                let stats = &mut map.entry(view).or_default().stats;
+                stats.uploads += 1;
+                stats.saved = stats
+                    .saved
+                    .saturating_add(n.file_size.saturating_sub(p.wire.size));
             }
             Ok(n)
         }

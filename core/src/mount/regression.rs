@@ -120,6 +120,7 @@ fn seed(app: &App, path: &str, count: usize) {
     let scope = engine.scope();
     let nodes = (0..count)
         .map(|i| Node {
+            native: None,
             name: format!("item{i}"),
             id: format!("{path}-{i}"),
             size: 42,

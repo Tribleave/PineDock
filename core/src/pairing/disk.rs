@@ -15,11 +15,22 @@ use std::{
 #[derive(Clone, Eq, PartialEq, Serialize, Debug)]
 pub(super) enum Local {
     Directory(u64),
-    File { hash: String, size: u64 },
+    File {
+        hash: String,
+        size: u64,
+        ino: u64,
+        links: u64,
+    },
     Skip,
 }
 
 impl Local {
+    pub fn inode(&self) -> Option<u64> {
+        match self {
+            Self::Directory(ino) | Self::File { ino, links: 1, .. } => Some(*ino),
+            _ => None,
+        }
+    }
     pub fn hash(&self) -> Option<&str> {
         match self {
             Self::File { hash, .. } => Some(hash),
@@ -74,6 +85,8 @@ pub(super) fn digest(path: &Path, mut copy: Option<&mut File>) -> Result<Local> 
     }
     Ok(Local::File {
         hash: format!("{:x}", hash.finalize()),
+        ino: meta.ino(),
+        links: meta.nlink(),
         size,
     })
 }
@@ -410,14 +423,16 @@ impl Tree {
         remote: &impl Remote,
         path: &str,
         node: &Node,
-    ) -> Result<()> {
+    ) -> Result<File> {
         let (parent, dest) = self.history(rel)?;
         let got = remote.get(path, node, &dest)?;
         if got != base || digest(&dest, None)?.hash() != Some(base) {
             return Err("远端原件与上次同步不符，已取消上传。".into());
         }
-        local(File::open(&dest).and_then(|f| f.sync_all()))?;
-        local(parent.sync_all())
+        let backup = local(no_links().open(&dest))?;
+        local(backup.sync_all())?;
+        local(parent.sync_all())?;
+        Ok(backup)
     }
 
     pub fn receive(
@@ -427,7 +442,8 @@ impl Tree {
         remote: &impl Remote,
         path: &str,
         node: &Node,
-    ) -> Result<String> {
+        previous: Option<&Base>,
+    ) -> Result<(String, u64)> {
         let (parent, target) = self.target(rel)?;
         let tmp = local(
             tempfile::Builder::new()
@@ -435,15 +451,20 @@ impl Tree {
                 .tempdir_in(fd(&parent)),
         )?;
         let staged = tmp.path().join("file");
-        let got = remote.get(path, node, &staged)?;
-        if digest(&staged, None)?
-            != (Local::File {
-                hash: got.clone(),
-                size: node.size as u64,
-            })
-        {
+        let basis = match (expected, previous) {
+            (Some(old), Some(base))
+                if old.hash() == Some(&base.hash) && node.id == base.id && node.size >= 1 << 20 =>
+            {
+                base.basis(local(no_links().open(&target))?)
+            }
+            _ => None,
+        };
+        let got = remote.get_update(path, node, &staged, basis)?;
+        let received = digest(&staged, None)?;
+        if !matches!(&received,Local::File{hash,size,..} if *hash==got && *size==node.size as u64) {
             return Err("下载校验失败，未更改本地文件。".into());
         }
+        let ino = received.inode().ok_or(CHANGED)?;
         let file = local(no_links().open(&staged))?;
         if let Some(old) = expected {
             let (prevdir, prev) = self.history(rel)?;
@@ -469,7 +490,7 @@ impl Tree {
             local(fs::hard_link(&staged, &target))?;
         }
         local(parent.sync_all())?;
-        Ok(got)
+        Ok((got, ino))
     }
 }
 

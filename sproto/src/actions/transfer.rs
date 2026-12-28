@@ -1,4 +1,4 @@
-//! Whole-file native transfers. MD4 is the protocol's content checksum, not an
+//! Native transfers with an optional identity-bound delta basis. MD4 is the protocol's content checksum, not an
 //! authentication primitive; TLS authenticates the server. SHA-256 identifies
 //! the immutable local blob. No caller may publish before all checks complete.
 use super::native::NativeVersion;
@@ -6,6 +6,8 @@ use crate::{Client, Error, Result, frame, pstream::PObject};
 use md4::{Digest, Md4};
 use sha2::Sha256;
 use std::{
+    fs::File,
+    io::{Read, Seek, Write},
     path::Path,
     pin::Pin,
     task::{Context, Poll},
@@ -24,6 +26,56 @@ pub struct ContentVersion {
 pub struct VerifiedContent {
     pub remote: ContentVersion,
     pub sha256: String,
+    pub wire_size: u64,
+    pub(crate) patch: Option<Layout>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Layout {
+    PayloadSize,
+    ContentSize,
+}
+
+/// The last common version. The supplied file is opened by the caller below
+/// the paired directory, with symlinks excluded. Never trust a path or mtime.
+pub struct DownloadBasis {
+    pub file: File,
+    pub file_id: String,
+    pub version: NativeVersion,
+    pub sha256: String,
+}
+
+impl DownloadBasis {
+    fn valid_for(&self, target: &ContentVersion) -> bool {
+        target.size >= crate::delta::MIN_SIZE
+            && self.file_id == target.file_id
+            && self.version.sync_id > 0
+            && self.version.max_id > 0
+            && self.version.sync_id < target.version.sync_id
+            && self.version.max_id <= target.version.max_id
+    }
+
+    fn check(mut self) -> Result<Self> {
+        let metadata = self.file.metadata()?;
+        if !metadata.is_file() {
+            return Err(Error::StaleFile);
+        }
+        self.file.rewind()?;
+        let mut digest = Sha256::new();
+        let count = std::io::copy(&mut self.file, &mut digest)?;
+        if count != metadata.len() || format!("{:x}", digest.finalize()) != self.sha256 {
+            return Err(Error::StaleFile);
+        }
+        Ok(self)
+    }
+}
+
+fn flag(f: &PObject, name: &str) -> Result<bool> {
+    match f.get(name) {
+        None | Some(PObject::Integer(0)) => Ok(false),
+        Some(PObject::Integer(1)) => Ok(true),
+        _ => Err(Error::Decode("invalid transfer flag".into())),
+    }
 }
 
 struct HashingWriter<W> {
@@ -119,9 +171,7 @@ fn check_content(
             "download identity, version, size or checksum changed".into(),
         ));
     }
-    if f.get("is_delta").and_then(PObject::as_int).unwrap_or(0) != 0
-        || f.get("refer").and_then(PObject::as_int).unwrap_or(0) != 0
-    {
+    if flag(f, "is_delta")? || flag(f, "refer")? || flag(f, "refer_local")? {
         return Err(Error::Decode("delta/refer is not a complete file".into()));
     }
     Ok(got)
@@ -139,27 +189,142 @@ fn download_reply_error(error: Error) -> Error {
     }
 }
 
+/// Validate the reply before decoding or considering a format fallback.
+/// An unknown format can be fetched whole. A mismatched ID, revision, hash,
+/// length or corrupt command cannot silently turn into a retry.
+fn patch_layout(
+    response: &PObject,
+    expected: &ContentVersion,
+    wire_md4: &str,
+    wire_size: u64,
+    base_size: u64,
+) -> Result<Option<Layout>> {
+    let got = receipt(response)?;
+    let f = response.get("file").ok_or(Error::StaleFile)?;
+    if got.file_id != expected.file_id
+        || got.version != expected.version
+        || got.hash != expected.hash
+    {
+        return Err(Error::StaleFile);
+    }
+    match f.get("data") {
+        Some(PObject::Binary { length }) if *length == wire_size => {}
+        Some(PObject::BinaryEx { length, send_hash })
+            if *length == wire_size && send_hash == wire_md4 => {}
+        _ => return Err(Error::Decode("invalid patch payload".into())),
+    }
+    if flag(f, "refer")? || flag(f, "refer_local")? || wire_size == 0 {
+        return Err(Error::Decode("invalid patch flags".into()));
+    }
+    if f.get("base_size").is_none() || f.get("real_size").is_none() {
+        return Ok(None);
+    }
+    if number(f, "base_size")? != base_size || number(f, "real_size")? != expected.size {
+        return Err(Error::StaleFile);
+    }
+    if wire_size == expected.size {
+        return Ok(None);
+    }
+    if got.size == wire_size {
+        Ok(Some(Layout::PayloadSize))
+    } else if got.size == expected.size {
+        Ok(Some(Layout::ContentSize))
+    } else {
+        Err(Error::Decode("invalid patch size".into()))
+    }
+}
+
+fn reconstruct(
+    mut base: DownloadBasis,
+    patch: tempfile::NamedTempFile,
+    expected: &ContentVersion,
+    dest: &Path,
+) -> Result<Option<String>> {
+    let mut wire = patch.reopen()?;
+    let mut magic = [0; 4];
+    wire.read_exact(&mut magic)?;
+    if magic != crate::delta::MAGIC {
+        return Ok(None);
+    }
+    wire.rewind()?;
+    let parent = patch.path().parent().ok_or(Error::StaleFile)?;
+    let mut new = tempfile::NamedTempFile::new_in(parent)?;
+    let mut md4 = Md4::new();
+    let mut sha256 = Sha256::new();
+    {
+        let mut writer = std::io::BufWriter::with_capacity(65536, new.as_file_mut());
+        // Compute digests over exactly the bytes written to the private file.
+        struct DigestWriter<'a, W>(&'a mut W, &'a mut Md4, &'a mut Sha256);
+        impl<W: Write> Write for DigestWriter<'_, W> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let n = self.0.write(bytes)?;
+                self.1.update(&bytes[..n]);
+                self.2.update(&bytes[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.0.flush()
+            }
+        }
+        crate::delta::apply(
+            &mut base.file,
+            wire,
+            DigestWriter(&mut writer, &mut md4, &mut sha256),
+            expected.size,
+        )?;
+        writer.flush()?;
+    }
+    if format!("{:x}", md4.finalize()) != expected.hash {
+        return Err(Error::Decode("reconstructed checksum mismatch".into()));
+    }
+    new.as_file().sync_all()?;
+    new.persist_noclobber(dest).map_err(|e| e.error)?;
+    File::open(parent)?.sync_all()?;
+    Ok(Some(format!("{:x}", sha256.finalize())))
+}
+
+fn worker_error(_: tokio::task::JoinError) -> Error {
+    Error::Decode("local delta worker failed".into())
+}
+
 impl Client {
-    /// Download latest bytes, accept only the exact identity/version observed in
-    /// metadata. `sync_id=0` requests contents; nonzero is NOT a version selector.
-    /// Old destination survives interruption, stale response, bad hash or full disk.
+    /// Only the exact identity/version observed in the listing may be published.
     pub async fn download_checked(
         &self,
         expected: &ContentVersion,
         dest: &Path,
     ) -> Result<VerifiedContent> {
-        self.download_internal(expected, dest, false, false, None)
-            .await
+        self.download_internal(expected, dest, None)
+            .await?
+            .ok_or_else(|| Error::Decode("unexpected patch for full download".into()))
+    }
+
+    pub(crate) async fn download_update(
+        &self,
+        expected: &ContentVersion,
+        dest: &Path,
+        basis: DownloadBasis,
+    ) -> Result<VerifiedContent> {
+        if basis.valid_for(expected) {
+            let checked = tokio::task::spawn_blocking(move || basis.check())
+                .await
+                .map_err(worker_error)??;
+            if let Some(content) = self
+                .download_internal(expected, dest, Some(checked))
+                .await?
+            {
+                return Ok(content);
+            }
+        }
+        self.download_checked(expected, dest).await
     }
 
     async fn download_internal(
         &self,
         expected: &ContentVersion,
         dest: &Path,
-        file_flag: bool,
-        force_current: bool,
-        watch: Option<&super::native::Watch>,
-    ) -> Result<VerifiedContent> {
+        basis: Option<DownloadBasis>,
+    ) -> Result<Option<VerifiedContent>> {
         if expected.file_id.is_empty() || !expected.file_id.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Error::InvalidConfig(
                 "native file identity must be decimal".into(),
@@ -181,33 +346,19 @@ impl Client {
             md4: Md4::new(),
             sha256: Sha256::new(),
             count: 0,
-            limit: expected.size,
+            limit: if basis.is_some() {
+                expected.size.saturating_add(expected.size / 8)
+            } else {
+                expected.size
+            },
         };
-        // Official PrepareDownloadRequest at 0xc4b03 carries the event's
-        // target_sync_id separately from the locally available sync_id/max_id.
-        let file = if file_flag {
-            PObject::from(true)
-        } else {
-            pmap! {"offset"=>0u64}
-        };
-        let mut fields = pmap! {"path"=>format!("id:{}",expected.file_id),
-        "sync_id"=>0u64,"max_id"=>0u64,"target_sync_id"=>if force_current {0u64}else{expected.version.sync_id},"file"=>file};
-        if file_flag {
-            fields
-                .as_map_mut()
-                .unwrap()
-                .insert("force_current_version".into(), PObject::from(force_current));
-        }
-        if let Some(watch) = watch {
-            let map = fields.as_map_mut().unwrap();
-            map.insert("root_node_id".into(), PObject::from(watch.node_id));
-            map.insert("root_node_path".into(), PObject::from(watch.path.as_str()));
-            // Ordinary ID-based official requests remove view_id but retain root identity.
-            map.insert(
-                "server_id".into(),
-                pmap! {"restore_id"=>self.restore_identity()},
-            );
-        }
+        // The local version and the requested remote revision are distinct.
+        let (sync, max) = basis
+            .as_ref()
+            .map_or((0, 0), |b| (b.version.sync_id, b.version.max_id));
+        let fields = pmap! {"path"=>format!("id:{}",expected.file_id),
+        "sync_id"=>sync, "max_id"=>max, "target_sync_id"=>expected.version.sync_id,
+        "file"=>pmap!{"offset"=>0u64}};
         let request = self.build_request("download", fields);
         let mut guard = self.pool.acquire_transfer().await?;
         let response = crate::flow::idle_timeout(Duration::from_secs(1800), async {
@@ -220,10 +371,40 @@ impl Client {
         })
         .await
         .map_err(|_| Error::Timeout("download"))?;
-        let response = response?;
+        let response = guard.poison_on_err(response)?;
         crate::flow::phase(crate::flow::Phase::Verifying);
         let checksum = format!("{:x}", sink.md4.finalize());
         let sha256 = format!("{:x}", sink.sha256.finalize());
+        if let Some(basis) = basis
+            && let Some(file) = response.get("file")
+            && flag(file, "is_delta")?
+        {
+            let layout = guard.poison_on_err(patch_layout(
+                &response,
+                expected,
+                &checksum,
+                sink.count,
+                basis.file.metadata()?.len(),
+            ))?;
+            drop(guard);
+            let Some(layout) = layout else {
+                return Ok(None);
+            };
+            sink.inner.sync_all().await?;
+            drop(sink.inner);
+            let target = expected.clone();
+            let path = dest.to_owned();
+            let result =
+                tokio::task::spawn_blocking(move || reconstruct(basis, tmp, &target, &path))
+                    .await
+                    .map_err(worker_error)??;
+            return Ok(result.map(|sha256| VerifiedContent {
+                remote: expected.clone(),
+                sha256,
+                wire_size: sink.count,
+                patch: Some(layout),
+            }));
+        }
         let remote =
             guard.poison_on_err(check_content(&response, expected, &checksum, sink.count))?;
         // The protocol exchange is complete; fsync/persist below can take a long
@@ -234,7 +415,12 @@ impl Client {
         tmp.persist_noclobber(dest).map_err(|e| e.error)?;
         #[cfg(unix)]
         std::fs::File::open(parent)?.sync_all()?;
-        Ok(VerifiedContent { remote, sha256 })
+        Ok(Some(VerifiedContent {
+            remote,
+            sha256,
+            wire_size: sink.count,
+            patch: None,
+        }))
     }
 }
 

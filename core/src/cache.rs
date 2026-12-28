@@ -45,6 +45,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<Entry> {
         path,
         rev: r.get("rev")?,
         node: Node {
+            native: None,
             id: r.get("id")?,
             name,
             dir: r.get("dir")?,

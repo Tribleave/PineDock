@@ -6,8 +6,9 @@ use sha2::{Digest, Sha256};
 use sproto::{
     Client, Error, TlsMode,
     actions::list::{FileType, NodeInfo},
+    actions::transfer::DownloadBasis,
     client::{Config, Credentials, MaxChannels, Port},
-    read_session::{ReadSession, WriteRoot},
+    read_session::{DeltaStats, DownloadTarget, ReadSession, WriteRoot},
 };
 use std::{
     collections::HashMap,
@@ -40,6 +41,8 @@ pub(crate) struct Node {
     pub size: i64,
     pub mtime: i64,
     pub version: String,
+    #[serde(skip)]
+    pub native: Option<(u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -92,6 +95,7 @@ impl Drive {
     fn node(&self, view: u64, n: NodeInfo) -> Result<Node> {
         Ok(Node {
             version: self.session.revision(view, &n),
+            native: Some((n.sync_id, n.max_id)),
             id: n.file_id,
             name: n.name,
             dir: n.file_type == FileType::Dir,
@@ -215,6 +219,7 @@ fn demo_listing(path: &str) -> Result<Vec<Node>> {
             .trim_start_matches('/')
             .to_string();
         nodes.push(Node {
+            native: None,
             version: if dir {
                 id.clone()
             } else {
@@ -278,6 +283,13 @@ impl Source {
             })
     }
 
+    pub fn delta_stats(&self, space: &str) -> DeltaStats {
+        match (self, space.parse()) {
+            (Self::Drive(d), Ok(view)) => d.session.delta_stats(view),
+            _ => DeltaStats::default(),
+        }
+    }
+
     pub fn upload(
         &self,
         space: &str,
@@ -285,6 +297,7 @@ impl Source {
         expected: Option<&Node>,
         staged: &Path,
         parent: Option<&str>,
+        basis: Option<DownloadBasis>,
     ) -> Result<Node> {
         check_path(path)?;
         let (d, root) = self.write_target(space)?;
@@ -304,7 +317,10 @@ impl Source {
         }
         let n = d
             .runtime
-            .block_on(d.session.upload_at(root, path, base, file, parent))
+            .block_on(
+                d.session
+                    .upload_version_at(root, path, base, file, parent, basis),
+            )
             .map_err(safe)?;
         d.node(view, n)
     }
@@ -339,6 +355,17 @@ impl Source {
     // Return the digest computed during transfer. The cache stores it alongside
     // the immutable object so subsequent reads can detect local corruption.
     pub fn download(&self, space: &str, path: &str, node: &Node, dest: &Path) -> Result<String> {
+        self.download_update(space, path, node, dest, None)
+    }
+
+    pub fn download_update(
+        &self,
+        space: &str,
+        path: &str,
+        node: &Node,
+        dest: &Path,
+        basis: Option<DownloadBasis>,
+    ) -> Result<String> {
         check_path(path)?;
         match self {
             Self::Offline => Err("离线期间只能读取已经缓存的文件。".into()),
@@ -361,13 +388,16 @@ impl Source {
                 let size = node.size.try_into().map_err(|_| STALE)?;
                 let content = d
                     .runtime
-                    .block_on(d.session.download_checked_at(
+                    .block_on(d.session.download_version_at(
                         view,
                         path,
-                        &node.id,
-                        &node.version,
-                        size,
+                        DownloadTarget {
+                            id: &node.id,
+                            revision: &node.version,
+                            size,
+                        },
                         dest,
+                        basis,
                     ))
                     .map_err(safe)?;
                 Ok(content.sha256)
@@ -387,7 +417,7 @@ mod tests {
             assert!(source.mkdir("home", "/new", None).is_err());
             assert!(
                 source
-                    .upload("home", "/new", None, Path::new("unused"), None)
+                    .upload("home", "/new", None, Path::new("unused"), None, None)
                     .is_err()
             );
         }

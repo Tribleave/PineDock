@@ -382,6 +382,7 @@ fn four_refreshes_of_a_large_folder_keep_the_same_single_download() {
         .collect();
     for n in 0..2784 {
         nodes.push(source::Node {
+            native: None,
             id: format!("item-{n}"),
             name: format!("{n:04}.cpp"),
             size: 200,
