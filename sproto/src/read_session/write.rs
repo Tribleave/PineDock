@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 use std::{fs::File, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+mod rename;
+pub use rename::RenameTarget;
+
 /// Capability observed during login. The root must still match before and
 /// after every write. In particular a node_id is not a file_id.
 #[derive(Clone)]
@@ -191,7 +194,7 @@ impl Snapshot {
         }
         let tmp = tempfile::tempdir()?;
         let path = tmp.path().join("verify");
-        let verified = match basis {
+        let verified = match basis.filter(|_| session.allow_basis(view)) {
             Some(base) => session.client.download_update(remote, &path, base).await?,
             None => session.client.download_checked(remote, &path).await?,
         };
@@ -476,12 +479,8 @@ impl ReadSession {
             return Err(Error::StaleFile);
         }
         // A fresh, unfiltered listing is essential. A symlink is occupied too.
-        let current = self
-            .client
-            .list_dir(view, parent)
-            .await?
-            .into_iter()
-            .find(|n| n.name == name && !n.is_removed);
+        let rows = self.client.list_dir(view, parent).await?;
+        let current = rename::unique(&rows, name)?.cloned();
         match (expected, &current) {
             (None, None) => {}
             (Some((id, version)), Some(n))
@@ -499,6 +498,12 @@ impl ReadSession {
             })
         {
             return Err(Error::StaleFile);
+        }
+        if patch
+            .as_ref()
+            .is_some_and(|p| self.layout(view) != Some(p.layout))
+        {
+            patch = None;
         }
         let request = upload_request(
             &self.client,
@@ -548,12 +553,9 @@ impl ReadSession {
             if root.parent_id(&self.client, parent).await? != parent_id {
                 return Err(Error::WriteUnconfirmed);
             }
-            let n = self
-                .client
-                .list_dir(view, parent)
-                .await?
-                .into_iter()
-                .find(|n| n.name == name && !n.is_removed)
+            let rows = self.client.list_dir(view, parent).await?;
+            let n = rename::unique(&rows, name)?
+                .cloned()
                 .ok_or(Error::WriteUnconfirmed)?;
             if n.file_id != accepted.id
                 || n.sync_id != accepted.version.sync_id

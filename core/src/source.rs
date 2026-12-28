@@ -325,6 +325,31 @@ impl Source {
         d.node(view, n)
     }
 
+    pub fn rename(
+        &self,
+        space: &str,
+        target: sproto::read_session::RenameTarget<'_>,
+    ) -> Result<Node> {
+        check_path(target.from)?;
+        check_path(target.to)?;
+        let (d, root) = self.write_target(space)?;
+        let view = space.parse().map_err(|_| "空间标识无效。")?;
+        let n = d
+            .runtime
+            .block_on(d.session.rename_at(root, target))
+            .map_err(safe)?;
+        d.node(view, n)
+    }
+
+    pub fn members(&self, space: &str, path: &str) -> Result<Vec<String>> {
+        check_path(path)?;
+        let (d, _) = self.write_target(space)?;
+        let view = space.parse().map_err(|_| "空间标识无效。")?;
+        d.runtime
+            .block_on(d.session.members_at(view, path))
+            .map_err(|e| safe(e).into())
+    }
+
     pub fn mkdir(&self, space: &str, path: &str, parent: Option<&str>) -> Result<Node> {
         check_path(path)?;
         let (d, root) = self.write_target(space)?;

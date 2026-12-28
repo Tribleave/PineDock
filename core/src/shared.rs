@@ -147,7 +147,7 @@ impl Shared {
                 ),
             }
         };
-        let complete = fetch(transfer, &source, &space)?;
+        let complete = fetch(*transfer, &source, &space)?;
         let mut engine = self.lock()?;
         if session != engine.generation || e.scope != engine.scope() {
             return Err(CHANGED.into());

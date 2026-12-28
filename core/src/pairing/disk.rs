@@ -93,7 +93,7 @@ pub(super) fn digest(path: &Path, mut copy: Option<&mut File>) -> Result<Local> 
 
 // renameat2(RENAME_EXCHANGE) leaves the previous file safely in the history
 // directory, even if an editor writes to the target during the final swap.
-fn exchange(a: &Path, b: &Path) -> Result<()> {
+fn rename_checked(a: &Path, b: &Path, flags: u32) -> Result<()> {
     let cstr = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| CHANGED);
     let (a, b) = (cstr(a)?, cstr(b)?);
     // SAFETY: both byte strings are NUL terminated and live throughout the call.
@@ -103,11 +103,11 @@ fn exchange(a: &Path, b: &Path) -> Result<()> {
             a.as_ptr(),
             libc::AT_FDCWD,
             b.as_ptr(),
-            libc::RENAME_EXCHANGE,
+            flags,
         )
     };
     if r != 0 {
-        return Err("本地文件系统不支持安全交换，或文件已变化。已停止替换。".into());
+        return Err("本地文件系统不支持安全移动、目标已存在或文件已变化。已停止操作。".into());
     }
     Ok(())
 }
@@ -116,6 +116,8 @@ fn child(dir: &File, name: &str, create: bool) -> Result<File> {
     let path = fd(dir).join(name);
     if create && !local(path.try_exists())? {
         local(fs::DirBuilder::new().mode(0o700).create(&path))?;
+        // Make the ancestor chain durable before a backup is relied on.
+        local(dir.sync_all())?;
     }
     directory(&path)
 }
@@ -211,7 +213,7 @@ impl ScanCache {
 pub(super) struct Tree {
     root: File,
     device: u64,
-    history: Option<File>,
+    history: Option<(String, File)>,
 }
 
 impl Tree {
@@ -260,13 +262,60 @@ impl Tree {
         if self.history.is_none() {
             let dir = child(&self.root, ".pinedock-history", true)?;
             let tmp = local(tempfile::Builder::new().prefix("run-").tempdir_in(fd(&dir)))?;
-            self.history = Some(directory(&tmp.keep())?);
+            let run = tmp
+                .path()
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or(CHANGED)?
+                .to_owned();
+            let folder = directory(&tmp.keep())?;
+            local(dir.sync_all())?;
+            self.history = Some((run, folder));
         }
-        let (parent, dest) = Self::under(self.history.as_ref().unwrap(), path, true)?;
+        let (parent, dest) = Self::under(&self.history.as_ref().unwrap().1, path, true)?;
         if local(dest.try_exists())? {
             return Err(CHANGED.into());
         }
         Ok((parent, dest))
+    }
+
+    pub fn archive(&self, old: &Base) -> Option<Archive> {
+        Some(Archive {
+            native: old.native?,
+            hash: old.hash.clone(),
+            run: self.history.as_ref()?.0.clone(),
+        })
+    }
+
+    // Reconstruct a fresh NAS backup from last run's history plus a patch.
+    // A missing or modified history entry is just a cache miss. Never reuse
+    // the old backup itself as proof that the current NAS file is intact.
+    fn history_basis(&self, rel: &str, base: &Base) -> Option<DownloadBasis> {
+        let a = base.archive.as_ref()?;
+        if !a.run.starts_with("run-") || leaf(&a.run).is_err() {
+            return None;
+        }
+        let history = child(&self.root, ".pinedock-history", false).ok()?;
+        let run = child(&history, &a.run, false).ok()?;
+        let (_parent, path) = Self::under(&run, rel, false).ok()?;
+        let file = no_links().open(&path).ok()?;
+        let m = file.metadata().ok()?;
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.dev() != self.device
+            || digest(&path, None).ok()?.hash() != Some(&a.hash)
+        {
+            return None;
+        }
+        Some(DownloadBasis {
+            file,
+            file_id: base.id.clone(),
+            version: NativeVersion {
+                sync_id: a.native.0,
+                max_id: a.native.1,
+            },
+            sha256: a.hash.clone(),
+        })
     }
 
     pub fn directory_id(&self, rel: &str) -> Result<u64> {
@@ -395,6 +444,68 @@ impl Tree {
         Ok(found)
     }
 
+    pub(super) fn link_created(&self, rel: &str) -> bool {
+        let Ok((_dir, path)) = self.target(rel) else {
+            return false;
+        };
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.nlink() > 1)
+    }
+
+    pub fn require_absent(&self, rel: &str) -> Result<()> {
+        let (_dir, path) = self.target(rel)?;
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(CHANGED.into()),
+        }
+    }
+
+    pub fn inspect(&self, rel: &str) -> Result<Local> {
+        let (_dir, path) = self.target(rel)?;
+        let m = local(path.symlink_metadata())?;
+        if m.dev() != self.device || m.is_symlink() {
+            return Err(CHANGED.into());
+        }
+        if m.is_dir() {
+            Ok(Local::Directory(m.ino()))
+        } else if m.is_file() && m.nlink() == 1 {
+            digest(&path, None)
+        } else {
+            Err(CHANGED.into())
+        }
+    }
+
+    pub fn members(&self, rel: &str) -> Result<BTreeSet<String>> {
+        let (_dir, path) = self.target(rel)?;
+        let handle = directory(&path)?;
+        if local(handle.metadata())?.dev() != self.device {
+            return Err(CHANGED.into());
+        }
+        local(fs::read_dir(fd(&handle)))?
+            .map(|entry| {
+                local(entry)?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| CHANGED.into())
+            })
+            .collect()
+    }
+
+    pub fn move_checked(&self, from: &str, to: &str, expected: &Local) -> Result<()> {
+        let (src, path) = self.target(from)?;
+        let (dst, dest) = self.target(to)?;
+        if &self.inspect(from)? != expected {
+            return Err(CHANGED.into());
+        }
+        rename_checked(&path, &dest, libc::RENAME_NOREPLACE)?;
+        local(src.sync_all())?;
+        local(dst.sync_all())?;
+        if &self.inspect(to)? != expected {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
     pub fn mkdir(&self, rel: &str) -> Result<()> {
         let (parent, p) = self.target(rel)?;
         local(fs::DirBuilder::new().mode(0o700).create(p))?;
@@ -419,14 +530,19 @@ impl Tree {
     pub fn backup_remote(
         &mut self,
         rel: &str,
-        base: &str,
+        base: &Base,
         remote: &impl Remote,
         path: &str,
         node: &Node,
     ) -> Result<File> {
         let (parent, dest) = self.history(rel)?;
-        let got = remote.get(path, node, &dest)?;
-        if got != base || digest(&dest, None)?.hash() != Some(base) {
+        let basis = if node.size >= 1 << 20 && base.id == node.id {
+            self.history_basis(rel, base)
+        } else {
+            None
+        };
+        let got = remote.get_update(path, node, &dest, basis)?;
+        if got != base.hash || digest(&dest, None)?.hash() != Some(&base.hash) {
             return Err("远端原件与上次同步不符，已取消上传。".into());
         }
         let backup = local(no_links().open(&dest))?;
@@ -478,7 +594,7 @@ impl Tree {
             if &digest(&target, None)? != old {
                 return Err(CHANGED.into());
             }
-            exchange(&prev, &target)?;
+            rename_checked(&prev, &target, libc::RENAME_EXCHANGE)?;
             local(prevdir.sync_all())?;
             if &digest(&prev, None)? != old {
                 return Err(
@@ -498,6 +614,51 @@ impl Tree {
 mod scan_tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn optional_history_never_follows_links_or_reuses_damaged_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut tree = Tree::open(tmp.path()).unwrap();
+        let old = Base {
+            id: "101".into(),
+            version: "old".into(),
+            hash: format!("{:x}", Sha256::digest(b"original")),
+            dir: false,
+            inode: None,
+            native: Some((10, 20)),
+            archive: None,
+        };
+        let rel = "folder/file";
+        let (_dir, p) = tree.history(rel).unwrap();
+        fs::write(&p, b"original").unwrap();
+        let mut base = old.clone();
+        base.archive = tree.archive(&old);
+        base.native = Some((11, 21));
+        let tree = Tree::open(tmp.path()).unwrap();
+        let basis = tree.history_basis(rel, &base).unwrap();
+        assert_eq!(basis.version.sync_id, 10);
+        assert_eq!(basis.file_id, "101");
+        assert_eq!(basis.sha256, old.hash);
+        let also = tmp.path().join("spare");
+        fs::hard_link(&p, &also).unwrap();
+        assert!(tree.history_basis(rel, &base).is_none());
+        fs::remove_file(&p).unwrap();
+        assert!(tree.history_basis(rel, &base).is_none());
+        symlink(&also, &p).unwrap();
+        assert!(tree.history_basis(rel, &base).is_none());
+        fs::remove_file(&p).unwrap();
+        fs::write(&p, b"modified").unwrap();
+        assert!(tree.history_basis(rel, &base).is_none());
+        fs::write(&p, b"original").unwrap();
+        let history = tmp.path().join(".pinedock-history");
+        let run = history.join(&base.archive.as_ref().unwrap().run);
+        fs::rename(&run, tmp.path().join("elsewhere")).unwrap();
+        symlink(tmp.path().join("elsewhere"), &run).unwrap();
+        assert!(tree.history_basis(rel, &base).is_none());
+        base.archive.as_mut().unwrap().run = "run-a/../../elsewhere".into();
+        assert!(tree.history_basis(rel, &base).is_none());
+        assert_eq!(fs::read(also).unwrap(), b"original");
+    }
 
     #[test]
     fn warm_scan_expires_and_detects_preserved_mtime_and_replacement() {

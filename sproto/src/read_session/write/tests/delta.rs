@@ -317,3 +317,40 @@ async fn patch_commit_race_or_missing_receipt_cannot_cause_whole_file_replay() {
         assert_eq!(s.delta_stats(9).uploads, 0);
     }
 }
+
+#[tokio::test]
+async fn changing_patch_format_revokes_prior_permission_for_the_view() {
+    for mode in [Mode::Unknown, Mode::Logical] {
+        let (s, root, peer) = peer(Mode::Payload).await;
+        let dir = tempfile::tempdir().unwrap();
+        let previous = vec![42; SIZE];
+        download(&s, &dir.path().join("first"), base(&previous, 1))
+            .await
+            .unwrap();
+        assert!(s.layout(9).is_some());
+        peer.lock().unwrap().mode = mode;
+        let dest = dir.path().join("second");
+        let n = download(&s, &dest, base(&previous, 1)).await.unwrap();
+        assert!(s.layout(9).is_none());
+        assert!(!s.allow_basis(9));
+        assert!(s.allow_basis(10));
+        let mut bytes = std::fs::read(dest).unwrap();
+        let backup = base(&bytes, 2);
+        bytes[81000] = 2;
+        peer.lock().unwrap().mode = Mode::Payload;
+        s.upload_version_at(
+            &root,
+            PATH,
+            Some(("111", &s.revision(9, &n))),
+            staged(&bytes),
+            None,
+            Some(backup),
+        )
+        .await
+        .unwrap();
+        let server = peer.lock().unwrap();
+        assert_eq!(server.uploads, [(false, SIZE)]);
+        assert_eq!(server.reads.last(), Some(&0));
+        assert_eq!(server.nas.items[PATH].bytes, bytes);
+    }
+}

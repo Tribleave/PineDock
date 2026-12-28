@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Folder reconciliation for explicitly selected paths. A preview never sends
 //! a mutation. An approved plan is single-use and bound to both snapshots.
-//! Missing on one side of an established pair means "stop", never "delete".
+//! Missing entries can only be moved aside by a separately checked selection.
 use super::{Result, Source, check_path, field, local, source::Node};
 use disk::{Local, ScanCache, Tree};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sproto::{
     actions::{native::NativeVersion, transfer::DownloadBasis},
-    read_session::DeltaStats,
+    read_session::{DeltaStats, RenameTarget},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -23,6 +23,7 @@ use std::{
 mod disk;
 mod events;
 mod jobs;
+mod moves;
 mod watch;
 use jobs::{Job, Region};
 #[cfg(test)]
@@ -79,6 +80,12 @@ trait Remote {
         Err(events::UNAVAILABLE.into())
     }
     fn list(&self, path: &str) -> Result<Vec<Node>>;
+    fn members(&self, path: &str) -> Result<Vec<String>> {
+        Ok(self.list(path)?.into_iter().map(|n| n.name).collect())
+    }
+    fn rename(&self, _target: RenameTarget<'_>) -> Result<Node> {
+        Err("当前连接不支持移动。".into())
+    }
     fn get(&self, path: &str, node: &Node, dest: &Path) -> Result<String>;
     fn get_update(
         &self,
@@ -119,6 +126,12 @@ impl Remote for Session {
     }
     fn list(&self, path: &str) -> Result<Vec<Node>> {
         self.source.listing(&self.space, path)
+    }
+    fn members(&self, path: &str) -> Result<Vec<String>> {
+        self.source.members(&self.space, path)
+    }
+    fn rename(&self, target: RenameTarget<'_>) -> Result<Node> {
+        self.source.rename(&self.space, target)
     }
     fn get(&self, path: &str, node: &Node, dest: &Path) -> Result<String> {
         self.source.download(&self.space, path, node, dest)
@@ -280,6 +293,15 @@ fn scan_remote(
     Ok(out)
 }
 
+// A disposable hint into the previous, verified backup. The current
+// baseline remains authoritative even if all history is removed.
+#[derive(Clone, Serialize, serde::Deserialize)]
+struct Archive {
+    run: String,
+    hash: String,
+    native: (u64, u64),
+}
+
 #[derive(Clone, Serialize)]
 struct Base {
     id: String,
@@ -288,6 +310,7 @@ struct Base {
     dir: bool,
     inode: Option<u64>,
     native: Option<(u64, u64)>,
+    archive: Option<Archive>,
 }
 impl Base {
     fn basis(&self, file: File) -> Option<DownloadBasis> {
@@ -303,6 +326,7 @@ impl Base {
         Self {
             inode,
             native: node.native,
+            archive: None,
             id: node.id.clone(),
             version: node.version.clone(),
             hash: hash.into(),
@@ -324,6 +348,7 @@ struct Journal {
 }
 // Holds are separate from the last known good baseline. A missing peer
 // cannot turn an unresolved conflict into a new, uploadable local file.
+#[derive(Serialize)]
 struct Hold {
     pending: bool,
     signature: String,
@@ -349,9 +374,11 @@ impl Journal {
             digest TEXT NOT NULL,dir INTEGER NOT NULL,PRIMARY KEY(key,path));
             CREATE TABLE IF NOT EXISTS file_state(
             key TEXT NOT NULL,path TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,
-            inode TEXT,sync_id TEXT,max_id TEXT,PRIMARY KEY(key,path));
+            inode TEXT,sync_id TEXT,max_id TEXT,archive TEXT,PRIMARY KEY(key,path));
             CREATE INDEX IF NOT EXISTS files_by_id ON files(key,id);
             CREATE INDEX IF NOT EXISTS files_by_inode ON file_state(key,inode);
+            CREATE TABLE IF NOT EXISTS moves(
+            key TEXT NOT NULL,path TEXT NOT NULL,plan TEXT NOT NULL,PRIMARY KEY(key,path));
             CREATE TABLE IF NOT EXISTS holds(
             key TEXT NOT NULL,path TEXT NOT NULL,pending INTEGER NOT NULL,
             signature TEXT NOT NULL,PRIMARY KEY(key,path));",
@@ -402,7 +429,7 @@ impl Journal {
     }
     fn read(&self, paths: Option<&BTreeSet<&String>>) -> Result<BTreeMap<String, Base>> {
         self.select(
-            "SELECT path,id,version,digest,dir,inode,sync_id,max_id FROM files
+            "SELECT path,id,version,digest,dir,inode,sync_id,max_id,archive FROM files
                 LEFT JOIN file_state USING (key,path,id,version) WHERE key=?1",
             paths,
             |r| {
@@ -413,6 +440,9 @@ impl Journal {
                 Ok(Base {
                     inode: number(5)?,
                     native: number(6)?.zip(number(7)?),
+                    archive: r
+                        .get::<_, Option<String>>(8)?
+                        .and_then(|v| serde_json::from_str(&v).ok()),
                     id: r.get(1)?,
                     version: r.get(2)?,
                     hash: r.get(3)?,
@@ -474,7 +504,8 @@ impl Journal {
             params![key, path, base.id, base.version, base.hash, base.dir],
         ))?;
         sql(db.execute(
-            "INSERT OR REPLACE INTO file_state VALUES (?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO file_state
+             (key,path,id,version,inode,sync_id,max_id,archive) VALUES (?,?,?,?,?,?,?,?)",
             params![
                 key,
                 path,
@@ -482,7 +513,10 @@ impl Journal {
                 base.version,
                 base.inode.map(|v| v.to_string()),
                 base.native.map(|v| v.0.to_string()),
-                base.native.map(|v| v.1.to_string())
+                base.native.map(|v| v.1.to_string()),
+                base.archive
+                    .as_ref()
+                    .and_then(|a| serde_json::to_string(a).ok())
             ],
         ))?;
         sql(db.execute(
@@ -520,6 +554,7 @@ struct Plan {
     unchanged: usize,
     fingerprint: String,
     journal: Option<Journal>,
+    changes: moves::Changes,
 }
 
 fn same_bytes(
@@ -565,6 +600,12 @@ impl Plan {
         let mut scratch = ScanCache::default();
         let cache = cache.unwrap_or(&mut scratch);
         let (disk, cloud, previous) = loop {
+            if !region.full
+                && let Some(j) = &journal
+                && j.has_moves()?
+            {
+                *region = Region::all();
+            }
             let disk = tree.scan_region(pair.name(), cache, region)?;
             let cloud = scan_remote(remote, &pair, region)?;
             let paths = (!region.full).then(|| disk.keys().chain(cloud.keys()).collect());
@@ -580,7 +621,11 @@ impl Plan {
                     .any(|(p, v)| matches!(v, Local::Directory(_)) && !previous.contains_key(p))
                     || cloud
                         .iter()
-                        .any(|(p, v)| v.dir && !previous.contains_key(p)))
+                        .any(|(p, v)| v.dir && !previous.contains_key(p))
+                    || match &journal {
+                        Some(j) => j.possible_move(&disk, &cloud, &previous)?,
+                        None => false,
+                    })
             {
                 *region = Region::all();
                 continue;
@@ -604,6 +649,7 @@ impl Plan {
             unchanged: 0,
             fingerprint,
             journal,
+            changes: moves::Changes::default(),
         };
         plan.classify(remote, root, region.full)?;
         Ok(plan)
@@ -611,14 +657,19 @@ impl Plan {
     fn classify(&mut self, remote: &impl Remote, root: &Path, full: bool) -> Result<()> {
         use Action::*;
         let mut blocked = HashSet::<String>::new();
-        let paths: BTreeSet<&String> = self.disk.keys().chain(self.cloud.keys()).collect();
+        let selected = (!full).then(|| self.disk.keys().chain(self.cloud.keys()).collect());
         let holds = self
             .journal
             .as_ref()
-            .map(|j| j.holds((!full).then_some(&paths)))
+            .map(|j| j.holds(selected.as_ref()))
             .transpose()?
             .unwrap_or_default();
+        let excluded = self.discover_moves(&holds, remote, root)?;
+        let paths: BTreeSet<_> = self.disk.keys().chain(self.cloud.keys()).collect();
         for rel in paths {
+            if excluded.contains_or_below(rel) {
+                continue;
+            }
             if Path::new(rel)
                 .ancestors()
                 .skip(1)
@@ -766,19 +817,24 @@ impl Plan {
             "upload":counts(Action::Upload,Action::MkdirRemote),
             "download":counts(Action::Download,Action::MkdirLocal),
             "conflicts":counts(Action::Conflict,Action::Conflict),"unchanged":self.unchanged,
-            "items":visible})
+            "items":visible, "reviews":self.changes.visible(),"reviewCount":self.changes.reviews.len()})
     }
 }
 
 impl Plan {
     fn recheck(&self, remote: &impl Remote, cache: &mut ScanCache) -> Result<()> {
+        self.recheck_intents()?;
         let tree = Tree::open(self.pair.dir())?;
         if tree.identity()? != self.pair.device {
             return Err(CHANGED.into());
         }
         let disk = tree.scan(self.pair.name(), cache)?;
         let cloud = scan_remote(remote, &self.pair, &Region::all())?;
-        if hash(&(&self.pair, &disk, &cloud, &self.previous))? != self.fingerprint {
+        let previous = match &self.journal {
+            Some(j) => j.read(None)?,
+            None => BTreeMap::new(),
+        };
+        if hash(&(&self.pair, &disk, &cloud, &previous))? != self.fingerprint {
             return Err(CHANGED.into());
         }
         Ok(())
@@ -808,13 +864,14 @@ impl Plan {
         let path = join(&self.pair.path, rel);
         let there = self.cloud.get(rel);
         let here = self.disk.get(rel);
-        let baseline = match action {
+        let had_both = here.is_some() && there.is_some();
+        let mut baseline = match action {
             Upload => {
                 let file = here.ok_or(CHANGED)?;
                 let tmp = self.tree.snapshot(rel, file, work)?;
                 let basis = if let Some(n) = there {
                     let prev = self.previous.get(rel).ok_or(CHANGED)?;
-                    let old = self.tree.backup_remote(rel, &prev.hash, remote, &path, n)?;
+                    let old = self.tree.backup_remote(rel, prev, remote, &path, n)?;
                     prev.basis(old)
                 } else {
                     None
@@ -869,6 +926,12 @@ impl Plan {
             }
             Conflict => return Err(CHANGED.into()),
         };
+        if !baseline.dir
+            && had_both
+            && let Some(old) = self.previous.get(rel).filter(|old| old.id == baseline.id)
+        {
+            baseline.archive = self.tree.archive(old);
+        }
         if let Some(j) = &mut self.journal {
             j.complete(rel, &baseline)?;
         }
@@ -880,6 +943,7 @@ impl Plan {
             j.bind(&self.pair, &self.settled, &self.conflicts)?;
         }
         let before = remote.delta_stats();
+        let moved = self.run_moves(remote, root)?;
         let (mut uploaded, mut downloaded, mut conflicts) = (0, 0, 0);
         let mut issues = vec![];
         for item in std::mem::take(&mut self.items) {
@@ -906,6 +970,7 @@ impl Plan {
         let after = remote.delta_stats();
         Ok(
             json!({"uploaded":uploaded,"downloaded":downloaded,"conflicts":conflicts,"issues":issues,"auto":auto,
+            "moved":moved,
             "deltaUploads":after.uploads.saturating_sub(before.uploads),
             "deltaDownloads":after.downloads.saturating_sub(before.downloads),
             "savedBytes":after.saved.saturating_sub(before.saved)}),
@@ -915,6 +980,7 @@ impl Plan {
 
 struct Review {
     id: String,
+    task: Option<String>,
     created: Instant,
     plan: Plan,
 }
@@ -1017,10 +1083,28 @@ impl Coordinator {
     ) -> Result<Value> {
         let (root, mount) = dirs;
         match action {
-            "upload_plan" | "sync_plan" => {
+            "upload_plan" | "sync_plan" | "sync_review" => {
                 self.pending = None;
-                let pair = Pair::new(kw, action == "upload_plan", scope, remote, root, mount)?;
-                if !pair.single && self.tasks.iter().any(|j| j.active() && j.overlaps(&pair)) {
+                let (pair, task) = if action == "sync_review" {
+                    let id = field(kw, "id")?;
+                    let job = self
+                        .tasks
+                        .iter()
+                        .find(|j| j.id == id && j.pair.scope == scope)
+                        .ok_or(EXPIRED)?;
+                    (job.pair.clone(), Some(job.id.clone()))
+                } else {
+                    (
+                        Pair::new(kw, action == "upload_plan", scope, remote, root, mount)?,
+                        None,
+                    )
+                };
+                if !pair.single
+                    && self
+                        .tasks
+                        .iter()
+                        .any(|j| task.as_ref() != Some(&j.id) && j.active() && j.overlaps(&pair))
+                {
                     return Err(
                         "与已有任务的本地或远端目录重叠，请选择独立目录或先移除对应任务。".into(),
                     );
@@ -1032,9 +1116,13 @@ impl Coordinator {
                     self.sequence,
                     std::time::SystemTime::now(),
                 ))?;
-                let result = plan.preview(&id);
+                let mut result = plan.preview(&id);
+                if let Some(task) = &task {
+                    result["task"] = json!(task);
+                }
                 self.pending = Some(Review {
                     id,
+                    task,
                     created: Instant::now(),
                     plan,
                 });
@@ -1052,9 +1140,39 @@ impl Coordinator {
                 if auto && review.plan.pair.single {
                     return Err("单次上传不能开启自动同步。".into());
                 }
+                if let Some(task) = &review.task
+                    && (!auto
+                        || !self
+                            .tasks
+                            .iter()
+                            .any(|j| &j.id == task && j.pair.scope == scope))
+                {
+                    return Err(EXPIRED.into());
+                }
+                review.plan.select_moves(kw)?;
                 let mut checked = ScanCache::default();
                 review.plan.recheck(remote, &mut checked)?;
                 if auto {
+                    // Replace the exact reviewed task only. Other jobs keep
+                    // their watches, cursors and pending changes.
+                    if let Some(task) = &review.task {
+                        let index = self
+                            .tasks
+                            .iter()
+                            .position(|j| &j.id == task)
+                            .ok_or(EXPIRED)?;
+                        let (job, mut result) =
+                            match Job::start(review.id, &mut review.plan, checked, remote, root) {
+                                Ok(started) => started,
+                                Err(e) => {
+                                    self.tasks[index].pause(&e);
+                                    return Err(e);
+                                }
+                            };
+                        result["id"] = json!(job.id);
+                        self.tasks[index] = job;
+                        return Ok(result);
+                    }
                     let (job, mut result) =
                         Job::start(review.id, &mut review.plan, checked, remote, root)?;
                     result["id"] = json!(job.id);

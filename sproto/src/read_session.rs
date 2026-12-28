@@ -7,7 +7,7 @@ use crate::{
     actions::{
         list::{FileType, NodeInfo},
         native::{NativeVersion, validate_path},
-        transfer::{ContentVersion, DownloadBasis, Layout, VerifiedContent},
+        transfer::{ContentVersion, Delivery, DownloadBasis, Layout, VerifiedContent},
     },
 };
 use sha2::{Digest, Sha256};
@@ -20,7 +20,7 @@ use std::{
 use tokio::{sync::Mutex as Gate, time::Instant};
 
 mod write;
-pub use write::WriteRoot;
+pub use write::{RenameTarget, WriteRoot};
 
 const LIFETIME: Duration = Duration::from_secs(25);
 const MAX_DIRS: usize = 32;
@@ -157,21 +157,33 @@ impl ReadSession {
             .layout
     }
 
+    fn allow_basis(&self, view: u64) -> bool {
+        self.delta
+            .lock()
+            .is_ok_and(|m| !m.get(&view).is_some_and(|c| c.disabled))
+    }
+
     fn observe(&self, view: u64, content: &VerifiedContent) {
-        if let Some(layout) = content.patch
-            && let Ok(mut map) = self.delta.lock()
-        {
-            let c = map.entry(view).or_default();
-            // No guessing between inconsistent size conventions.
-            if c.layout.is_some_and(|old| old != layout) {
-                c.disabled = true;
+        let Ok(mut map) = self.delta.lock() else {
+            return;
+        };
+        match content.delivery {
+            Delivery::Whole => {}
+            // A previous successful download cannot authorise a different
+            // encoding, even in the same authenticated session and view.
+            Delivery::UnknownPatch => map.entry(view).or_default().disabled = true,
+            Delivery::Patch(layout) => {
+                let c = map.entry(view).or_default();
+                if c.layout.is_some_and(|old| old != layout) {
+                    c.disabled = true;
+                }
+                c.layout = Some(layout);
+                c.stats.downloads += 1;
+                c.stats.saved = c
+                    .stats
+                    .saved
+                    .saturating_add(content.remote.size.saturating_sub(content.wire_size));
             }
-            c.layout = Some(layout);
-            c.stats.downloads += 1;
-            c.stats.saved = c
-                .stats
-                .saved
-                .saturating_add(content.remote.size.saturating_sub(content.wire_size));
         }
     }
 
@@ -282,7 +294,7 @@ impl ReadSession {
             size: node.file_size,
             hash: node.hash,
         };
-        let result = match basis {
+        let result = match basis.filter(|_| self.allow_basis(view)) {
             Some(base) => self.client.download_update(&expect, dest, base).await,
             None => self.client.download_checked(&expect, dest).await,
         };

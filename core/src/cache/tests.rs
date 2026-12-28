@@ -25,7 +25,7 @@ fn transfer(c: &mut Cache) -> Transfer {
     let Prepared::Miss(t) = c.prepare(&e, false).unwrap() else {
         panic!("expected a cache miss")
     };
-    t
+    *t
 }
 
 fn disk(c: &Cache) -> u64 {

@@ -5,7 +5,7 @@ use super::*;
 
 pub(crate) enum Prepared {
     Hit(File),
-    Miss(Transfer),
+    Miss(Box<Transfer>),
 }
 
 pub(crate) struct Transfer {
@@ -89,13 +89,13 @@ impl Cache {
         if e.stale {
             return Err("旧版本的本地副本已丢失或损坏。".into());
         }
-        Ok(Prepared::Miss(Transfer {
+        Ok(Prepared::Miss(Box::new(Transfer {
             scope: e.scope.clone(),
             path: e.path.clone(),
             rev: e.rev.clone(),
             node: e.node.clone(),
             objects: self.objects.clone(),
-        }))
+        })))
     }
 
     pub fn finish(&mut self, downloaded: Downloaded, pin: bool, limit: i64) -> Result<File> {

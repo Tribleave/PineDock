@@ -27,7 +27,14 @@ pub struct VerifiedContent {
     pub remote: ContentVersion,
     pub sha256: String,
     pub wire_size: u64,
-    pub(crate) patch: Option<Layout>,
+    pub(crate) delivery: Delivery,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Delivery {
+    Whole,
+    UnknownPatch,
+    Patch(Layout),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -315,6 +322,9 @@ impl Client {
             {
                 return Ok(content);
             }
+            let mut content = self.download_checked(expected, dest).await?;
+            content.delivery = Delivery::UnknownPatch;
+            return Ok(content);
         }
         self.download_checked(expected, dest).await
     }
@@ -402,7 +412,7 @@ impl Client {
                 remote: expected.clone(),
                 sha256,
                 wire_size: sink.count,
-                patch: Some(layout),
+                delivery: Delivery::Patch(layout),
             }));
         }
         let remote =
@@ -419,7 +429,7 @@ impl Client {
             remote,
             sha256,
             wire_size: sink.count,
-            patch: None,
+            delivery: Delivery::Whole,
         }))
     }
 }

@@ -26,6 +26,7 @@ const MASK: u32 = libc::IN_CLOSE_WRITE
 
 pub(super) struct Watcher {
     fd: File,
+    tree: Tree,
     dirs: HashMap<i32, String>,
 }
 impl Watcher {
@@ -40,7 +41,11 @@ impl Watcher {
             // SAFETY: raw is the newly created, nonnegative descriptor above.
             fd: unsafe { File::from_raw_fd(raw) },
             dirs: HashMap::new(),
+            tree: Tree::open(plan.pair.dir()).ok()?,
         };
+        if w.tree.identity().ok()? != plan.pair.device {
+            return None;
+        }
         w.add("", plan.tree.watch_dir("", None).ok()?)?;
         for (rel, value) in &plan.disk {
             if let Local::Directory(ino) = value {
@@ -93,7 +98,10 @@ impl Watcher {
             if e.mask & libc::IN_ISDIR != 0 && e.mask & libc::IN_ATTRIB == 0 {
                 return None;
             }
-            if e.mask & !libc::IN_CREATE != 0 {
+            // A new hard link has no corresponding close-write event.
+            // Resolve through the paired directory descriptor and never
+            // follow a symlink just to classify a notification.
+            if e.mask & !libc::IN_CREATE != 0 || self.tree.link_created(&relative(parent, leaf)) {
                 changed.insert(parent.clone());
             }
         }
@@ -124,6 +132,7 @@ mod tests {
     fn overflow_or_truncated_record_requires_complete_repair() {
         let w = Watcher {
             fd: File::open("/dev/null").unwrap(),
+            tree: Tree::open(Path::new("/")).unwrap(),
             dirs: HashMap::new(),
         };
         let mut dirty = BTreeSet::new();

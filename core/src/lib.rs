@@ -527,7 +527,10 @@ impl App {
         match self.pairing.pulse(&session, &self.root) {
             Ok(None) => Ok(()),
             Ok(Some(v)) => {
-                if v["uploaded"] != 0 || v["downloaded"] != 0 {
+                if v["uploaded"] != 0
+                    || v["downloaded"] != 0
+                    || v["moved"].as_array().is_some_and(|a| !a.is_empty())
+                {
                     let mut engine = self.lock()?;
                     engine.reset_session();
                     engine.log(&format!(
@@ -554,7 +557,8 @@ impl App {
             self.pairing.stop();
         }
         match action {
-            "upload_plan" | "sync_plan" | "sync_apply" | "sync_tick" | "sync_stop" => {
+            "upload_plan" | "sync_plan" | "sync_review" | "sync_apply" | "sync_tick"
+            | "sync_stop" => {
                 let session = self.session()?;
                 let result =
                     self.pairing
@@ -566,8 +570,11 @@ impl App {
                     engine.reset_session();
                     match &result {
                         Ok(v) => engine.log(&format!(
-                            "上传 {} 项，下载 {} 项，跳过 {} 项",
-                            v["uploaded"], v["downloaded"], v["conflicts"]
+                            "上传 {} 项，下载 {} 项，移动 {} 项，跳过 {} 项",
+                            v["uploaded"],
+                            v["downloaded"],
+                            v["moved"].as_array().map_or(0, Vec::len),
+                            v["conflicts"]
                         )),
                         Err(_) => engine.log("传输已停止。请核对两端和同步记录。"),
                     }

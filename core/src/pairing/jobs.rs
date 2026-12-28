@@ -93,6 +93,9 @@ pub(super) struct Job {
     revision: u64,
     uploaded: u64,
     downloaded: u64,
+    moved: usize,
+    saved: u64,
+    transfers_at: i64,
 }
 
 impl Job {
@@ -121,6 +124,9 @@ impl Job {
             revision: 0,
             uploaded: 0,
             downloaded: 0,
+            moved: 0,
+            saved: 0,
+            transfers_at: 0,
         };
         let result = job.execute(plan, &Region::all(), remote, root)?;
         job.repair_at = job.poll_at;
@@ -141,6 +147,7 @@ impl Job {
         json!({"id":self.id,"local":self.pair.local,"path":self.pair.path,"active":self.active(),
                "watching":self.watch.is_some(),"incremental":self.incremental,
                "error":self.error.as_deref().unwrap_or(""),"last":self.last,"revision":self.revision,
+               "savedBytes":self.saved,"moved":self.moved,"transferTime":self.transfers_at,
                "uploaded":self.uploaded,"downloaded":self.downloaded,"conflicts":self.issues.len(),"issues":issues})
     }
     pub(super) fn overlaps(&self, p: &Pair) -> bool {
@@ -183,6 +190,7 @@ impl Job {
     ) -> Result<Value> {
         // Carry unrelated conflicts across partial passes. A resolved path
         // must drop out even when both ends have now removed it.
+        let previous_issues = self.issues.clone();
         self.issues.retain(|path, _| {
             let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
             !region.includes(parent, path)
@@ -208,9 +216,22 @@ impl Job {
                 };
         }
         self.last = chrono::Utc::now().timestamp();
-        self.revision = self.revision.wrapping_add(1);
-        self.uploaded = result["uploaded"].as_u64().unwrap_or_default();
-        self.downloaded = result["downloaded"].as_u64().unwrap_or_default();
+        let uploads = result["uploaded"].as_u64().unwrap_or_default();
+        let downloads = result["downloaded"].as_u64().unwrap_or_default();
+        let moved = result["moved"].as_array().map_or(0, Vec::len);
+        let transferred = uploads != 0 || downloads != 0 || moved != 0;
+        if transferred {
+            self.uploaded = uploads;
+            self.downloaded = downloads;
+            self.moved = moved;
+            self.saved = result["savedBytes"].as_u64().unwrap_or_default();
+            self.transfers_at = self.last;
+        }
+        // A self-generated close or no-op repair must not erase the most
+        // recent transfer summary or trigger repeated UI refreshes.
+        if transferred || previous_issues != self.issues || self.revision == 0 {
+            self.revision = self.revision.wrapping_add(1);
+        }
         Ok(result)
     }
 
@@ -275,13 +296,17 @@ impl Job {
             self.reconcile(remote, root, now, force)
         };
         if let Err(msg) = &result {
-            self.watch = None;
-            self.incremental = false;
-            self.scan = ScanCache::default();
-            self.error = Some(msg.clone());
-            self.revision = self.revision.wrapping_add(1);
-            self.last = chrono::Utc::now().timestamp();
+            self.pause(msg);
         }
         result
+    }
+
+    pub(super) fn pause(&mut self, msg: &str) {
+        self.watch = None;
+        self.incremental = false;
+        self.scan = ScanCache::default();
+        self.error = Some(msg.into());
+        self.revision = self.revision.wrapping_add(1);
+        self.last = chrono::Utc::now().timestamp();
     }
 }

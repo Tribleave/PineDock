@@ -288,3 +288,72 @@ fn large_idle_directory_uses_only_event_requests_after_bootstrap() {
     assert_eq!(reads, l.peer.reads.get());
     assert_eq!(writes, l.peer.writes.get());
 }
+
+#[test]
+fn inotify_observes_link_creation_and_ignores_unfinished_regular_writes() {
+    let mut l = Lab::new();
+    fs::write(l.root.join("link-source"), "available").unwrap();
+    l.warm();
+    let now = Instant::now();
+    fs::hard_link(l.root.join("link-source"), l.dir.join("entry")).unwrap();
+    assert!(l.advance(now).unwrap().is_none());
+    let result = l.advance(now + Duration::from_secs(3)).unwrap().unwrap();
+    assert_eq!(result["uploaded"], 1);
+    assert_eq!(l.peer.read("/entry"), "available");
+    let mut open = File::create(l.dir.join("unfinished")).unwrap();
+    use std::io::Write;
+    open.write_all(b"first").unwrap();
+    assert!(l.advance(now + Duration::from_secs(4)).unwrap().is_none());
+    assert!(l.advance(now + Duration::from_secs(7)).unwrap().is_none());
+    assert!(!l.peer.entries.borrow().contains_key("/unfinished"));
+    open.write_all(b"last").unwrap();
+    drop(open);
+    assert!(l.advance(now + Duration::from_secs(8)).unwrap().is_none());
+    assert_eq!(
+        l.advance(now + Duration::from_secs(11)).unwrap().unwrap()["uploaded"],
+        1
+    );
+    assert_eq!(l.peer.read("/unfinished"), "firstlast");
+}
+
+#[test]
+fn no_op_scans_keep_the_last_transfer_visible_and_do_not_signal_another_refresh() {
+    let mut l = Lab::new();
+    l.write("test", "ready");
+    l.warm();
+    let status = l.controller.status();
+    assert_eq!(status["tasks"][0]["uploaded"], 1);
+    let revision = status["tasks"][0]["revision"].clone();
+    for _ in 0..4 {
+        let v = l.tick().unwrap();
+        assert_eq!(v["uploaded"], 0);
+        let task = &l.controller.status()["tasks"][0];
+        assert_eq!(task["uploaded"], 1);
+        assert_eq!(task["revision"], revision);
+    }
+}
+
+#[test]
+fn a_move_with_only_the_destination_event_does_not_upload_a_duplicate() {
+    let mut l = Lab::new();
+    for d in ["a", "b", "unrelated"] {
+        l.peer.add(&format!("/{d}"), None);
+    }
+    l.peer.set("/a/x", "body");
+    l.warm();
+    l.peer.relocate("/a/x", "/b/y");
+    l.page(12, 13, &["/b/y"]);
+    l.page(13, 13, &[]);
+    let summary = l.poll().unwrap().unwrap();
+    assert_eq!(summary["downloaded"], 0);
+    assert_eq!(summary["uploaded"], 0);
+    assert_eq!(summary["conflicts"], 1);
+    assert!(!l.dir.join("b/y").exists());
+    assert_eq!(l.read("a/x"), "body");
+    let p = l.review();
+    assert_eq!(p["reviewCount"], 1);
+    assert_eq!(p["reviews"][0]["to"], "b/y");
+    l.approve(&p, json!([0])).unwrap();
+    assert_eq!(l.read("b/y"), "body");
+    assert!(!l.dir.join("a/x").exists());
+}

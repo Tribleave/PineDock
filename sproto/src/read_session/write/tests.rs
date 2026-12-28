@@ -460,3 +460,22 @@ async fn scoped_event_watch_uses_reviewed_directory_node_and_resumes_at_exact_cu
 }
 
 mod delta;
+
+mod rename;
+
+#[tokio::test]
+async fn a_case_variant_cannot_occupy_an_already_used_name() {
+    let (s, root, nas) = setup().await;
+    s.upload_at(&root, "/Report.txt", None, staged(b"original"), None)
+        .await
+        .unwrap();
+    assert!(
+        s.upload_at(&root, "/report.txt", None, staged(b"other"), None)
+            .await
+            .is_err()
+    );
+    assert!(s.mkdir_at(&root, "/REPORT.txt", None).await.is_err());
+    let nas = nas.lock().unwrap();
+    assert_eq!(nas.writes, 1);
+    assert_eq!(nas.items["/Report.txt"].bytes, b"original");
+}

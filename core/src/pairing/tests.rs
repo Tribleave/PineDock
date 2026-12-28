@@ -10,6 +10,7 @@ use std::{
     os::unix::fs::symlink,
 };
 mod automatic;
+mod reviewed;
 
 #[derive(Default)]
 struct Peer {
@@ -18,6 +19,7 @@ struct Peer {
     entries: RefCell<BTreeMap<String, (Node, Vec<u8>)>>,
     seq: Cell<u64>,
     writes: Cell<usize>,
+    moves: Cell<usize>,
     reads: Cell<usize>,
     lose_receipt: Cell<bool>,
     corrupt: Cell<bool>,
@@ -41,6 +43,26 @@ impl Peer {
         };
         all.insert(path.into(), (n.clone(), body.unwrap_or_default().to_vec()));
         n
+    }
+    fn relocate(&self, from: &str, to: &str) -> Node {
+        let mut all = self.entries.borrow_mut();
+        let names = all
+            .keys()
+            .filter(|p| Path::new(p).starts_with(from))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(!names.is_empty());
+        for path in names {
+            let new = format!("{to}{}", &path[from.len()..]);
+            let (mut n, bytes) = all.remove(&path).unwrap();
+            if path == from {
+                self.seq.set(self.seq.get() + 1);
+                n.version = self.seq.get().to_string();
+                n.name = to.rsplit('/').next().unwrap().to_string();
+            }
+            assert!(all.insert(new, (n, bytes)).is_none());
+        }
+        all[to].0.clone()
     }
     fn set(&self, path: &str, s: &str) {
         self.add(path, Some(s.as_bytes()));
@@ -105,6 +127,26 @@ impl Remote for Peer {
         }
         self.writes.set(self.writes.get() + 1);
         let n = self.add(path, Some(&local(fs::read(src))?));
+        if self.lose_receipt.replace(false) {
+            return Err("回执丢失".into());
+        }
+        Ok(n)
+    }
+    fn rename(&self, target: RenameTarget<'_>) -> Result<Node> {
+        self.check_parent(target.from, target.source_parent);
+        self.check_parent(target.to, target.destination_parent);
+        let all = self.entries.borrow();
+        let old = &all.get(target.from).ok_or(CHANGED)?.0;
+        if old.id != target.file_id
+            || old.version != target.revision
+            || old.dir != target.directory
+            || all.contains_key(target.to)
+        {
+            return Err(CHANGED.into());
+        }
+        drop(all);
+        self.moves.set(self.moves.get() + 1);
+        let n = self.relocate(target.from, target.to);
         if self.lose_receipt.replace(false) {
             return Err("回执丢失".into());
         }
@@ -413,7 +455,7 @@ fn large_directory_repeated_cycles_do_not_resend_or_redownload() {
         let result = l.tick().unwrap();
         assert_eq!(
             result,
-            json!({"uploaded":0,"downloaded":0,"conflicts":0,"auto":true,"issues":[],"savedBytes":0,"deltaUploads":0,"deltaDownloads":0})
+            json!({"uploaded":0,"downloaded":0,"conflicts":0,"auto":true,"issues":[],"moved":[],"savedBytes":0,"deltaUploads":0,"deltaDownloads":0})
         );
     }
     assert_eq!(l.peer.reads.get(), 2785);
