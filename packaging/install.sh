@@ -33,6 +33,10 @@ chmod 755 "$tree"/{pinedock-linux,bin/pinedock-desktop,bin/pinedock-tui,packagin
 while IFS= read -r line; do
     if [[ $line == Exec=* ]]; then
         printf 'Exec="%s" --gui\n' "$launcher"
+    elif [[ $line == Icon=* ]]; then
+        # A running Qt launcher may not see a newly installed theme icon.
+        # An absolute Icon path is literal, even when HOME contains spaces.
+        printf 'Icon=%s\n' "$app/assets/pinedock.svg"
     else
         printf '%s\n' "$line"
     fi

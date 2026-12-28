@@ -11,10 +11,19 @@ packaging/install.sh
 "$HOME/.local/bin/pinedock" --version
 "$HOME/.local/lib/pinedock/bin/pinedock-desktop" --version
 "$HOME/.local/lib/pinedock/bin/pinedock-tui" --version
-test -s "$XDG_DATA_HOME/applications/pinedock.desktop"
+desktop="$XDG_DATA_HOME/applications/pinedock.desktop"
+icon="$HOME/.local/lib/pinedock/assets/pinedock.svg"
+test -s "$desktop"
+test "$(grep '^Icon=' "$desktop")" = "Icon=$icon"
+test -s "$icon"
+test "$XDG_DATA_HOME/icons/hicolor/scalable/apps/pinedock.svg" -ef "$icon"
+if command -v desktop-file-validate >/dev/null; then
+    desktop-file-validate "$desktop"
+fi
 if packaging/install.sh 2>/dev/null; then exit 1; fi
 "$HOME/.local/lib/pinedock/packaging/uninstall.sh"
 test ! -e "$HOME/.local/lib/pinedock"
 test ! -L "$HOME/.local/bin/pinedock"
 test ! -L "$XDG_DATA_HOME/applications/pinedock.desktop"
+test ! -L "$XDG_DATA_HOME/icons/hicolor/scalable/apps/pinedock.svg"
 test -f "$XDG_DATA_HOME/pinedock-v2/keep"
