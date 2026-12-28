@@ -574,7 +574,7 @@ def run(peer_type, scenario, initial):
         with peer_type(root, initial) as peer:
             thread = threading.Thread(target=peer.serve_forever, daemon=True)
             thread.start()
-            env = dict(os.environ, HOME=tmp, XDG_DATA_HOME=str(root / "data"),
+            env = dict(os.environ, HOME=tmp, DBUS_SESSION_BUS_ADDRESS="", XDG_DATA_HOME=str(root / "data"),
                        XDG_CACHE_HOME=str(root / "cache"), XDG_CONFIG_HOME=str(root / "config"),
                        SSL_CERT_FILE=str(root / "ca.crt"), SSL_CERT_DIR=str(root / "empty"))
             daemon = subprocess.Popen([APP, "--daemon"], env=env)
