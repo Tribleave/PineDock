@@ -2,7 +2,7 @@
 
 ## 运行条件
 
-两个客户端都可以直接从解压目录运行。终端版使用 Ratatui，不依赖 GTK、WebKit、Python 或 Node.js。图形界面使用 Tauri 2，Linux 下需 GTK 3、WebKitGTK 4.1 和可用的图形会话。0.3 的桌面端需要这一组接口，只有 GTK 4 + WebKitGTK 6 的环境需另外安装 4.1。安装了图形依赖也可以在 KDE、XFCE 等桌面使用。建议终端使用 UTF-8、真彩色与中文字体。
+两个客户端都可以直接从解压目录运行。终端版使用 Ratatui，不依赖 GTK、WebKit、Python 或 Node.js。图形界面使用 Tauri 2，Linux 下需 GTK 3、WebKitGTK 4.1 和可用的图形会话。0.4 的桌面端需要这一组接口，只有 GTK 4 + WebKitGTK 6 的环境需另外安装 4.1。安装了图形依赖也可以在 KDE、XFCE 等桌面使用。建议终端使用 UTF-8、真彩色与中文字体。
 
 | 环境 | 运行或构建方式 | 当前验证情况 |
 | --- | --- | --- |

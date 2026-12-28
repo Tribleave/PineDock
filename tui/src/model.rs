@@ -1,3 +1,7 @@
+use crate::transfers;
+use std::time::{Duration, Instant};
+
+const SYNC_INTERVAL: Duration = Duration::from_secs(300);
 use crossterm::event::{KeyCode::*, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 
@@ -84,11 +88,14 @@ impl Target {
 }
 
 enum Listing {
+    Plan,
+    Keep,
     Rows(Vec<Value>),
     Patch(usize),
 }
 
 pub struct Reply {
+    operation_error: Option<String>,
     action: &'static str,
     result: Value,
     state: Option<Value>,
@@ -100,6 +107,11 @@ pub struct Reply {
 impl Job {
     pub fn label(&self) -> &'static str {
         match self.action {
+            "upload_plan" => "正在检查上传目标",
+            "sync_plan" => "正在比较本机与云端目录",
+            "sync_apply" => "正在执行传输计划",
+            "sync_tick" => "正在自动同步",
+            "sync_stop" => "正在关闭自动同步",
             "connect" => "正在连接群晖 Drive",
             "export" => "正在另存副本",
             "pin" => "正在固定文件",
@@ -119,11 +131,73 @@ impl Job {
         } else {
             None
         };
+        let requested =
+            matches!(self.action, "sync_plan" | "upload_plan").then(|| self.kw["local"].clone());
+        let transfer = matches!(self.action, "sync_apply" | "sync_tick");
+        let mut operation_error = None;
         let mut result = if self.action.is_empty() || self.action == "activity" {
             Value::Null
         } else {
-            call(self.action, self.kw)?
+            match call(self.action, self.kw) {
+                Ok(data) => data,
+                Err(e) if transfer => {
+                    // A partial run may have transferred files and paused the timer.
+                    operation_error = Some(e);
+                    Value::Null
+                }
+                Err(e) if matches!(self.action, "connect" | "space" | "offline" | "demo") => {
+                    // A rejected switch can still have stopped the previous pair.
+                    // Keep the directory in place while reconciling timer state.
+                    let Ok(state) = call("state", json!({})) else {
+                        return Err(e);
+                    };
+                    return Ok(Reply {
+                        action: self.action,
+                        operation_error: Some(e),
+                        result: Value::Null,
+                        state: Some(state),
+                        listing: Ok(Listing::Keep),
+                        path: self.path,
+                        view: self.view,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
         };
+        if matches!(self.action, "sync_stop" | "activity") {
+            // Reviewing activity or stopping a timer should not wait for the NAS.
+            return Ok(Reply {
+                action: self.action,
+                result,
+                state: Some(call("state", json!({}))?),
+                listing: Ok(Listing::Keep),
+                path: self.path,
+                view: self.view,
+                operation_error: None,
+            });
+        }
+        if let Some(requested) = requested {
+            if text(&result["id"]).is_empty()
+                || result["local"] != requested
+                || result["path"] != self.path
+                || !std::path::Path::new(text(&result["local"])).is_absolute()
+                || !result["items"].is_array()
+                || ["upload", "download", "conflicts", "unchanged"]
+                    .iter()
+                    .any(|k| !result[*k].is_u64())
+            {
+                return Err("计划不完整或目标已变化，请重新生成。".into());
+            }
+            return Ok(Reply {
+                action: self.action,
+                result,
+                state: None,
+                listing: Ok(Listing::Plan),
+                path: self.path,
+                view: self.view,
+                operation_error: None,
+            });
+        }
         if let Some(path) = preview_path {
             // Terminal only displays text. Avoid keeping large base64 images in memory.
             if let Some(fields) = result.as_object_mut() {
@@ -147,6 +221,7 @@ impl Job {
                 .is_none_or(|s| s["evictionEpoch"].as_u64() == target.epoch)
             {
                 return Ok(Reply {
+                    operation_error: None,
                     action: self.action,
                     result,
                     state,
@@ -157,7 +232,10 @@ impl Job {
             }
         }
         let listing = if self.view == View::Files {
-            call("list", json!({"path":self.path,"refresh":self.refresh}))
+            call(
+                "list",
+                json!({"path":self.path,"refresh":self.refresh || transfer}),
+            )
         } else {
             call("cached", json!({}))
         }
@@ -174,6 +252,7 @@ impl Job {
         // Listing refresh can retire pinned revisions and remove stale cache rows.
         let state = Some(call("state", json!({}))?);
         Ok(Reply {
+            operation_error,
             action: self.action,
             result,
             state,
@@ -186,6 +265,8 @@ impl Job {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
+    Upload,
+    Sync,
     Login,
     Filter,
     Limit,
@@ -292,6 +373,11 @@ impl Form {
     }
 }
 
+pub struct Review {
+    pub id: String,
+    pub sync: bool,
+}
+
 pub enum Dialog {
     Form(Form),
     Confirm(String, Job),
@@ -299,11 +385,15 @@ pub enum Dialog {
     Article {
         title: String,
         body: String,
+        review: Option<Review>,
         scroll: usize,
     },
 }
 
 pub struct Browser {
+    next_sync: Option<Instant>,
+    stop_pending: bool,
+    sync_issues: String,
     pub state: Value,
     pub entries: Vec<Value>,
     listing_current: bool,
@@ -325,6 +415,9 @@ pub struct Browser {
 impl Default for Browser {
     fn default() -> Self {
         Self {
+            next_sync: None,
+            stop_pending: false,
+            sync_issues: String::new(),
             state: Value::Null,
             entries: vec![],
             listing_current: false,
@@ -346,6 +439,37 @@ impl Default for Browser {
 }
 
 impl Browser {
+    pub fn writable(&self) -> bool {
+        yes(&self.state["online"]) && yes(&self.state["writable"]) && !yes(&self.state["demo"])
+    }
+
+    pub fn automatic(&self) -> bool {
+        self.state["sync"].is_object()
+    }
+
+    pub fn stop_after_current(&mut self) {
+        if self.automatic() && self.busy.is_some() {
+            self.stop_pending = true;
+            self.busy = Some("当前操作结束后停止自动同步");
+        }
+    }
+
+    // The single foreground worker never queues a second pass. Modal dialogs,
+    // including a plan that hasn't been approved yet, always take priority.
+    pub fn automatic_job(&mut self, now: Instant) -> Option<Job> {
+        if self.busy.is_some() {
+            return None;
+        }
+        if std::mem::take(&mut self.stop_pending) && self.automatic() {
+            return Some(self.job("sync_stop", json!({})));
+        }
+        if self.dialog.is_some() || !self.automatic() || !self.writable() || self.next_sync? > now {
+            return None;
+        }
+        self.next_sync = None;
+        Some(self.job("sync_tick", json!({})))
+    }
+
     pub fn current(&self) -> Option<&Value> {
         self.visible
             .get(self.selected)
@@ -428,6 +552,7 @@ impl Browser {
         self.dialog = Some(Dialog::Article {
             title: clean(&title.into()),
             body: body.into(),
+            review: None,
             scroll: 0,
         });
     }
@@ -443,15 +568,57 @@ impl Browser {
                 return;
             }
         };
-        let reset = matches!(r.action, "connect" | "demo" | "space" | "offline");
+        let reset = r.operation_error.is_none()
+            && matches!(r.action, "connect" | "demo" | "space" | "offline");
+        if reset {
+            self.sync_issues.clear();
+        }
         let moved = reset || self.path != r.path || self.view != r.view;
         if let Some(state) = r.state {
+            if matches!(r.listing, Ok(Listing::Keep))
+                && state["evictionEpoch"] != self.state["evictionEpoch"]
+            {
+                self.listing_current = false;
+            }
+            if !state["sync"].is_object()
+                || (r.action == "sync_tick" && r.operation_error.is_some())
+            {
+                self.next_sync = None;
+            } else if self.state["sync"] != state["sync"]
+                || r.action == "sync_tick"
+                || (r.action == "sync_apply" && yes(&r.result["auto"]))
+            {
+                self.next_sync = Some(Instant::now() + SYNC_INTERVAL);
+            }
             self.state = state;
-        } else {
+        } else if matches!(r.listing, Ok(Listing::Patch(_))) {
             self.state["stats"] = r.result["stats"].take();
         }
         let mut warn = None;
         let incoming = match r.listing {
+            Ok(Listing::Keep) => None,
+            Ok(Listing::Plan) => {
+                if moved || self.view != View::Files || !self.writable() {
+                    self.fail("目录或连接已变化，请重新生成计划。");
+                    return;
+                }
+                let sync = r.action == "sync_plan";
+                self.dialog = Some(Dialog::Article {
+                    title: if sync {
+                        "双向同步计划"
+                    } else {
+                        "上传计划"
+                    }
+                    .into(),
+                    body: transfers::plan(&r.result, sync, &self.state),
+                    scroll: 0,
+                    review: (sync || num(&r.result["upload"]) > 0).then(|| Review {
+                        id: text(&r.result["id"]).to_owned(),
+                        sync,
+                    }),
+                });
+                return;
+            }
             Ok(Listing::Rows(items)) => {
                 self.listing_current = true;
                 Some(items)
@@ -522,7 +689,31 @@ impl Browser {
                 }
             }
         }
+        if let Some(error) = r.operation_error {
+            self.fail(error);
+            return;
+        }
         self.message = match r.action {
+            "sync_stop" => "已停止自动同步".into(),
+            "sync_apply" | "sync_tick" => {
+                let mut summary = transfers::summary(&r.result);
+                let detail = rows(&r.result["issues"])
+                    .iter()
+                    .map(|v| clean(text(v)))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if r.action == "sync_tick" || yes(&r.result["auto"]) {
+                    // A conflict report must not leave the periodic timer
+                    // suspended behind a modal window.
+                    self.sync_issues = detail;
+                    if !self.sync_issues.is_empty() {
+                        summary.push_str("  ·  a 查看详情");
+                    }
+                } else if !detail.is_empty() {
+                    self.article("传输结果", format!("{summary}\n\n{detail}"));
+                }
+                summary
+            }
             "pin" => "已固定到本机".into(),
             "unpin" => "已取消固定".into(),
             "evict" => "已移除本地副本".into(),
@@ -551,9 +742,10 @@ impl Browser {
             }
             "activity" => {
                 let mut body = format!(
-                    "挂载目录  {}\n{}\n\n近期操作\n",
-                    text(&self.state["mountpoint"]),
-                    text(&self.state["mountReason"])
+                    "挂载目录  {}\n{}\n{}\n近期操作\n",
+                    clean(text(&self.state["mountpoint"])),
+                    clean(text(&self.state["mountReason"])),
+                    transfers::activity(&self.state)
                 );
                 for e in rows(&self.state["activity"]) {
                     body.push_str(&format!(
@@ -561,6 +753,10 @@ impl Browser {
                         text(&e["time"]),
                         clean(text(&e["message"]))
                     ));
+                }
+                if !self.sync_issues.is_empty() {
+                    body.push_str("\n上次自动同步跳过的项目\n");
+                    body.push_str(&self.sync_issues);
                 }
                 self.article("活动记录", body);
                 String::new()
@@ -575,6 +771,8 @@ impl Browser {
     fn open_form(&mut self, purpose: Purpose) {
         let last = &self.state["last"];
         let fields = match purpose {
+            Purpose::Sync => vec![Field::new("本机目录", "")],
+            Purpose::Upload => vec![Field::new("本机文件", "")],
             Purpose::Filter => vec![Field::new("文件名", &self.query)],
             Purpose::Export => {
                 let name = self
@@ -604,6 +802,17 @@ impl Browser {
     fn submit(&mut self, f: &Form) -> Result<Option<Job>, String> {
         let v = |i: usize| f.fields[i].value.as_str();
         Ok(match f.purpose {
+            Purpose::Upload | Purpose::Sync => {
+                let action = if f.purpose == Purpose::Upload {
+                    "upload_plan"
+                } else {
+                    "sync_plan"
+                };
+                Some(self.job(
+                    action,
+                    json!({"local":transfers::absolute(v(0))?,"path":self.path}),
+                ))
+            }
             Purpose::Filter => {
                 self.query = v(0).to_string();
                 self.selected = 0;
@@ -632,17 +841,7 @@ impl Browser {
             }
             Purpose::Export => {
                 let mut kw = file_args(self.current().ok_or("请选择文件。")?);
-                let dest = if let Some(name) = v(0).strip_prefix("~/") {
-                    format!(
-                        "{}/{}",
-                        std::env::var("HOME").map_err(|_| "无法获取主目录。")?,
-                        name
-                    )
-                } else if v(0).starts_with('/') {
-                    v(0).to_string()
-                } else {
-                    return Err("请输入绝对路径，可用 ~/ 表示主目录。".into());
-                };
+                let dest = transfers::absolute(v(0))?;
                 kw["dest"] = Value::String(dest);
                 Some(self.job("export", kw))
             }
@@ -676,8 +875,12 @@ impl Browser {
                         f.edit(key);
                     }
                 }
-                Dialog::Confirm(_, _) => {
-                    if matches!(code, Char('y' | 'Y'))
+                Dialog::Confirm(_, pending) => {
+                    if (code == Char('y') || (code == Char('Y') && pending.action != "sync_apply"))
+                        && key.kind == crossterm::event::KeyEventKind::Press
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                         && let Dialog::Confirm(_, job) = dialog
                     {
                         return Some(job);
@@ -696,7 +899,24 @@ impl Browser {
                     }
                     *i = movement(code, *i, self.page).min(spaces.len().saturating_sub(1));
                 }
-                Dialog::Article { scroll, .. } => {
+                Dialog::Article { scroll, review, .. } => {
+                    if let Some(plan) = review
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && key.kind == crossterm::event::KeyEventKind::Press
+                    {
+                        let auto = code == Char('t') && plan.sync && !self.automatic();
+                        if auto || code == Char('y') {
+                            let job = self.job("sync_apply", json!({"id":plan.id,"auto":auto}));
+                            if auto {
+                                let prompt = "现在同步，以后空闲时每 5 分钟自动双向同步。Shift+Y 或退出停止。";
+                                self.dialog = Some(Dialog::Confirm(prompt.into(), job));
+                                return None;
+                            }
+                            return Some(job);
+                        }
+                    }
                     if matches!(code, Char('q' | '?') | Backspace) {
                         return None;
                     }
@@ -738,7 +958,32 @@ impl Browser {
             }
             Char('/') => self.open_form(Purpose::Filter),
             Char('l') => self.open_form(Purpose::Limit),
-            Char('u') => {
+            Char('u' | 'y')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if self.view != View::Files {
+                    self.fail("请先按 1 回到文件列表，再选择目标目录。");
+                } else if !self.writable() {
+                    self.fail("请按 c 登录可写的 Drive 空间。演示与离线模式不能上传或同步。");
+                } else if code == Char('y') && self.automatic() {
+                    self.fail("请先按 Shift+Y 停止当前自动同步。按 a 查看目录。");
+                } else {
+                    self.open_form(if code == Char('u') {
+                        Purpose::Upload
+                    } else {
+                        Purpose::Sync
+                    });
+                }
+            }
+            Char('Y') => {
+                if self.automatic() {
+                    return Some(self.job("sync_stop", json!({})));
+                }
+                self.fail("当前没有自动同步任务。");
+            }
+            Char('U') => {
                 self.dialog = Some(Dialog::Confirm(
                     "仅清理当前空间未固定的缓存。离线时，这些文件将无法打开。".into(),
                     self.job("release", json!({})),
@@ -859,8 +1104,16 @@ f / v           切换已固定或缓存视图
 p               固定文件，或取消固定
 x               另存副本到新文件
 e               清除此文件的缓存或删除旧版
-u               清理当前空间未固定的缓存
+Shift+U         清理当前空间未固定的缓存
 l               设置所有空间的缓存总上限
+
+上传与同步
+u               上传本机文件到当前 Drive 目录，跳过同名文件
+y               比较本机目录与当前 Drive 目录
+计划中按 y 执行一次，按 t 后再次确认可启用每 5 分钟自动同步。
+Shift+Y         停止后续自动同步，不会中断当前操作
+退出终端也会停止自动同步。自动任务运行时仍可单独上传文件。
+双向同步会将本机变更上传并将云端变更写入本机。跳过冲突，不传播删除。
 
 连接
 c               连接 Synology Drive
@@ -868,7 +1121,7 @@ s               切换空间
 o               断开并打开上次连接的离线副本
 d               打开演示空间
 m               挂载或卸载只读目录
-a               查看挂载状态与活动记录
+a               查看挂载状态、自动同步目录及冲突记录
 q               退出 PineDock
 
 输入框内 Tab 切换字段，Ctrl U 清空当前字段。";

@@ -262,6 +262,18 @@ nav button.current {
   color: var(--accent);
   font-weight: 600;
 }
+nav .sync-task {
+  margin-top: 12px;
+  height: 56px;
+  text-align: left;
+  color: var(--good);
+  background: var(--base);
+  border: 1px solid var(--line);
+}
+nav .sync-task small {
+  margin-top: 2px;
+  font-weight: 400;
+}
 nav svg,
 .foot svg {
   width: 19px;
@@ -947,6 +959,9 @@ code {
 }
 .dialog.wide {
   width: min(760px, 92vw);
+}
+.dialog.transfer-dialog {
+  width: min(548px, 92vw);
 }
 .preview-title {
   margin: 0 25px 18px 0;

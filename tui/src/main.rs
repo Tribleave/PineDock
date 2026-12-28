@@ -1,5 +1,6 @@
 //! PineDock's terminal client. The core lives entirely on one worker thread.
 mod model;
+mod transfers;
 mod ui;
 
 use crossterm::{
@@ -20,10 +21,10 @@ use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-const HELP: &str = "PineDock · 群晖 Drive 只读文件浏览器
+const HELP: &str = "PineDock · 群晖 Drive 终端客户端
 
 用法  pinedock-tui [--demo] [--mountpoint /绝对路径]
 
@@ -32,7 +33,8 @@ const HELP: &str = "PineDock · 群晖 Drive 只读文件浏览器
   --help, -h      查看帮助
   --version, -V   查看版本
 
-进入后按 ? 查看全部快捷键，按 c 登录，按 q 退出。";
+按 c 登录，u 上传，y 预览双向同步计划，Shift+Y 停止自动同步。
+按 ? 查看全部快捷键，按 q 退出。";
 
 struct Options {
     root: PathBuf,
@@ -123,6 +125,9 @@ fn session(jobs: &Sender<Job>, replies: Receiver<Result<Reply, String>>) -> Resu
     let mut dirty = true;
     let mut tiny = false;
     loop {
+        if next.is_none() && !tiny {
+            next = browser.automatic_job(Instant::now());
+        }
         if let Some(job) = next.take() {
             browser.busy = Some(job.label());
             browser.message.clear();
@@ -165,6 +170,9 @@ fn session(jobs: &Sender<Job>, replies: Receiver<Result<Reply, String>>) -> Resu
                 }
                 if tiny && k.code == KeyCode::Char('q') {
                     break;
+                }
+                if browser.busy.is_some() && k.code == KeyCode::Char('Y') {
+                    browser.stop_after_current();
                 }
                 if browser.busy.is_none() && (!tiny || k.code == KeyCode::Esc) {
                     next = browser.key(k);

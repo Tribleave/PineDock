@@ -2,6 +2,7 @@
 //! Shared synchronous command surface for desktop, terminal and FUSE.
 mod cache;
 mod mount;
+mod pairing;
 mod shared;
 mod source;
 use shared::Shared;
@@ -185,7 +186,11 @@ impl Engine {
                 }
             }
             Source::Drive(_) => {
-                self.log("已连接 Drive，当前为只读模式");
+                self.log(if self.source.writable(self.space()) {
+                    "已连接 Drive，可预览上传和双向同步计划"
+                } else {
+                    "已连接 Drive，当前空间为只读"
+                });
                 self.fresh.insert("/".into(), Instant::now());
             }
             Source::Offline => self.log("已切换到离线副本"),
@@ -326,6 +331,7 @@ fn location(path: &Path) -> Result<PathBuf> {
 }
 
 pub struct App {
+    pairing: pairing::Coordinator,
     mount: Mount,
     engine: Arc<Mutex<Engine>>,
     shared: Arc<Shared>,
@@ -364,6 +370,7 @@ impl App {
         engine.select(source)?;
         let engine = Arc::new(Mutex::new(engine));
         Ok(Self {
+            pairing: pairing::Coordinator::default(),
             mount: Mount::new(),
             shared: Arc::new(Shared::new(engine.clone())),
             engine,
@@ -502,9 +509,45 @@ impl App {
         if matches!(action, "connect" | "demo" | "offline" | "space") && self.mount.running() {
             return Err("请先卸载当前空间，再切换连接。".into());
         }
+        if matches!(action, "connect" | "demo" | "offline" | "space") {
+            self.pairing.stop();
+        }
         match action {
+            "upload_plan" | "sync_plan" | "sync_apply" | "sync_tick" | "sync_stop" => {
+                let session = {
+                    let engine = self.lock()?;
+                    pairing::Session {
+                        source: engine.source.clone(),
+                        scope: engine.scope(),
+                        space: engine.space().to_owned(),
+                    }
+                };
+                let result =
+                    self.pairing
+                        .command(action, &kw, &session, &self.root, &self.mountpoint);
+                if matches!(action, "sync_apply" | "sync_tick") {
+                    let mut engine = self.lock()?;
+                    // A lost reply can follow a successful commit. Even a failed
+                    // transfer must invalidate outstanding directory requests.
+                    engine.reset_session();
+                    match &result {
+                        Ok(v) => engine.log(&format!(
+                            "上传 {} 项，下载 {} 项，跳过 {} 项",
+                            v["uploaded"], v["downloaded"], v["conflicts"]
+                        )),
+                        Err(_) => engine.log("传输已停止。请核对两端和同步记录。"),
+                    }
+                }
+                result
+            }
             "state" => {
-                let mut value = self.lock()?.state()?;
+                let mut value = {
+                    let engine = self.lock()?;
+                    let mut value = engine.state()?;
+                    value["writable"] = json!(engine.source.writable(engine.space()));
+                    value["sync"] = self.pairing.state();
+                    value
+                };
                 value["mounted"] = json!(self.mount.running());
                 value["mountReason"] = json!(self.mount.reason());
                 value["mountpoint"] = json!(self.mountpoint.to_string_lossy());

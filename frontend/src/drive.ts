@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { computed, ref } from 'vue';
 
 export type Section = 'all' | 'pins' | 'cache' | 'activity';
-export type Modal = '' | 'login' | 'prefs' | 'preview' | 'clear' | 'mount' | 'evict';
+export type Modal = '' | 'login' | 'prefs' | 'preview' | 'clear' | 'mount' | 'evict' | 'transfer';
 export type FileItem = {
   name: string;
   path: string;
@@ -20,6 +20,8 @@ type State = {
   online: boolean;
   profile: string;
   mounted: boolean;
+  writable?: boolean;
+  sync?: { local: string; path: string } | null;
   mountpoint: string;
   mountReason?: string;
   hasSaved: boolean;
@@ -40,7 +42,8 @@ type FileReply = Preview & {
   evictionEpoch?: number;
 };
 const start: Place = { section: 'all', path: '/' };
-const command = <T = unknown>(action: string, kw: object = {}) => invoke<T>('perform', { action, kw });
+export const command = <T = unknown>(action: string, kw: object = {}) =>
+  invoke<T>('perform', { action, kw });
 export function bytes(size: number) {
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
   let i = 0;
@@ -287,5 +290,9 @@ export function useDrive() {
     switchTo,
     fileAction,
     setting,
+    run,
+    notify,
+    load,
+    update,
   };
 }

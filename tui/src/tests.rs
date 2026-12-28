@@ -405,3 +405,257 @@ fn failed_listing_cannot_mark_old_rows_current_at_a_new_epoch() {
     }
     assert_eq!(b.current().unwrap(), &item);
 }
+
+fn writable_browser() -> Browser {
+    let mut b = browser();
+    b.state["demo"] = json!(false);
+    b.state["online"] = json!(true);
+    b.state["writable"] = json!(true);
+    b
+}
+
+fn review(b: &mut Browser, sync: bool, conflict_only: bool) {
+    let action = if sync { "sync_plan" } else { "upload_plan" };
+    key(b, Char(if sync { 'y' } else { 'u' }));
+    b.paste("/临时 文件");
+    let request = key(b, Enter).unwrap();
+    let mut calls = vec![];
+    let mut items = vec![];
+    if !conflict_only {
+        items.push(json!({"path":"new.txt","action":"upload","reason":"仅本机存在"}));
+    }
+    if sync || conflict_only {
+        items.push(json!({"path":"same.txt","action":"conflict","reason":"两端不一致\u{1b}[2J"}));
+    }
+    b.complete(request.execute(|name,kw|{
+        calls.push(name.to_owned());
+        assert_eq!(kw,json!({"path":"/","local":"/临时 文件"}));
+        Ok(json!({"id":"example-id","path":"/","local":"/临时 文件",
+            "upload":u8::from(!conflict_only),"download":0,"conflicts":u8::from(sync||conflict_only),
+            "unchanged":0,"items":items}))
+    }));
+    assert_eq!(calls, [action]);
+    assert!(!b.error, "{}", b.message);
+}
+
+fn apply(b: &mut Browser, automatic: bool) {
+    if automatic {
+        assert!(key(b, Char('t')).is_none());
+        assert!(matches!(b.dialog, Some(model::Dialog::Confirm(..))));
+    }
+    let apply = key(b, Char('y')).unwrap();
+    assert_eq!(apply.action, "sync_apply");
+    assert_eq!(apply.kw, json!({"id":"example-id","auto":automatic}));
+    let mut state = b.state.clone();
+    if automatic {
+        state["sync"] = json!({"local":"/临时 文件","path":"/"});
+    }
+    let mut calls = vec![];
+    b.complete(apply.execute(|name, kw| {
+        calls.push(name.to_owned());
+        Ok(match name {
+            "sync_apply" => {
+                json!({"uploaded":1,"downloaded":0,"conflicts":0,"issues":[],"auto":automatic})
+            }
+            "list" => {
+                assert_eq!(kw["refresh"], true);
+                json!({"entries":[]})
+            }
+            "state" => state.clone(),
+            _ => unreachable!(),
+        })
+    }));
+    assert_eq!(calls, ["sync_apply", "list", "state"]);
+    assert!(!b.error, "{}", b.message);
+}
+
+#[test]
+fn transfer_keys_enforce_writable_context_and_retain_cache_clear() {
+    with_demo(|_, b| {
+        for code in ['u', 'y'] {
+            assert!(key(b, Char(code)).is_none());
+            assert!(b.dialog.is_none() && b.error);
+        }
+        key(b, Char('U'));
+        assert_eq!(key(b, Char('y')).unwrap().action, "release");
+    });
+    let mut b = writable_browser();
+    b.view = model::View::Cached;
+    key(&mut b, Char('u'));
+    assert!(b.error && b.dialog.is_none());
+    b.view = model::View::Files;
+    key(&mut b, Char('y'));
+    b.paste("relative/path");
+    assert!(key(&mut b, Enter).is_none());
+    assert!(b.error && b.dialog.is_some());
+}
+
+#[test]
+fn review_defaults_to_no_writes_and_renders_conflicts() {
+    let mut b = writable_browser();
+    review(&mut b, true, false);
+    for (w, h) in [(26, 9), (54, 16), (115, 38)] {
+        let shown = screen(&mut b, w, h);
+        assert!(!shown.contains('\u{1b}'));
+        if w > 100 {
+            assert!(shown.contains("same.txt"));
+            assert!(shown.find("same.txt") < shown.find("new.txt"));
+            assert!(shown.replace(' ', "").contains("不传播删除"));
+        }
+    }
+    assert!(key(&mut b, Enter).is_none());
+    assert!(key(&mut b, Esc).is_none());
+    assert!(b.dialog.is_none());
+    review(&mut b, true, false);
+    apply(&mut b, false);
+    assert!(!b.automatic());
+    review(&mut b, false, true);
+    assert!(key(&mut b, Char('y')).is_none());
+    key(&mut b, Esc);
+    review(&mut b, false, false);
+    assert!(key(&mut b, Char('t')).is_none());
+    apply(&mut b, false);
+}
+
+#[test]
+fn automatic_sync_requires_confirmation_runs_only_when_idle_and_can_stop() {
+    use std::time::Instant;
+    let mut b = writable_browser();
+    review(&mut b, true, false);
+    key(&mut b, Char('t'));
+    key(&mut b, Esc);
+    assert!(!b.automatic());
+    review(&mut b, true, false);
+    apply(&mut b, true);
+    let now = Instant::now();
+    let due = now + Duration::from_secs(301);
+    assert!(b.automatic_job(now + Duration::from_secs(299)).is_none());
+    key(&mut b, Char('y'));
+    assert!(b.error && b.dialog.is_none());
+    key(&mut b, Char('u'));
+    assert!(b.dialog.is_some());
+    assert!(b.automatic_job(due).is_none());
+    key(&mut b, Esc);
+    b.busy = Some("请求");
+    assert!(b.automatic_job(due).is_none());
+    b.busy = None;
+    let tick = b.automatic_job(due).unwrap();
+    assert_eq!(tick.action, "sync_tick");
+    assert!(b.automatic_job(due).is_none());
+    let state = b.state.clone();
+    b.complete(tick.execute(|name, kw| {
+        Ok(match name {
+            "sync_tick" => {
+                json!({"uploaded":0,"downloaded":2,"conflicts":0,"auto":true,"issues":[]})
+            }
+            "list" => {
+                assert_eq!(kw["refresh"], true);
+                json!({"entries":[]})
+            }
+            "state" => state.clone(),
+            _ => unreachable!(),
+        })
+    }));
+    assert!(b.automatic());
+    let stop = key(&mut b, Char('Y')).unwrap();
+    assert_eq!(stop.action, "sync_stop");
+    b.complete(stop.execute(|name, _| {
+        Ok(match name {
+            "sync_stop" => json!({}),
+            "state" => json!({"sync":null}),
+            _ => unreachable!(),
+        })
+    }));
+    assert!(!b.automatic());
+    assert!(b.automatic_job(due + Duration::from_secs(900)).is_none());
+}
+
+#[test]
+fn failed_pass_reloads_partial_changes_and_stops_the_timer() {
+    use std::time::Instant;
+    let mut b = writable_browser();
+    review(&mut b, true, false);
+    apply(&mut b, true);
+    let due = Instant::now() + Duration::from_secs(301);
+    let tick = b.automatic_job(due).unwrap();
+    b.complete(tick.execute(|name, kw| match name {
+        "sync_tick" => Err("传输中断".into()),
+        "list" => {
+            assert_eq!(kw["refresh"], true);
+            Ok(json!({"entries":[{"name":"partial"}]}))
+        }
+        "state" => Ok(json!({"writable":true,"online":true,"sync":null})),
+        _ => unreachable!(),
+    }));
+    assert!(b.error && b.message == "传输中断");
+    assert_eq!(b.current().unwrap()["name"], "partial");
+    assert!(!b.automatic());
+    assert!(b.automatic_job(due + Duration::from_secs(900)).is_none());
+}
+
+#[test]
+fn stop_during_auto_waits_for_inflight_request() {
+    use std::time::Instant;
+    let mut b = writable_browser();
+    review(&mut b, true, false);
+    apply(&mut b, true);
+    let due = Instant::now() + Duration::from_secs(301);
+    let tick = b.automatic_job(due).unwrap();
+    b.busy = Some(tick.label());
+    b.stop_after_current();
+    assert!(b.automatic_job(due).is_none());
+    let state = b.state.clone();
+    b.complete(tick.execute(|name, _| {
+        Ok(match name {
+            "sync_tick" => json!({"auto":true,"issues":["冲突已跳过"]}),
+            "list" => json!({"entries":[]}),
+            "state" => state.clone(),
+            _ => unreachable!(),
+        })
+    }));
+    assert!(b.dialog.is_none());
+    assert!(b.message.contains("查看详情"));
+    let stop = b.automatic_job(due).unwrap();
+    assert_eq!(stop.action, "sync_stop");
+}
+
+#[test]
+fn malformed_or_wrong_target_plans_never_show_approval() {
+    let mut b = writable_browser();
+    for value in [
+        json!({}),
+        json!({"id":"bad","path":"/different","local":"/sample","items":[],"upload":1,"download":0,"unchanged":0,"conflicts":0}),
+    ] {
+        key(&mut b, Char('u'));
+        b.paste("/sample");
+        let request = key(&mut b, Enter).unwrap();
+        b.complete(request.execute(|name, _| {
+            assert_eq!(name, "upload_plan");
+            Ok(value.clone())
+        }));
+        assert!(b.error);
+        assert!(b.dialog.is_none());
+    }
+}
+
+#[test]
+fn failed_space_switch_checks_whether_core_stopped_the_timer() {
+    use std::time::Instant;
+    let mut b = writable_browser();
+    review(&mut b, true, false);
+    apply(&mut b, true);
+    b.path = "/original".into();
+    let job = b.job("space", json!({"id":"other"}));
+    b.complete(job.execute(|a, _| match a {
+        "space" => Err("空间不可用".into()),
+        "state" => Ok(json!({"online":true,"writable":true,"sync":null})),
+        _ => unreachable!(),
+    }));
+    assert!(b.error);
+    assert_eq!(b.path, "/original");
+    assert!(!b.automatic());
+    assert!(
+        b.automatic_job(Instant::now() + Duration::from_secs(301))
+            .is_none()
+    );
+}

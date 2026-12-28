@@ -85,6 +85,49 @@ pub struct Channel {
 }
 
 impl Channel {
+    /// Sends one immutable snapshot through a bounded buffer. A failed/cancelled
+    /// call leaves the channel unusable; its pool guard must not mark it reusable.
+    pub(crate) async fn send_binary<R: AsyncRead + Unpin>(
+        &mut self,
+        obj: &PObject,
+        source: &mut R,
+        expected_sha256: &[u8; 32],
+    ) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut actual = Sha256::new();
+        let (prefix, suffix, length) = pstream::binary_parts(obj)?;
+        let mut header = Vec::from(frame::MAGIC.to_be_bytes());
+        header.extend_from_slice(&[frame::VERSION, frame::SCMD_REQUEST, 0, 0]);
+        self.writer.write_all(&header).await?;
+        self.writer.write_all(&prefix).await?;
+        let mut remaining = length;
+        let mut buffer = vec![0u8; 65536];
+        while remaining > 0 {
+            let take = remaining.min(buffer.len() as u64) as usize;
+            let take = crate::flow::allowance(crate::flow::Direction::Upload, take).await;
+            let n = source.read(&mut buffer[..take]).await?;
+            if n == 0 {
+                return Err(Error::Decode("upload snapshot truncated".into()));
+            }
+            actual.update(&buffer[..n]);
+            self.writer.write_all(&buffer[..n]).await?;
+            crate::flow::advance(crate::flow::Direction::Upload, n);
+            remaining -= n as u64;
+        }
+        let mut extra = [0u8; 1];
+        if source.read(&mut extra).await? != 0 {
+            return Err(Error::Decode("upload snapshot grew".into()));
+        }
+        // Do not complete the request if the caller's snapshot changed.
+        if &<[u8; 32]>::from(actual.finalize()) != expected_sha256 {
+            return Err(Error::Decode("upload snapshot changed".into()));
+        }
+        self.writer.write_all(&suffix).await?;
+        self.writer.flush().await?;
+        self.last_active = Instant::now();
+        Ok(())
+    }
     /// Connect to a Synology Drive server.
     /// If TLS is requested, performs the `encrypt_channel` upgrade before the TLS handshake.
     pub async fn connect(

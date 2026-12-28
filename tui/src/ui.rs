@@ -143,12 +143,21 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
     line(f, 0, y, w, title);
     if w >= 48 {
         let mounted = yes(&b.state["mounted"]);
-        let hint = if mounted {
+        let hint = if b.automatic() {
+            "自动同步   Y 停止"
+        } else if mounted {
             "● 已挂载   m 卸载"
         } else {
-            "只读模式   m 挂载"
+            "m 只读挂载"
         };
-        put(f, w - 19, y, 18, hint, fg(if mounted { MINT } else { DIM }));
+        put(
+            f,
+            w - 19,
+            y,
+            18,
+            hint,
+            fg(if mounted || b.automatic() { MINT } else { DIM }),
+        );
     }
     let top = title_height;
     let bottom = h - 2;
@@ -376,6 +385,8 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         ("↵", "打开"),
         ("c", "登录"),
         ("/", "筛选"),
+        ("u", "上传"),
+        ("y", "同步"),
         ("p", "固定"),
         ("x", "另存"),
         ("r", "刷新"),
@@ -383,6 +394,11 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
         ("a", "活动"),
         ("l", "上限"),
     ] {
+        if matches!(key, "u" | "y")
+            && (!b.writable() || b.view != View::Files || (key == "y" && b.automatic()))
+        {
+            continue;
+        }
         let size = key.width() + name.width() + 4;
         if remaining < size {
             break;
@@ -544,6 +560,7 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
             title,
             body,
             scroll,
+            review,
         } => {
             let lines = wrapped(body, width);
             *scroll = (*scroll).min(lines.len().saturating_sub(cap));
@@ -556,12 +573,26 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 };
                 put(f, x, y + 2 + i as u16, width, l, style);
             }
-            let info = format!(
-                "↑↓ 滚动   Esc 返回    {} / {}",
-                (*scroll + cap).min(lines.len()),
-                lines.len()
+            let info = match review {
+                Some(plan) if plan.sync && width >= 40 => {
+                    "y 执行一次   t 自动同步   Esc 取消   ↑↓ 滚动".to_string()
+                }
+                Some(plan) if plan.sync => "y执行 t自动 Esc取消".to_string(),
+                Some(_) => "y 确认上传  Esc 取消".to_string(),
+                None => format!(
+                    "↑↓ 滚动   Esc 返回    {} / {}",
+                    (*scroll + cap).min(lines.len()),
+                    lines.len()
+                ),
+            };
+            put(
+                f,
+                x,
+                base,
+                width,
+                &info,
+                fg(if review.is_some() { MINT } else { DIM }),
             );
-            put(f, x, base, width, &info, fg(DIM));
         }
         Dialog::Choose(index) => {
             put(f, x, y, width, "选择空间", strong(MINT));
@@ -615,6 +646,14 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                     "连接 Synology Drive",
                     "直连主机，动态码与 TLS 域名可选。密码与动态码不会保存。",
                 ),
+                Purpose::Sync => (
+                    "双向同步当前目录",
+                    "输入本地目录绝对路径。先比较两端，确认后才同步。",
+                ),
+                Purpose::Upload => (
+                    "上传到当前目录",
+                    "输入本地文件绝对路径。先检查同名文件，确认后才上传。",
+                ),
                 Purpose::Limit => ("缓存总上限", "所有空间共用上限。已固定的文件不会自动清理。"),
                 Purpose::Export => ("另存副本", "填写新文件的绝对路径。已有文件不会被覆盖。"),
                 Purpose::Filter => ("筛选当前列表", "输入文件名的一部分，按 Esc 取消。"),
@@ -622,6 +661,18 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
             put(f, x, y, width, title, strong(MINT));
             if h >= 10 {
                 put(f, x, y + 1, width, desc, fg(DIM));
+            }
+            let transfer = matches!(form.purpose, Purpose::Upload | Purpose::Sync);
+            if transfer {
+                let target = format!("Drive   {}", clean(&b.path));
+                put(
+                    f,
+                    x,
+                    y + if h >= 10 { 2 } else { 1 },
+                    width,
+                    &fit(&target, width, true),
+                    fg(SKY),
+                );
             }
             let first = y + if h >= 10 { 3 } else { 2 };
             let step = if h >= 17 { 2u16 } else { 1u16 };
@@ -673,7 +724,9 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
             if b.error {
                 put(f, x, base - 1, width, &b.message, fg(AMBER));
             }
-            let enter = if form.active + 1 == form.fields.len() {
+            let enter = if transfer {
+                "预览计划"
+            } else if form.active + 1 == form.fields.len() {
                 "提交"
             } else {
                 "下一项"

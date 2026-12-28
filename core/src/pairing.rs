@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: MIT
+//! Folder reconciliation for explicitly selected paths. A preview never sends
+//! a mutation. An approved plan is single-use and bound to both snapshots.
+//! Missing on one side of an established pair means "stop", never "delete".
+use super::{Result, Source, check_path, field, local, source::Node};
+use disk::{Local, Tree};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+mod disk;
+#[cfg(test)]
+mod tests;
+
+const CHANGED: &str = "目录、账号或文件已发生变化，请重新预览。";
+const TOO_DEEP: &str = "目录嵌套过深，请选择更小的同步范围。";
+const MAX_DEPTH: usize = 128;
+const EXPIRED: &str = "预览已失效，请重新选择文件或同步目录。";
+
+fn leaf(s: &str) -> Result<()> {
+    if matches!(s, "" | "." | "..") || s.contains('/') || s.chars().any(char::is_control) {
+        return Err("名称无效，已停止。".into());
+    }
+    Ok(())
+}
+fn hidden(s: &str) -> bool {
+    s.starts_with('.')
+        || matches!(
+            s,
+            "@eaDir" | "#recycle" | "#snapshot" | "SynologyWorkingDirectory"
+        )
+}
+fn relative(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.into()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+fn join(root: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        root.into()
+    } else {
+        format!("{}/{rel}", root.trim_end_matches('/'))
+    }
+}
+fn hash(input: &impl Serialize) -> Result<String> {
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(input).map_err(|_| "无法识别路径或文件信息。")?)
+    ))
+}
+
+// An upload must use an immutable staging file and conditionally create or
+// update the exact remote identity. There is deliberately no delete operation.
+trait Remote {
+    fn list(&self, path: &str) -> Result<Vec<Node>>;
+    fn get(&self, path: &str, node: &Node, dest: &Path) -> Result<String>;
+    fn put(
+        &self,
+        path: &str,
+        expected: Option<&Node>,
+        file: &Path,
+        parent: Option<&str>,
+    ) -> Result<Node>;
+    fn mkdir(&self, path: &str, parent: Option<&str>) -> Result<Node>;
+}
+
+pub(super) struct Session {
+    pub source: Source,
+    pub space: String,
+    pub scope: String,
+}
+impl Remote for Session {
+    fn list(&self, path: &str) -> Result<Vec<Node>> {
+        self.source.listing(&self.space, path)
+    }
+    fn get(&self, path: &str, node: &Node, dest: &Path) -> Result<String> {
+        self.source.download(&self.space, path, node, dest)
+    }
+    fn put(
+        &self,
+        path: &str,
+        expected: Option<&Node>,
+        file: &Path,
+        parent: Option<&str>,
+    ) -> Result<Node> {
+        self.source
+            .upload(&self.space, path, expected, file, parent)
+    }
+    fn mkdir(&self, path: &str, parent: Option<&str>) -> Result<Node> {
+        self.source.mkdir(&self.space, path, parent)
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Pair {
+    local: PathBuf,
+    path: String,
+    single: bool,
+    scope: String,
+    device: String,
+    remote_root: String,
+}
+impl Pair {
+    fn dir(&self) -> &Path {
+        if self.single {
+            self.local.parent().expect("file has parent")
+        } else {
+            &self.local
+        }
+    }
+    fn name(&self) -> Option<&str> {
+        self.single
+            .then(|| self.local.file_name().unwrap().to_str().unwrap())
+    }
+    fn new(
+        kw: &Value,
+        single: bool,
+        scope: &str,
+        remote: &impl Remote,
+        root: &Path,
+        mount: &Path,
+    ) -> Result<Self> {
+        let path = field(kw, "path")?;
+        check_path(path)?;
+        let local = PathBuf::from(field(kw, "local")?);
+        if !local.is_absolute()
+            || local.file_name().is_none()
+            || local.canonicalize().as_deref().ok() != Some(&local)
+        {
+            return Err("请选择已存在的本机绝对路径，不能使用根目录或符号链接。".into());
+        }
+        if [root, mount]
+            .iter()
+            .any(|p| local.starts_with(p) || p.starts_with(&local))
+            || local
+                .components()
+                .any(|s| s.as_os_str() == ".pinedock-history")
+        {
+            return Err("不能使用 PineDock 的缓存、历史、挂载目录或其父目录。".into());
+        }
+        if single {
+            if !local.is_file() {
+                return Err("请选择普通文件。".into());
+            }
+            leaf(
+                local
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or("文件名无效。")?,
+            )?;
+        } else if !local.is_dir() {
+            return Err("请选择本地目录。".into());
+        }
+        let mut pair = Self {
+            local,
+            path: path.into(),
+            single,
+            scope: scope.into(),
+            device: String::new(),
+            remote_root: anchor(remote, path)?,
+        };
+        pair.device = Tree::open(pair.dir())?.identity()?;
+        Ok(pair)
+    }
+    fn key(&self) -> Result<String> {
+        hash(&(&self.scope, &self.path, &self.local))
+    }
+}
+
+fn anchor(remote: &impl Remote, path: &str) -> Result<String> {
+    if path == "/" {
+        return Ok("/".into());
+    }
+    let (parent, name) = path.rsplit_once('/').ok_or(CHANGED)?;
+    let rows = remote.list(if parent.is_empty() { "/" } else { parent })?;
+    let mut matching = rows.iter().filter(|n| n.name == name);
+    let node = matching.next().ok_or(CHANGED)?;
+    if !node.dir || node.id.is_empty() || matching.next().is_some() {
+        return Err(CHANGED.into());
+    }
+    Ok(node.id.clone())
+}
+
+fn scan_remote(remote: &impl Remote, pair: &Pair) -> Result<BTreeMap<String, Node>> {
+    if anchor(remote, &pair.path)? != pair.remote_root {
+        return Err(CHANGED.into());
+    }
+    let mut out = BTreeMap::new();
+    let mut pending = vec![(String::new(), 0)];
+    let mut ids = HashSet::new();
+    while let Some((prefix, depth)) = pending.pop() {
+        for n in remote.list(&join(&pair.path, &prefix))? {
+            if pair.name().is_some_and(|name| name != n.name) || (!pair.single && hidden(&n.name)) {
+                continue;
+            }
+            leaf(&n.name)?;
+            if n.id.is_empty() || n.version.is_empty() || n.size < 0 || !ids.insert(n.id.clone()) {
+                return Err("远端标识无效或重复，已停止。".into());
+            }
+            let rel = relative(&prefix, &n.name);
+            if n.dir && !pair.single {
+                if depth >= MAX_DEPTH {
+                    return Err(TOO_DEEP.into());
+                }
+                pending.push((rel.clone(), depth + 1));
+            }
+            if out.insert(rel, n).is_some() {
+                return Err("远端存在重名项目，已停止。".into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Serialize)]
+struct Base {
+    id: String,
+    version: String,
+    hash: String,
+    dir: bool,
+}
+impl Base {
+    fn new(node: &Node, hash: &str) -> Self {
+        Self {
+            id: node.id.clone(),
+            version: node.version.clone(),
+            hash: hash.into(),
+            dir: node.dir,
+        }
+    }
+}
+fn sql<T>(r: rusqlite::Result<T>) -> Result<T> {
+    r.map_err(|_| "无法读取或保存同步记录，请检查数据目录。".into())
+}
+struct Journal {
+    db: Connection,
+    key: String,
+}
+impl Journal {
+    fn open(root: &Path, pair: &Pair) -> Result<Self> {
+        let path = root.join("pairs.sqlite3");
+        if path.is_symlink() {
+            return Err("同步记录不能是符号链接。".into());
+        }
+        let db = sql(Connection::open(path))?;
+        sql(db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS bindings(
+            key TEXT PRIMARY KEY,device TEXT NOT NULL,remote TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS files(
+            key TEXT NOT NULL,path TEXT NOT NULL,id TEXT NOT NULL,version TEXT NOT NULL,
+            digest TEXT NOT NULL,dir INTEGER NOT NULL,PRIMARY KEY(key,path));",
+        ))?;
+        let key = pair.key()?;
+        let binding = sql(db
+            .query_row(
+                "SELECT device,remote FROM bindings WHERE key=?1",
+                [&key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional())?;
+        if let Some((device, remote)) = binding
+            && (device != pair.device || remote != pair.remote_root)
+        {
+            return Err("同步目录已被替换，请核实后选择新的本地目录。".into());
+        }
+        Ok(Self { db, key })
+    }
+    fn read(&self) -> Result<BTreeMap<String, Base>> {
+        let mut stmt = sql(self
+            .db
+            .prepare("SELECT path,id,version,digest,dir FROM files WHERE key=?1"))?;
+        sql(sql(stmt.query_map([&self.key], |r| {
+            Ok((
+                r.get(0)?,
+                Base {
+                    id: r.get(1)?,
+                    version: r.get(2)?,
+                    hash: r.get(3)?,
+                    dir: r.get(4)?,
+                },
+            ))
+        }))?
+        .collect())
+    }
+    fn bind(&mut self, pair: &Pair, settled: &[(String, Base)]) -> Result<()> {
+        let tx = sql(self.db.transaction())?;
+        sql(tx.execute(
+            "INSERT OR IGNORE INTO bindings VALUES (?,?,?)",
+            params![self.key, pair.device, pair.remote_root],
+        ))?;
+        for (path, base) in settled {
+            Self::save(&tx, &self.key, path, base)?;
+        }
+        sql(tx.commit())
+    }
+    fn save(db: &Connection, key: &str, path: &str, base: &Base) -> Result<()> {
+        sql(db.execute(
+            "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?)",
+            params![key, path, base.id, base.version, base.hash, base.dir],
+        ))?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Debug, Clone, Copy, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Upload,
+    Download,
+    MkdirRemote,
+    MkdirLocal,
+    Conflict,
+}
+#[derive(Serialize)]
+struct Item {
+    path: String,
+    action: Action,
+    reason: &'static str,
+}
+struct Plan {
+    pair: Pair,
+    tree: Tree,
+    disk: BTreeMap<String, Local>,
+    cloud: BTreeMap<String, Node>,
+    previous: BTreeMap<String, Base>,
+    settled: Vec<(String, Base)>,
+    items: Vec<Item>,
+    unchanged: usize,
+    fingerprint: String,
+    journal: Option<Journal>,
+}
+
+fn same_bytes(
+    remote: &impl Remote,
+    root: &Path,
+    path: &str,
+    n: &Node,
+    file: &Local,
+) -> Result<bool> {
+    let Local::File { size, hash } = file else {
+        return Ok(false);
+    };
+    if *size != n.size as u64 {
+        return Ok(false);
+    }
+    let tmp = local(tempfile::tempdir_in(root))?;
+    let staged = tmp.path().join("received");
+    let got = remote.get(path, n, &staged)?;
+    if disk::digest(&staged, None)?.hash() != Some(&got) {
+        return Err("下载校验未通过。".into());
+    }
+    Ok(&got == hash)
+}
+
+impl Plan {
+    fn build(pair: Pair, remote: &impl Remote, root: &Path) -> Result<Self> {
+        let tree = Tree::open(pair.dir())?;
+        if tree.identity()? != pair.device {
+            return Err(CHANGED.into());
+        }
+        let journal = if pair.single {
+            None
+        } else {
+            Some(Journal::open(root, &pair)?)
+        };
+        let previous = match &journal {
+            Some(j) => j.read()?,
+            None => BTreeMap::new(),
+        };
+        let disk = tree.scan(pair.name())?;
+        let cloud = scan_remote(remote, &pair)?;
+        let fingerprint = hash(&(&pair, &disk, &cloud, &previous))?;
+        let mut plan = Self {
+            pair,
+            tree,
+            disk,
+            cloud,
+            previous,
+            items: vec![],
+            settled: vec![],
+            unchanged: 0,
+            fingerprint,
+            journal,
+        };
+        plan.classify(remote, root)?;
+        Ok(plan)
+    }
+    fn classify(&mut self, remote: &impl Remote, root: &Path) -> Result<()> {
+        use Action::*;
+        let mut blocked = HashSet::<String>::new();
+        let paths: BTreeSet<&String> = self.disk.keys().chain(self.cloud.keys()).collect();
+        for rel in paths {
+            if Path::new(rel)
+                .ancestors()
+                .skip(1)
+                .any(|p| p.to_str().is_some_and(|s| blocked.contains(s)))
+            {
+                continue;
+            }
+            let here = self.disk.get(rel);
+            let there = self.cloud.get(rel);
+            let base = self.previous.get(rel);
+            let mut settled = None;
+            let decision = match (here, there) {
+                (_, Some(_)) if self.pair.single => {
+                    Some((Conflict, "同名项目已存在，单文件上传不会覆盖"))
+                }
+                (Some(Local::Skip), _) => Some((Conflict, "跳过符号链接、特殊文件或其他文件系统")),
+                (Some(_), None) | (None, Some(_)) if base.is_some() => {
+                    Some((Conflict, "一端已移除，保留另一端"))
+                }
+                (Some(Local::Directory(_)), None) => Some((MkdirRemote, "本地新增目录")),
+                (Some(_), None) => Some((Upload, "本地新增文件")),
+                (None, Some(n)) if n.dir => Some((MkdirLocal, "远端新增目录")),
+                (None, Some(_)) => Some((Download, "远端新增文件")),
+                (Some(Local::Directory(_)), Some(n)) if n.dir => {
+                    if base.is_some_and(|b| !b.dir || b.id != n.id) {
+                        Some((Conflict, "目录身份已变化"))
+                    } else {
+                        if base.is_none() {
+                            settled = Some(Base::new(n, ""));
+                        }
+                        None
+                    }
+                }
+                (Some(file @ Local::File { hash, .. }), Some(n)) if !n.dir => {
+                    let mut matched = false;
+                    let choice = match base {
+                        Some(b) if b.dir => Some((Conflict, "上次同步时为目录")),
+                        Some(b) if b.id == n.id && b.version == n.version => {
+                            if *hash == b.hash {
+                                None
+                            } else {
+                                Some((Upload, "仅本地内容有变化"))
+                            }
+                        }
+                        Some(b) if b.id == n.id && *hash == b.hash => {
+                            Some((Download, "仅远端版本有变化"))
+                        }
+                        _ => {
+                            if same_bytes(remote, root, &join(&self.pair.path, rel), n, file)? {
+                                matched = true;
+                                None
+                            } else {
+                                Some((
+                                    Conflict,
+                                    if base.is_some() {
+                                        "两端都已修改或文件被替换"
+                                    } else {
+                                        "首次同名但内容不同"
+                                    },
+                                ))
+                            }
+                        }
+                    };
+                    if matched {
+                        settled = Some(Base::new(n, hash));
+                    }
+                    choice
+                }
+                _ => Some((Conflict, "文件与目录类型不同")),
+            };
+            if let Some((action, reason)) = decision {
+                if action == Conflict {
+                    blocked.insert(rel.clone());
+                }
+                self.items.push(Item {
+                    path: rel.clone(),
+                    action,
+                    reason,
+                });
+            } else {
+                if let Some(b) = settled {
+                    self.settled.push((rel.clone(), b));
+                }
+                self.unchanged += 1;
+            }
+        }
+        Ok(())
+    }
+    fn preview(&self, id: &str) -> Value {
+        let counts = |a, b| {
+            self.items
+                .iter()
+                .filter(|i| i.action == a || i.action == b)
+                .count()
+        };
+        let visible: Vec<_> = self
+            .items
+            .iter()
+            .filter(|i| i.action == Action::Conflict)
+            .chain(self.items.iter().filter(|i| i.action != Action::Conflict))
+            .take(100)
+            .collect();
+        json!({"id":id,"local":self.pair.local,"path":self.pair.path,
+            "upload":counts(Action::Upload,Action::MkdirRemote),
+            "download":counts(Action::Download,Action::MkdirLocal),
+            "conflicts":counts(Action::Conflict,Action::Conflict),"unchanged":self.unchanged,
+            "items":visible})
+    }
+}
+
+impl Plan {
+    fn recheck(&self, remote: &impl Remote) -> Result<()> {
+        let tree = Tree::open(self.pair.dir())?;
+        if tree.identity()? != self.pair.device {
+            return Err(CHANGED.into());
+        }
+        let disk = tree.scan(self.pair.name())?;
+        let cloud = scan_remote(remote, &self.pair)?;
+        if hash(&(&self.pair, &disk, &cloud, &self.previous))? != self.fingerprint {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn parent_id(&self, rel: &str) -> Result<Option<&str>> {
+        if let Some((prefix, _)) = rel.rsplit_once('/') {
+            let n = self.cloud.get(prefix).filter(|n| n.dir).ok_or(CHANGED)?;
+            Ok(Some(&n.id))
+        } else if self.pair.path != "/" {
+            Ok(Some(&self.pair.remote_root))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn step(&mut self, rel: &str, action: Action, remote: &impl Remote, work: &Path) -> Result<()> {
+        use Action::*;
+        let path = join(&self.pair.path, rel);
+        let there = self.cloud.get(rel);
+        let here = self.disk.get(rel);
+        let baseline = match action {
+            Upload => {
+                let file = here.ok_or(CHANGED)?;
+                let tmp = self.tree.snapshot(rel, file, work)?;
+                if let Some(n) = there {
+                    let prev = self.previous.get(rel).ok_or(CHANGED)?;
+                    self.tree.backup_remote(rel, &prev.hash, remote, &path, n)?;
+                }
+                let n = remote.put(&path, there, tmp.path(), self.parent_id(rel)?)?;
+                if n.dir
+                    || n.name != rel.rsplit('/').next().unwrap()
+                    || n.id.is_empty()
+                    || n.version.is_empty()
+                    || there.is_some_and(|old| old.id != n.id)
+                    || n.size as u64 != local(tmp.as_file().metadata())?.len()
+                {
+                    return Err("远端写入结果未确认，已停止。请刷新后核对。".into());
+                }
+                Base::new(&n, file.hash().ok_or(CHANGED)?)
+            }
+            Download => {
+                let n = there.ok_or(CHANGED)?;
+                let got = self.tree.receive(rel, here, remote, &path, n)?;
+                Base::new(n, &got)
+            }
+            MkdirLocal => {
+                self.tree.mkdir(rel)?;
+                Base::new(there.ok_or(CHANGED)?, "")
+            }
+            MkdirRemote => {
+                // Bind children to the identity in the verified receipt, even
+                // if another client replaces the directory immediately after.
+                let n = remote.mkdir(&path, self.parent_id(rel)?)?;
+                if !n.dir || n.id.is_empty() || path.rsplit('/').next() != Some(&n.name) {
+                    return Err(CHANGED.into());
+                }
+                let base = Base::new(&n, "");
+                self.cloud.insert(rel.into(), n);
+                base
+            }
+            Conflict => return Err(CHANGED.into()),
+        };
+        if let Some(j) = &self.journal {
+            Journal::save(&j.db, &j.key, rel, &baseline)?;
+        }
+        Ok(())
+    }
+
+    fn run(mut self, remote: &impl Remote, root: &Path, auto: bool) -> Result<Value> {
+        if let Some(j) = &mut self.journal {
+            j.bind(&self.pair, &self.settled)?;
+        }
+        let (mut uploaded, mut downloaded, mut conflicts) = (0, 0, 0);
+        let mut issues = vec![];
+        for item in std::mem::take(&mut self.items) {
+            if item.action == Action::Conflict {
+                conflicts += 1;
+                if issues.len() < 100 {
+                    issues.push(format!("{} · {}", item.path, item.reason));
+                }
+                continue;
+            }
+            // Ordered paths ensure directory creation precedes child actions.
+            if let Err(e) = self.step(&item.path, item.action, remote, root) {
+                return Err(format!(
+                    "已完成上传 {uploaded} 项、下载 {downloaded} 项。处理「{}」时停止。{e} 请先核对两端，不会自动重发。",
+                    item.path
+                ));
+            }
+            if matches!(item.action, Action::Upload | Action::MkdirRemote) {
+                uploaded += 1;
+            } else {
+                downloaded += 1;
+            }
+        }
+        Ok(
+            json!({"uploaded":uploaded,"downloaded":downloaded,"conflicts":conflicts,"issues":issues,"auto":auto}),
+        )
+    }
+}
+
+struct Review {
+    id: String,
+    created: Instant,
+    plan: Plan,
+}
+
+#[derive(Default)]
+pub(super) struct Coordinator {
+    pending: Option<Review>,
+    automatic: Option<Pair>,
+    sequence: u64,
+}
+impl Coordinator {
+    pub fn state(&self) -> Value {
+        self.automatic
+            .as_ref()
+            .map(|p| json!({"path":p.path,"local":p.local}))
+            .unwrap_or(Value::Null)
+    }
+    pub fn stop(&mut self) {
+        self.pending = None;
+        self.automatic = None;
+    }
+    pub fn command(
+        &mut self,
+        action: &str,
+        kw: &Value,
+        session: &Session,
+        root: &Path,
+        mount: &Path,
+    ) -> Result<Value> {
+        if action == "sync_stop" {
+            self.stop();
+            return Ok(json!({}));
+        }
+        if !session.source.writable(&session.space) || session.source.restore_id().is_empty() {
+            self.stop();
+            return Err("当前空间不支持写入。请连接可写的 Drive 空间。".into());
+        }
+        let scope = hash(&(&session.scope, session.source.restore_id()))?;
+        let result = self.handle(action, kw, &scope, session, (root, mount));
+        if result.is_err() && matches!(action, "sync_apply" | "sync_tick") {
+            self.stop();
+        }
+        result
+    }
+    fn handle(
+        &mut self,
+        action: &str,
+        kw: &Value,
+        scope: &str,
+        remote: &impl Remote,
+        dirs: (&Path, &Path),
+    ) -> Result<Value> {
+        let (root, mount) = dirs;
+        match action {
+            "upload_plan" | "sync_plan" => {
+                self.pending = None;
+                if self.automatic.is_some() && action == "sync_plan" {
+                    return Err("请先暂停当前自动同步。".into());
+                }
+                let pair = Pair::new(kw, action == "upload_plan", scope, remote, root, mount)?;
+                let plan = Plan::build(pair, remote, root)?;
+                self.sequence = self.sequence.wrapping_add(1);
+                let id = hash(&(
+                    &plan.fingerprint,
+                    self.sequence,
+                    std::time::SystemTime::now(),
+                ))?;
+                let result = plan.preview(&id);
+                self.pending = Some(Review {
+                    id,
+                    created: Instant::now(),
+                    plan,
+                });
+                Ok(result)
+            }
+            "sync_apply" => {
+                let review = self.pending.take().ok_or(EXPIRED)?;
+                if review.id != field(kw, "id")?
+                    || review.created.elapsed() > Duration::from_secs(900)
+                    || scope != review.plan.pair.scope
+                {
+                    return Err(EXPIRED.into());
+                }
+                let pair = review.plan.pair.clone();
+                let auto = kw["auto"].as_bool().ok_or("请选择单次或自动同步。")?;
+                if auto && pair.single {
+                    return Err("单次上传不能开启自动同步。".into());
+                }
+                review.plan.recheck(remote)?;
+                let result = review.plan.run(remote, root, auto)?;
+                if auto {
+                    self.automatic = Some(pair)
+                }
+                Ok(result)
+            }
+            "sync_tick" => {
+                self.pending = None;
+                let pair = self.automatic.take().ok_or("没有运行中的同步任务。")?;
+                if pair.scope != scope {
+                    return Err(CHANGED.into());
+                }
+                let result = Plan::build(pair.clone(), remote, root)?.run(remote, root, true)?;
+                self.automatic = Some(pair);
+                Ok(result)
+            }
+            _ => Err("不支持此操作。".into()),
+        }
+    }
+}

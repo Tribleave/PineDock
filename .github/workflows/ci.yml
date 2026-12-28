@@ -56,6 +56,7 @@ jobs:
       - name: Compile and verify both executables
         run: |
           cargo build --locked -p pinedock-desktop -p pinedock-tui
+          cargo test --locked -p pinedock-desktop
           install -m755 target/debug/pinedock-{desktop,tui} bin/
           ./pinedock-linux --doctor
           bin/pinedock-desktop --version

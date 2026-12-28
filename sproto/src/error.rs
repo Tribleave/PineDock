@@ -2,6 +2,10 @@ use crate::pstream::PObject;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("remote write may have committed; refresh before planning any further action")]
+    WriteUnconfirmed,
+    #[error("missing required writable identity or permissions")]
+    WriteRefused,
     #[error("file identity or version changed")]
     StaleFile,
     /// The server no longer accepts the durable cursor; rebuild, never rewind

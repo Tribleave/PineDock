@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! The desktop owns the native save dialog and sends commands to one worker.
-//! Its JS frontend can neither choose an arbitrary export path nor run a shell.
+//! The desktop owns all local path selectors and sends commands to one worker.
+//! The renderer can request a plan but cannot supply a local source or destination.
 use pinedock_core::App;
 use serde_json::{Value, json};
 use std::{
@@ -14,6 +14,34 @@ use tokio::sync::oneshot;
 type Response = Result<Value, String>;
 struct Job(String, Value, oneshot::Sender<Response>);
 struct Client(Sender<Job>);
+
+fn local_path(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .filter(|_| path.is_absolute())
+        .ok_or_else(|| "请选择名称为 UTF-8 的本地绝对路径。".into())
+}
+
+// Whitelist the arguments again at the IPC boundary, including when the
+// renderer tries to supply a local path with a valid plan identifier.
+fn transfer_args(action: &str, kw: &Value, picked: Option<&Path>) -> Response {
+    match action {
+        "upload_plan" | "sync_plan" => {
+            let remote = kw["path"].as_str().ok_or("缺少远端目录。")?;
+            let local = local_path(picked.ok_or("没有选择本地文件或目录。")?)?;
+            Ok(json!({"path":remote,"local":local}))
+        }
+        "sync_apply" => {
+            let id = kw["id"]
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or("缺少传输计划。")?;
+            let auto = kw["auto"].as_bool().ok_or("缺少自动同步选项。")?;
+            Ok(json!({"id":id,"auto":auto}))
+        }
+        "sync_stop" | "sync_tick" => Ok(json!({})),
+        _ => Err("不支持此操作".into()),
+    }
+}
 
 #[tauri::command]
 async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Response {
@@ -35,8 +63,31 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             else {
                 return Ok(json!({"cancelled":true}));
             };
-            kw = json!({"path":kw["path"],"rev":kw["rev"],"dest":dest.path()});
+            kw = json!({"path":kw["path"],"rev":kw["rev"],"dest":local_path(dest.path())?});
             "export"
+        }
+        "upload_plan" | "sync_plan" => {
+            let dialog = rfd::AsyncFileDialog::new();
+            let picked = if action == "upload_plan" {
+                dialog
+                    .set_title("选择要上传的文件 · 下一步预览")
+                    .pick_file()
+                    .await
+            } else {
+                dialog
+                    .set_title("选择双向同步的本地文件夹 · 下一步预览")
+                    .pick_folder()
+                    .await
+            };
+            let Some(picked) = picked else {
+                return Ok(json!({"cancelled":true}));
+            };
+            kw = transfer_args(&action, &kw, Some(picked.path()))?;
+            &action
+        }
+        "sync_apply" | "sync_stop" | "sync_tick" => {
+            kw = transfer_args(&action, &kw, None)?;
+            &action
         }
         "state" | "connect" | "space" | "demo" | "offline" | "list" | "cached" | "pin"
         | "unpin" | "evict" | "preview" | "limit" | "release" | "mount" | "unmount" => &action,
@@ -127,5 +178,31 @@ fn main() {
                 .show();
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_transfer_paths_only_come_from_the_native_picker() {
+        let kw = json!({"path":"/docs","local":"/wrong","dest":"/wrong","id":"test","auto":false});
+        for action in ["upload_plan", "sync_plan"] {
+            assert!(transfer_args(action, &kw, None).is_err());
+            assert!(transfer_args(action, &kw, Some(Path::new("relative"))).is_err());
+            assert_eq!(
+                transfer_args(action, &kw, Some(Path::new("/chosen"))).unwrap(),
+                json!({"path":"/docs","local":"/chosen"})
+            );
+        }
+        assert_eq!(
+            transfer_args("sync_apply", &kw, None).unwrap(),
+            json!({"id":"test","auto":false})
+        );
+        assert!(transfer_args("sync_apply", &json!({"id":"test","auto":"yes"}), None).is_err());
+        for action in ["sync_tick", "sync_stop"] {
+            assert_eq!(transfer_args(action, &kw, None).unwrap(), json!({}));
+        }
     }
 }

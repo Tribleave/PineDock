@@ -45,6 +45,8 @@ import {
   WifiOff,
   Info,
   ArrowDownUp,
+  ArrowLeftRight,
+  Upload,
   Eye,
   EyeOff,
   PanelLeft,
@@ -59,6 +61,9 @@ import moon from './illustrations/moon.svg';
 import lake from './illustrations/lake.svg';
 import coast from './illustrations/coast.svg';
 import { useDrive, stamp, bytes, type Section, type FileItem } from './drive';
+import TransferDialog from './TransferDialog.vue';
+import { useTransfers } from './transfers';
+const drive = useDrive();
 const {
   state,
   entries,
@@ -83,7 +88,8 @@ const {
   switchTo,
   fileAction,
   setting,
-} = useDrive();
+} = drive;
+const { panel, writable, scheduled, next, choose, showTask, apply, pause } = useTransfers(drive);
 const sections = [
   { id: 'all', title: '全部文件', icon: FolderOpen },
   { id: 'pins', title: '已固定', icon: Pin },
@@ -226,7 +232,13 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
           <span class="cut"
             ><b>{{ state.profile }}</b
             ><small>{{
-              state.demo ? '本地示例' : state.online ? '已连接 · 只读' : '离线浏览'
+              state.demo
+                ? '本地示例'
+                : state.online
+                  ? writable
+                    ? '在线 · 读写'
+                    : '在线 · 只读'
+                  : '离线浏览'
             }}</small></span
           >
           <ChevronsUpDown />
@@ -241,6 +253,14 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
             @click="section(item.id)"
           >
             <component :is="item.icon" /><span>{{ item.title }}</span>
+          </button>
+          <button
+            v-if="scheduled"
+            class="sync-task"
+            :title="'查看或暂停自动同步 · ' + scheduled.path"
+            @click="showTask"
+          >
+            <ArrowLeftRight /><span>自动同步<small>每 5 分钟 · 查看任务</small></span>
           </button>
         </nav>
         <div class="spacer"></div>
@@ -317,7 +337,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
         <main @scroll="menu = ''">
           <div class="headline">
             <h1 class="cut">{{ title }}</h1>
-            <span class="readonly"><LockKeyhole />只读</span>
+            <span v-if="!writable" class="readonly"><LockKeyhole />只读</span>
             <div class="spacer"></div>
             <button
               class="btn"
@@ -327,6 +347,21 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
             >
               <Trash2 />清理缓存
             </button>
+            <template v-else-if="writable && tab === 'all'">
+              <button class="btn" @click="dialog('mount')" title="只读挂载">
+                <HardDrive />{{ state.mounted ? '已挂载' : '只读挂载' }}
+              </button>
+              <button
+                class="btn"
+                @click="choose('sync')"
+                :title="scheduled ? '查看或暂停当前任务' : '选择一个本地目录，与当前目录双向同步'"
+              >
+                <ArrowLeftRight />{{ scheduled ? '同步任务' : '双向同步' }}
+              </button>
+              <button class="btn primary" @click="choose('upload')" title="将文件上传到当前目录">
+                <Upload />上传文件
+              </button>
+            </template>
             <template v-else>
               <button class="btn" @click="dialog('mount')">
                 <HardDrive />{{ state.mounted ? '已挂载' : '挂载到本机' }}
@@ -531,13 +566,25 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
       <div v-if="modal && state" class="backdrop" @mousedown.self="!busy && dialog()">
         <div
           class="dialog"
-          :class="{ wide: modal === 'preview' }"
+          :class="{ wide: modal === 'preview', 'transfer-dialog': modal === 'transfer' }"
           role="dialog"
           aria-modal="true"
           aria-labelledby="modal-title"
         >
           <button class="icon close" title="关闭" @click="dialog()" :disabled="!!busy"><X /></button>
-          <template v-if="modal === 'login'">
+          <TransferDialog
+            v-if="modal === 'transfer' && panel"
+            :panel="panel"
+            :space="currentSpace"
+            :server="state.profile"
+            :running="!!scheduled"
+            :next="next"
+            :busy="!!busy"
+            @apply="apply"
+            @close="dialog()"
+            @pause="pause"
+          />
+          <template v-else-if="modal === 'login'">
             <div class="medal"><Server /></div>
             <h2 id="modal-title">连接 Synology Drive</h2>
             <p>使用 NAS 的直连地址。密码和验证码只用于本次连接。</p>
@@ -645,7 +692,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                   <component :is="night ? Moon : Sun" />{{ night ? '深色' : '浅色' }}
                 </button>
               </div>
-              <p>PineDock 0.3.0 · Linux 只读预览版</p>
+              <p>PineDock 0.4.0 · Linux 开发预览版</p>
               <div class="actions">
                 <button type="button" class="btn" @click="dialog()">关闭</button
                 ><button class="btn primary">保存设置</button>

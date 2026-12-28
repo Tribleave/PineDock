@@ -5,7 +5,7 @@ PineDock is independent software, developed with AI assistance. Synology and Syn
 | Component | Origin | License |
 | --- | --- | --- |
 | Application, cache, interfaces, illustrations, demo and FUSE bridge | PineDock contributors | [MIT](LICENSE) |
-| Read-only protocol adaptation | [Drive Native, commit 407cf47](https://github.com/Austrust/drive-native/tree/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/sproto) | [MIT](sproto/LICENSE-drive-native) |
+| Native protocol adaptation | [Drive Native, commit 407cf47](https://github.com/Austrust/drive-native/tree/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/sproto) | [MIT](sproto/LICENSE-drive-native) |
 | Original protocol implementation | [sproto by Miguel Piedrafita](https://github.com/m1guelpf/sproto/tree/c683cc946a9b999fa0d7e18aabc7a5e657b5a8a6) | [MIT](sproto/LICENSE) |
 | Interface icons | [Lucide](https://lucide.dev/license) | ISC and MIT |
 | Desktop | [Tauri](https://github.com/tauri-apps/tauri), [Vue](https://github.com/vuejs/core) | MIT or Apache-2.0 for Tauri, MIT for Vue |

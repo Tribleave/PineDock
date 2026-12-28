@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MIT
-//! Direct read-only Synology Drive transport and compile-time demonstration data.
+//! Direct Synology Drive transport and compile-time demonstration data.
 use crate::{Result, check_path, local};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sproto::{
     Client, Error, TlsMode,
-    actions::list::FileType,
+    actions::list::{FileType, NodeInfo},
     client::{Config, Credentials, MaxChannels, Port},
-    read_session::ReadSession,
+    read_session::{ReadSession, WriteRoot},
 };
 use std::{
+    collections::HashMap,
     fs::OpenOptions,
     io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::Arc,
 };
@@ -49,6 +51,7 @@ pub(crate) enum Source {
 
 pub(crate) struct Drive {
     session: ReadSession,
+    writes: HashMap<String, WriteRoot>,
     runtime: Runtime,
 }
 
@@ -57,6 +60,10 @@ const STALE: &str = "文件已更改或移动，请刷新目录后重试。";
 fn safe(e: Error) -> &'static str {
     match e {
         Error::StaleFile => STALE,
+        Error::WriteRefused => "服务器未授予写入权限或无法确认目标身份，已停止。",
+        Error::WriteUnconfirmed => {
+            "服务器可能已经写入，但未能确认结果。请刷新并核对远端内容，勿直接重试。"
+        }
         Error::Timeout(_) => "连接或读取超时，请检查网络",
         Error::Tls(_) | Error::InvalidConfig(_) => "请检查证书名称、系统信任链及连接参数",
         Error::SessionInvalid => "会话失效，请重新登录",
@@ -81,6 +88,17 @@ fn safe(e: Error) -> &'static str {
 }
 
 impl Drive {
+    fn node(&self, view: u64, n: NodeInfo) -> Result<Node> {
+        Ok(Node {
+            version: self.session.revision(view, &n),
+            id: n.file_id,
+            name: n.name,
+            dir: n.file_type == FileType::Dir,
+            size: n.file_size.try_into().map_err(|_| "文件过大。")?,
+            mtime: n.mtime.try_into().map_err(|_| "时间戳无效。")?,
+        })
+    }
+
     // Runtime::block_on accepts calls from separate synchronous worker
     // threads. The session is shared without holding the Engine lock in I/O.
     pub fn connect(p: &Profile, password: String, otp: String) -> Result<(Self, Vec<Space>)> {
@@ -106,10 +124,14 @@ impl Drive {
             }))
             .map_err(safe)?;
         let mut spaces = Vec::new();
+        let mut writes = HashMap::new();
         let home = runtime.block_on(client.personal_root());
         if let Ok(root) = &home
             && root.download_allowed
         {
+            if let Some(grant) = WriteRoot::personal(root) {
+                writes.insert(root.view_id.to_string(), grant);
+            }
             spaces.push(Space {
                 id: root.view_id.to_string(),
                 name: "我的文件".into(),
@@ -124,6 +146,9 @@ impl Drive {
                     && share.node_id.is_some()
                     && !spaces.iter().any(|s| s.id == id)
                 {
+                    if let Some(grant) = WriteRoot::team(share) {
+                        writes.insert(id.clone(), grant);
+                    }
                     spaces.push(Space {
                         id,
                         name: share.name.clone(),
@@ -143,6 +168,7 @@ impl Drive {
         Ok((
             Self {
                 session: ReadSession::new(client),
+                writes,
                 runtime,
             },
             spaces,
@@ -207,6 +233,71 @@ fn demo_listing(path: &str) -> Result<Vec<Node>> {
 }
 
 impl Source {
+    pub fn restore_id(&self) -> &str {
+        match self {
+            Self::Demo => "demo",
+            Self::Offline => "",
+            Self::Drive(d) => d.session.restore_identity(),
+        }
+    }
+
+    fn write_target(&self, space: &str) -> Result<(&Drive, &WriteRoot)> {
+        let Self::Drive(d) = self else {
+            return Err("演示或离线空间不支持上传。".into());
+        };
+        let root = d
+            .writes
+            .get(space)
+            .ok_or("当前空间缺少写入权限或可验证的根身份。")?;
+        Ok((d, root))
+    }
+
+    pub fn writable(&self, space: &str) -> bool {
+        self.write_target(space).is_ok()
+    }
+
+    pub fn upload(
+        &self,
+        space: &str,
+        path: &str,
+        expected: Option<&Node>,
+        staged: &Path,
+        parent: Option<&str>,
+    ) -> Result<Node> {
+        check_path(path)?;
+        let (d, root) = self.write_target(space)?;
+        let view = space.parse().map_err(|_| "空间标识无效。")?;
+        if expected.is_some_and(|n| n.dir || path.rsplit('/').next() != Some(n.name.as_str())) {
+            return Err(STALE.into());
+        }
+        let base = expected.map(|n| (n.id.as_str(), n.version.as_str()));
+        let file = local(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(staged),
+        )?;
+        if !local(file.metadata())?.is_file() {
+            return Err("只能上传普通文件。".into());
+        }
+        let n = d
+            .runtime
+            .block_on(d.session.upload_at(root, path, base, file, parent))
+            .map_err(safe)?;
+        d.node(view, n)
+    }
+
+    pub fn mkdir(&self, space: &str, path: &str, parent: Option<&str>) -> Result<Node> {
+        check_path(path)?;
+        let (d, root) = self.write_target(space)?;
+        let view = space.parse().map_err(|_| "空间标识无效。")?;
+        let n = d
+            .runtime
+            .block_on(d.session.mkdir_at(root, path, parent))
+            .map_err(safe)?;
+        d.node(view, n)
+    }
+
     pub fn listing(&self, space: &str, path: &str) -> Result<Vec<Node>> {
         check_path(path)?;
         match self {
@@ -218,19 +309,7 @@ impl Source {
                     .runtime
                     .block_on(d.session.list_dir(view, path))
                     .map_err(safe)?;
-                nodes
-                    .into_iter()
-                    .map(|n| {
-                        Ok(Node {
-                            version: d.session.revision(view, &n),
-                            id: n.file_id,
-                            name: n.name,
-                            dir: n.file_type == FileType::Dir,
-                            size: n.file_size.try_into().map_err(|_| "文件过大。")?,
-                            mtime: n.mtime.try_into().map_err(|_| "时间戳无效。")?,
-                        })
-                    })
-                    .collect()
+                nodes.into_iter().map(|n| d.node(view, n)).collect()
             }
         }
     }
@@ -278,6 +357,21 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_network_sources_never_write() {
+        for source in [Source::Demo, Source::Offline] {
+            assert!(!source.writable("home"));
+            assert!(source.mkdir("home", "/new", None).is_err());
+            assert!(
+                source
+                    .upload("home", "/new", None, Path::new("unused"), None)
+                    .is_err()
+            );
+        }
+        assert_eq!(Source::Demo.restore_id(), "demo");
+        assert_eq!(Source::Offline.restore_id(), "");
+    }
 
     #[test]
     fn worker_sources_share_across_threads_and_errors_hide_peer_text() {

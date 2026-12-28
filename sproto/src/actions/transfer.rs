@@ -75,7 +75,7 @@ fn text(o: &PObject, k: &str) -> Result<String> {
         .ok_or_else(|| Error::Decode(format!("missing transfer {k}")))
 }
 
-fn receipt(r: &PObject) -> Result<ContentVersion> {
+pub(crate) fn receipt(r: &PObject) -> Result<ContentVersion> {
     let f = r
         .get("file")
         .ok_or_else(|| Error::Decode("missing transfer file block".into()))?;

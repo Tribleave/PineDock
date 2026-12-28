@@ -149,7 +149,6 @@ mod decode;
 mod encode;
 
 pub use decode::decode_from;
-#[cfg(test)]
 pub(crate) use encode::binary_parts;
 pub use encode::encode;
 

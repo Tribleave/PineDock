@@ -64,7 +64,6 @@ fn encode_integer(v: u64, buf: &mut Vec<u8>) {
     }
 }
 
-#[cfg(test)]
 /// Metadata surrounding exactly one streamed Binary. Contents remain unbuffered.
 pub(crate) fn binary_parts(obj: &PObject) -> Result<(Vec<u8>, Vec<u8>, u64)> {
     fn walk(

@@ -1,11 +1,11 @@
 <div align="center">
   <img src="assets/pinedock.svg" width="76" alt="PineDock">
   <h1>PineDock</h1>
-  <p><strong>在 Linux 上按需打开 Synology Drive 文件</strong></p>
-  <p>桌面浏览图片，终端查看代码。两个界面共用一份离线缓存。</p>
+  <p><strong>Linux 上的 Synology Drive 客户端</strong></p>
+  <p>按需浏览、固定离线副本、上传文件和双向同步。桌面与终端共用一个 Rust 引擎。</p>
   <a href="https://github.com/Tribleave/PineDock/actions/workflows/ci.yml"><img alt="Linux CI" src="https://github.com/Tribleave/PineDock/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-6659df"></a>
-  <img alt="Read-only preview" src="https://img.shields.io/badge/status-read--only_preview-007e76">
+  <img alt="Development preview" src="https://img.shields.io/badge/status-development_preview-007e76">
   <p><a href="docs/README.en.md">English</a> · <a href="#快速开始">快速开始</a> · <a href="docs/LINUX.md">发行版依赖</a> · <a href="CHANGELOG.md">更新记录</a> · <a href="CONTRIBUTING.md">参与开发</a></p>
 </div>
 
@@ -15,7 +15,24 @@
 </picture>
 
 > [!IMPORTANT]
-> **0.3.0 是只读开发预览版。** 本地演示无需账号。真实 NAS 登录和内核挂载仍待实机验证。首次连接建议使用权限受限的测试账号。项目独立于 Synology，不提供上传、远端改名或删除。
+> **0.4.0 是支持写入的开发预览版。** 浏览和挂载仍只读。确认上传或同步计划会修改已选目录，开启自动同步后无需逐轮确认。真实 NAS 兼容性和内核挂载仍待实机验证。请先用有备份的测试副本，勿与其他同步客户端共用本地目录。
+
+## 上传与双向同步
+
+1. 在可写的 Drive 空间打开一个远端目录。选择「上传文件」可把本地文件放到这里，同名时跳过。演示、离线和只读空间不提供写入选项。
+2. 选择「双向同步」，选取一个独立的本地目录。两边的目录内容将按相对路径配对。预览会读取文件信息，必要时还会下载内容进行核对。此时尚未上传或改动两端的文件。
+3. 核对路径和数量。默认只执行一次。勾选自动同步后，程序运行期间每 5 分钟在空闲时检查一次。当前仅支持一个自动任务，切换连接、空间或退出会停止，重启后需再次确认。
+
+<img src="docs/sync.png" width="760" alt="在合成测试目录中预览一次上传、一次下载及一次冲突，自动同步未勾选">
+
+| 对比结果 | 行为 |
+| --- | --- |
+| 新增文件或目录 | 复制到另一端，包括空目录 |
+| 先前已同步，仅一端修改 | 保留先前的内容，再更新另一端 |
+| 首次同名但不同内容、两端同时修改或类型不符 | 跳过并显示冲突，两边原件保留 |
+| 已配对的文件在一端消失 | 保留另一端，不传播删除。改名可能在对端新增副本 |
+
+同步会将选中范围内的文件实际下载到本机。只想按需读取时，使用浏览或只读挂载即可。详见[同步范围、失败处理和恢复](docs/SYNC.md)。
 
 ## 工作方式
 
@@ -67,7 +84,7 @@ make desktop
 
 在桌面点击「连接 NAS」，或在终端按 `c`。输入可直连的域名或 IP、Drive 服务端口（默认 6690）和账号。可配置证书域名与一次性验证码。服务器证书需受系统信任，且与验证域名匹配。
 
-登录后可切换个人或团队空间。重新启动时默认进入上次账号的离线视图。需要刷新远端内容时请重新登录。暂不支持 QuickConnect 中继、自动续期或双向同步。
+登录后可切换个人或团队空间。重新启动时默认进入上次账号的离线视图。需要刷新远端内容时请重新登录。暂不支持 QuickConnect 中继和自动续期。
 
 如需在 Thunar、Dolphin、Files 中查看，选择「挂载到本机」并保持程序运行。请使用同步目录以外的独立空目录，默认是 `~/PineDock`。详见 [FUSE 挂载指南](fuse/README.md)。
 
@@ -78,6 +95,9 @@ make desktop
 | 搜索当前目录 | Ctrl K | `/` |
 | 预览、返回 | 单击文件、Esc | Enter、Esc |
 | 刷新 | Ctrl R | `r` |
+| 上传文件 | 上传文件 | `u` |
+| 双向同步 | 双向同步 → 预览 | `y`，预览后按 `y` 执行一次，或 `t` 后再确认自动同步 |
+| 停止自动同步 | 自动同步任务 → 暂停 | Shift Y |
 | 全部文件、已固定、本机缓存 | 左侧文件库 | `1`、`2`、`3` |
 | 固定或取消固定 | 点击状态或右键菜单 | `p` |
 | 另存新文件 | 更多操作 → 另存副本 | `x` |
@@ -91,16 +111,16 @@ make desktop
 
 - **下载粒度**为整个文件。文件管理器的缩略图或索引服务也可能触发读取。目录索引默认复用 30 秒，可手动刷新。
 - **缓存限额**默认 2 GiB，所有账号共同使用。界面中的用量为当前空间。优先回收较久未使用的普通副本，固定文件可以超过上限。大文件仍需足够的临时磁盘空间。
-- **保存位置**为 `$XDG_DATA_HOME/pinedock-v2`，通常是 `~/.local/share/pinedock-v2`。0.3 沿用 0.2 的缓存目录。文件内容没有额外加密。连接信息、用户名、目录索引和本地副本会留在本机，密码和验证码不写入配置。
+- **保存位置**为 `$XDG_DATA_HOME/pinedock-v2`，通常是 `~/.local/share/pinedock-v2`。0.4 沿用 0.2 和 0.3 的缓存目录。文件内容没有额外加密。连接信息、用户名、目录索引和本地副本会留在本机，密码和验证码不写入配置。
 - **未登记文件**指启动时在缓存对象目录中发现、没有索引记录的普通文件。界面单独显示所有空间合计的字节数，清理时保留，且不计入限额。若原索引丢失，建议先备份数据目录。
-- **预览与导出**支持常见图片与 UTF-8 文本，超过 16 MiB 的文件请导出或通过挂载读取。文本预览最多展示前 128 KiB。导出拒绝覆盖已有文件，修改副本不会写回 NAS。
+- **预览与导出**支持常见图片与 UTF-8 文本，超过 16 MiB 的文件请导出或通过挂载读取。文本预览最多展示前 128 KiB。导出拒绝覆盖已有文件。放入任何同步目录的副本可能被同步程序上传。
 
 ## 开发与验证
 
 | 目录 | 用途 |
 | --- | --- |
 | [core](core/) | Rust 共享引擎、SQLite 索引、内容校验、离线副本和挂载生命周期 |
-| [sproto](sproto/) | 基于 Drive Native 的只读协议实现 |
+| [sproto](sproto/) | 基于 Drive Native 的原生读取、条件上传和建目录协议 |
 | [desktop](desktop/) · [frontend](frontend/) | Tauri 2 窗口与本地 Vue 3、TypeScript 界面 |
 | [tui](tui/) | Ratatui 与 Crossterm 终端客户端 |
 | [fuse](fuse/) | 可选的 libfuse3 只读桥接层 |

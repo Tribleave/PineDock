@@ -46,7 +46,8 @@ pub(crate) struct Fixture {
 
 /// One framed server reply: either a plain pstream object or a metadata /
 /// inline-binary / trailing-metadata triple used by the download action.
-enum Reply {
+pub(crate) enum Reply {
+    Silent,
     Object(PObject),
     Binary {
         metadata: Vec<u8>,
@@ -157,6 +158,12 @@ pub(crate) fn md4_hex(bytes: &[u8]) -> String {
 
 /// Start the fixture listener on an ephemeral loopback port.
 pub(crate) async fn start() -> Fixture {
+    start_custom(None).await
+}
+
+type Responder = Arc<dyn Fn(&PObject, &[u8]) -> Reply + Send + Sync>;
+
+pub(crate) async fn start_custom(responder: Option<Responder>) -> Fixture {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let stats = Arc::new(Mutex::new(ServerStats::default()));
@@ -178,8 +185,9 @@ pub(crate) async fn start() -> Fixture {
             let directories = Arc::clone(&accept_directories);
             let pulls = Arc::clone(&accept_pulls);
             let downloads = Arc::clone(&accept_downloads);
+            let hook = responder.clone();
             tokio::spawn(async move {
-                serve_connection(socket, stats, directories, pulls, downloads).await;
+                serve_connection(socket, stats, directories, pulls, downloads, hook).await;
             });
         }
     });
@@ -198,6 +206,7 @@ async fn serve_connection(
     directories: Directories,
     pulls: PullResponses,
     downloads: Downloads,
+    hook: Option<Responder>,
 ) {
     loop {
         let mut header = [0u8; 8];
@@ -205,15 +214,23 @@ async fn serve_connection(
             return;
         }
         let command = header[5];
-        let Ok(request) = pstream::decode_from(&mut socket, None).await else {
+        let mut body = Vec::new();
+        let Ok(request) = pstream::decode_from(&mut socket, Some(&mut body)).await else {
             return;
         };
-        let Some(reply) =
+        let reply = if let Some(handle) = &hook
+            && matches!(command, frame::SCMD_LIST | frame::SCMD_REQUEST)
+        {
+            handle(&request, &body)
+        } else if let Some(reply) =
             dispatch(command, &request, &stats, &directories, &pulls, &downloads).await
-        else {
+        {
+            reply
+        } else {
             return;
         };
         match reply {
+            Reply::Silent => continue,
             Reply::Object(response) => {
                 let mut wire = Vec::new();
                 if pstream::encode(&response, &mut wire).is_err() {
