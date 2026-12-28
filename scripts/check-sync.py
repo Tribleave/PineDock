@@ -5,6 +5,7 @@
 No NAS, persisted profile, production certificate, or real login is used.
 This is a synthetic peer for one candidate wire format, not hardware proof.
 """
+import copy
 import json
 import os
 import random
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import traceback
+from collections import Counter
 from pathlib import Path
 
 APP = Path(__file__).resolve().parents[1] / "pinedock-linux"
@@ -238,6 +240,77 @@ class Peer(socketserver.ThreadingTCPServer):
         return node.reply()
 
 
+# Keep enough files to cross two 1,000-entry page boundaries. Reuse
+# sample contents but give every file an independent persistent identity.
+TREE_SIZE = 2785
+
+
+class TreePeer(Peer):
+    def __init__(self, directory, initial):
+        super().__init__(directory, initial)
+        self.nodes.clear()
+        self.path = "/codes"
+        self.rev = 1
+        self.pages = Counter()
+        self.link = None
+        self.children = {}
+        samples = [
+            File(9000 + i, f"// sample {i}\nint main(){{return {i};}}\n".encode())
+            for i in range(32)
+        ]
+        for i in range(TREE_SIZE):
+            n = copy.copy(samples[i % len(samples)])
+            n.fid = str(5000 + i)
+            self.children[f"{i:04d}.cpp"] = n
+            self.nodes["id:" + n.fid] = n
+
+    def folder(self):
+        return dict(file_id="111", node_id=1111, sync_id=self.rev, max_id=self.rev,
+                    file_type="dir", is_removed=False, path=self.path, name=self.path[1:],
+                    parent_id="100", file_hash="", file_size=0, mtime=1700000000)
+
+    def serve(self, cmd, request):
+        action = request.get("action", "")
+        if action == "list":
+            path = request["path"]
+            assert request["view_id"] == 9 and request["merge_local"] == 0
+            criteria = request["search_criteria"]
+            offset, limit = criteria["offset"], criteria["limit"]
+            assert limit == 1000
+            self.pages[(path, offset)] += 1
+            link = None
+            if self.link and Path(self.link).parent == Path(path):
+                link = dict(self.folder(), file_id="4900", node_id=5900, file_type="symlink",
+                            path=self.link, name=Path(self.link).name,
+                            parent_id="100" if path == "/" else "111")
+            if path == "/":
+                rows = [self.folder()] + ([link] if link else [])
+                return dict(total_count=len(rows), node_list=rows)
+            assert path == self.path
+            page = list(self.children.items())[offset:offset + limit]
+            nodes = [
+                dict(n.node(self.path + "/" + name), name=name, parent_id="111")
+                for name, n in page
+            ]
+            if link and offset <= TREE_SIZE < offset + limit:
+                nodes.append(link)
+            return dict(total_count=TREE_SIZE + int(link is not None), node_list=nodes)
+        if action == "rename":
+            assert request["src_path"] == self.path and request["dst_path"] == "/archive"
+            assert request["view_id"] == 9 and request["sync_id"] == request["max_id"] == self.rev
+            self.renames.append((self.path, request["dst_path"]))
+            self.path = request["dst_path"]
+            self.rev += 1
+            return self.folder()
+        if action == "download":
+            n = self.nodes[request["path"]]
+            assert request["target_sync_id"] == n.rev and request["sync_id"] == 0
+            self.transfers.append(n.fid)
+            return n.reply(n.data)
+        assert action not in ("remove", "upload", "delete", "mkdir")
+        return super().serve(cmd, request)
+
+
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         conn = self.request
@@ -433,16 +506,72 @@ def exercise(conn, peer, directory, initial):
     print("remote cursor advanced, automatic delta received, reviewed local rename verified", flush=True)
 
 
-def main():
-    if not __debug__:
-        raise RuntimeError("This test requires Python assertions.")
+def exercise_tree(conn, peer, directory, _initial):
+    def call(action, **args):
+        return exchange(conn, [action, args])
+
+    def plan():
+        return call("sync_plan", path="/", local=str(directory))
+
+    def check_all(parent):
+        for name, node in peer.children.items():
+            assert (directory / parent / name).read_bytes() == node.data
+
+    conn.settimeout(240)
+    call("connect", host="127.0.0.1", username="fixture", password="synthetic-only",
+         server_name="localhost", port=peer.server_address[1])
+    p = plan()
+    assert p["download"] == TREE_SIZE + 1 and p["upload"] == p["conflicts"] == 0
+    assert all(peer.pages[("/codes", i)] == 1 for i in (0, 1000, 2000))
+    result = call("sync_apply", id=p["id"], auto=False)
+    assert result["downloaded"] == TREE_SIZE + 1
+    assert result["uploaded"] == result["conflicts"] == 0
+    assert len(set(peer.transfers)) == len(peer.transfers) == TREE_SIZE
+    check_all("codes")
+    peer.transfers.clear()
+    (directory / "codes").rename(directory / "archive")
+    # A link that was not visible in the file browser can still occupy the
+    # target or appear on the last page of the tree after the preview.
+    for extra in ["/archive", "/codes/link"]:
+        staged = plan()
+        assert staged["reviewCount"] == 1
+        peer.link = extra
+        exchange(conn, ["sync_apply", dict(id=staged["id"], auto=False, reviews=[0])], error=True)
+        assert not peer.renames and not peer.transfers
+        peer.link = None
+    peer.pages.clear()
+    p = plan()
+    assert p["download"] == p["upload"] == 0 and p["conflicts"] == p["reviewCount"] == 1
+    assert p["reviews"][0]["count"] == TREE_SIZE + 1
+    result = call("sync_apply", id=p["id"], auto=False, reviews=[0])
+    assert result["moved"] == p["reviews"]
+    assert result["uploaded"] == result["downloaded"] == result["conflicts"] == 0
+    assert peer.renames == [("/codes", "/archive")] and not peer.transfers
+    pages = sum(peer.pages.values())
+    assert pages <= 18, peer.pages
+    result = call("sync_apply", id=plan()["id"], auto=True)
+    assert result["downloaded"] == result["uploaded"] == result["conflicts"] == 0
+    for _ in range(4):
+        result = call("sync_tick")
+        assert result["downloaded"] == result["uploaded"] == result["conflicts"] == 0
+        assert not peer.transfers and len(peer.renames) == 1
+    check_all("archive")
+    assert not (directory / "codes").exists()
+    call("sync_stop")
+    p = plan()
+    assert p["items"] == [] and p["unchanged"] == TREE_SIZE + 1
+    assert not peer.transfers and len(peer.renames) == 1 and not peer.failures
+    print(f"{TREE_SIZE} files via TLS, late links blocked, {pages} listing pages for one reviewed rename, "
+          "four full rescans, zero retransmissions", flush=True)
+
+
+def run(peer_type, scenario, initial):
     version = subprocess.check_output([APP, "--version"], text=True).split()[-1]
-    initial = random.Random(42).randbytes(8 << 20)
     with tempfile.TemporaryDirectory(prefix="pd-") as tmp:
         root = Path(tmp)
         folder = root / "pair"
         folder.mkdir()
-        with Peer(root, initial) as peer:
+        with peer_type(root, initial) as peer:
             thread = threading.Thread(target=peer.serve_forever, daemon=True)
             thread.start()
             env = dict(os.environ, HOME=tmp, XDG_DATA_HOME=str(root / "data"),
@@ -456,7 +585,7 @@ def main():
                     conn.settimeout(90)
                     conn.connect(str(path))
                     exchange(conn, [version, {"Attach": None}])
-                    exercise(conn, peer, folder, initial)
+                    scenario(conn, peer, folder, initial)
                 subprocess.run([APP, "--stop-daemon"], check=True, env=env, timeout=10)
                 assert daemon.wait(timeout=8) == 0
             finally:
@@ -468,4 +597,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if not __debug__:
+        raise RuntimeError("This test requires Python assertions.")
+    run(TreePeer, exercise_tree, b"")
+    run(Peer, exercise, random.Random(42).randbytes(8 << 20))

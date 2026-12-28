@@ -726,6 +726,7 @@ fn review_task_shows_recovery_name_and_sends_only_the_selected_index() {
     }));
     let output = screen(&mut b, 120, 42);
     assert!(output.contains(".pinedock-recycle-abc-b"));
+    assert!(output.replace(' ', "").contains("回收项"));
     assert!(output.contains("MiB"));
 }
 

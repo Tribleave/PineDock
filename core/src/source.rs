@@ -45,6 +45,21 @@ pub(crate) struct Node {
     pub native: Option<(u64, u64)>,
 }
 
+/// A complete directory listing must account for non-transferable names.
+#[derive(Clone)]
+pub(crate) enum Member {
+    Entry(Node),
+    Link(String),
+}
+impl Member {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Entry(n) => &n.name,
+            Self::Link(s) => s,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Source {
     Offline,
@@ -341,13 +356,19 @@ impl Source {
         d.node(view, n)
     }
 
-    pub fn members(&self, space: &str, path: &str) -> Result<Vec<String>> {
+    pub fn members(&self, space: &str, path: &str) -> Result<Vec<Member>> {
         check_path(path)?;
         let (d, _) = self.write_target(space)?;
         let view = space.parse().map_err(|_| "空间标识无效。")?;
         d.runtime
             .block_on(d.session.members_at(view, path))
-            .map_err(|e| safe(e).into())
+            .map_err(safe)?
+            .into_iter()
+            .map(|n| match n.file_type {
+                FileType::Symlink => Ok(Member::Link(n.name)),
+                FileType::File | FileType::Dir => d.node(view, n).map(Member::Entry),
+            })
+            .collect()
     }
 
     pub fn mkdir(&self, space: &str, path: &str, parent: Option<&str>) -> Result<Node> {

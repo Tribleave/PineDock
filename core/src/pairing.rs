@@ -2,7 +2,10 @@
 //! Folder reconciliation for explicitly selected paths. A preview never sends
 //! a mutation. An approved plan is single-use and bound to both snapshots.
 //! Missing entries can only be moved aside by a separately checked selection.
-use super::{Result, Source, check_path, field, local, source::Node};
+use super::{
+    Result, Source, check_path, field, local,
+    source::{Member, Node},
+};
 use disk::{Local, ScanCache, Tree};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
@@ -80,8 +83,8 @@ trait Remote {
         Err(events::UNAVAILABLE.into())
     }
     fn list(&self, path: &str) -> Result<Vec<Node>>;
-    fn members(&self, path: &str) -> Result<Vec<String>> {
-        Ok(self.list(path)?.into_iter().map(|n| n.name).collect())
+    fn members(&self, path: &str) -> Result<Vec<Member>> {
+        Ok(self.list(path)?.into_iter().map(Member::Entry).collect())
     }
     fn rename(&self, _target: RenameTarget<'_>) -> Result<Node> {
         Err("当前连接不支持移动。".into())
@@ -127,7 +130,7 @@ impl Remote for Session {
     fn list(&self, path: &str) -> Result<Vec<Node>> {
         self.source.listing(&self.space, path)
     }
-    fn members(&self, path: &str) -> Result<Vec<String>> {
+    fn members(&self, path: &str) -> Result<Vec<Member>> {
         self.source.members(&self.space, path)
     }
     fn rename(&self, target: RenameTarget<'_>) -> Result<Node> {

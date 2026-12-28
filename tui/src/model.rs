@@ -801,11 +801,17 @@ impl Browser {
                     .join("\n");
                 let moved = transfers::moved(&r.result);
                 if !moved.is_empty() {
+                    let recovery = if rows(&r.result["moved"])
+                        .iter()
+                        .any(|m| text(&m["action"]).starts_with("recycle_"))
+                    {
+                        "\n\n在原目录显示隐藏文件即可查看回收项。"
+                    } else {
+                        ""
+                    };
                     self.article(
                         "移动与回收结果",
-                        format!(
-                            "{summary}\n\n{moved}\n\n在原目录显示隐藏文件即可查看回收项。\n{detail}"
-                        ),
+                        format!("{summary}\n\n{moved}{recovery}\n{detail}"),
                     );
                 } else if yes(&r.result["auto"]) {
                     if !detail.is_empty() {

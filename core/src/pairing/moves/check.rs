@@ -4,42 +4,68 @@ use super::*;
 const EXTRA: &str = "目录含有未核对的文件、隐藏项目或链接，已停止移动。";
 const UNCERTAIN: &str = "移动结果未确认，已冻结新旧路径。请重新核对两端，不会自动重发。";
 
-fn checked_names(names: Vec<String>) -> Result<BTreeSet<String>> {
-    let mut set = BTreeSet::new();
-    for n in names {
-        leaf(&n)?;
-        if !set.insert(n) {
-            return Err(EXTRA.into());
-        }
-    }
-    Ok(set)
-}
-
 impl Plan {
-    /// Read each participating directory in full, including excluded names.
-    /// This is deliberately invoked only for an approved operation or a
-    /// previously recorded intent. Ordinary scans never read hidden files.
-    fn live_cloud(&self, remote: &impl Remote, path: &str) -> Result<BTreeMap<String, Node>> {
-        let mut out = BTreeMap::new();
-        let mut stack = vec![path.to_owned()];
-        let parent = join(&self.pair.path, parent(path));
-        let mut listing = remote
-            .list(&parent)?
-            .into_iter()
-            .filter(|n| n.name == name(path));
-        let top = listing.next().ok_or(CHANGED)?;
-        if listing.next().is_some() {
+    // Use the same fresh listing to prove both presence and absence when
+    // the endpoints share a parent. Never mix two pages from distinct scans.
+    fn cloud_endpoints(
+        &self,
+        remote: &impl Remote,
+        c: &Change,
+        expected: Option<&str>,
+    ) -> Result<Option<Node>> {
+        let (src, dst) = (parent(&c.path), parent(&c.to));
+        let from_name = name(&c.path).to_lowercase();
+        let to_name = name(&c.to).to_lowercase();
+        let mut found = None;
+        for dir in BTreeSet::from([src, dst]) {
+            for member in remote.members(&join(&self.pair.path, dir))? {
+                let key = member.name().to_lowercase();
+                let old = dir == src && key == from_name;
+                let new = dir == dst && key == to_name;
+                if !old && !new {
+                    continue;
+                }
+                if old && new || found.is_some() {
+                    return Err(CHANGED.into());
+                }
+                let path = if old { c.path.as_str() } else { c.to.as_str() };
+                if expected != Some(path) || member.name() != name(path) {
+                    return Err(CHANGED.into());
+                }
+                let Member::Entry(n) = member else {
+                    return Err(EXTRA.into());
+                };
+                found = Some(n);
+            }
+        }
+        if expected.is_some() != found.is_some() {
             return Err(CHANGED.into());
         }
+        Ok(found)
+    }
+
+    /// Each participating directory is read once per verification, including
+    /// excluded names. A hidden child or a symlink stops the entire move.
+    fn live_cloud(
+        &self,
+        remote: &impl Remote,
+        path: &str,
+        top: Node,
+    ) -> Result<BTreeMap<String, Node>> {
+        let mut out = BTreeMap::new();
+        let mut stack = vec![path.to_owned()];
         out.insert(path.to_owned(), top);
         while let Some(dir) = stack.pop() {
             if !out[&dir].dir {
                 continue;
             }
             let absolute = join(&self.pair.path, &dir);
-            let mut names = checked_names(remote.members(&absolute)?)?;
-            for n in remote.list(&absolute)? {
-                if !names.remove(&n.name) || hidden(&n.name) {
+            for member in remote.members(&absolute)? {
+                let Member::Entry(n) = member else {
+                    return Err(EXTRA.into());
+                };
+                leaf(&n.name)?;
+                if hidden(&n.name) {
                     return Err(EXTRA.into());
                 }
                 let p = relative(&dir, &n.name);
@@ -53,24 +79,8 @@ impl Plan {
                     return Err(CHANGED.into());
                 }
             }
-            if !names.is_empty() {
-                return Err(EXTRA.into());
-            }
         }
         Ok(out)
-    }
-
-    fn absent_cloud(&self, remote: &impl Remote, path: &str) -> Result<()> {
-        let folded = name(path).to_lowercase();
-        let parent = join(&self.pair.path, parent(path));
-        if remote
-            .members(&parent)?
-            .iter()
-            .any(|n| n.to_lowercase() == folded)
-        {
-            return Err(CHANGED.into());
-        }
-        Ok(())
     }
 
     fn check_parents(&self, remote: &impl Remote, c: &Change) -> Result<()> {
@@ -126,12 +136,11 @@ impl Plan {
             if local != Some(path.as_str()) {
                 self.tree.require_absent(path)?;
             }
-            if cloud != Some(path.as_str()) {
-                self.absent_cloud(remote, path)?;
-            }
         }
+        let top = self.cloud_endpoints(remote, c, cloud)?;
         let live = cloud
-            .map(|p| self.live_cloud(remote, p))
+            .zip(top)
+            .map(|(p, top)| self.live_cloud(remote, p, top))
             .transpose()?
             .unwrap_or_default();
         if cloud.is_some() && live.len() != c.count {

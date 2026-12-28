@@ -36,20 +36,6 @@ pub(super) fn unique<'a>(rows: &'a [NodeInfo], name: &str) -> Result<Option<&'a 
 }
 
 impl ReadSession {
-    /// Unfiltered membership for a directory operation. A hidden child or a
-    /// symlink must not travel unreviewed inside an otherwise clean subtree.
-    pub async fn members_at(&self, view: u64, path: &str) -> Result<Vec<String>> {
-        validate_path(path)?;
-        Ok(self
-            .client
-            .list_dir(view, path)
-            .await?
-            .into_iter()
-            .filter(|n| !n.is_removed)
-            .map(|n| n.name)
-            .collect())
-    }
-
     pub async fn rename_at(&self, root: &WriteRoot, target: RenameTarget<'_>) -> Result<NodeInfo> {
         let view = root.view;
         let (src, old) = split(target.from)?;

@@ -207,6 +207,7 @@ fn folder_with_2785_files_is_a_single_review_and_one_native_rename() {
         "2785-file directory review plus apply: {} list calls, 1 move, 0 file body transfers",
         l.peer.lists.borrow().len()
     );
+    assert!(l.peer.lists.borrow().len() <= 8);
     for _ in 0..4 {
         let p = l.plan();
         assert_eq!(p["items"], json!([]));

@@ -99,7 +99,7 @@ impl Snapshots {
 type RefreshGates = HashMap<(u64, String), Weak<Gate<()>>>;
 
 /// Verified payload savings, scoped to a single login and view. These
-/// figures exclude metadata, backups, and any failed or unconfirmed writes.
+/// figures include verified backup reads and exclude metadata and failed writes.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeltaStats {
     pub downloads: u64,
@@ -222,15 +222,23 @@ impl ReadSession {
         self.cache()?.invalidate(view, path);
         let listed = Instant::now();
         let mut nodes = self.client.list_dir(view, path).await?;
-        nodes.retain(|n| !n.is_removed && matches!(n.file_type, FileType::File | FileType::Dir));
+        nodes.retain(|n| !n.is_removed);
         self.cache()?.remember(view, path, &nodes, listed);
         Ok(nodes)
     }
 
-    pub async fn list_dir(&self, view: u64, path: &str) -> Result<Vec<NodeInfo>> {
+    /// One fresh, complete inventory for namespace checks. Symbolic links
+    /// count as occupied names, but never enter the readable file cache.
+    pub async fn members_at(&self, view: u64, path: &str) -> Result<Vec<NodeInfo>> {
         validate_path(path)?;
         let _gate = self.gate(view, path)?.lock_owned().await;
         self.fetch(view, path).await
+    }
+
+    pub async fn list_dir(&self, view: u64, path: &str) -> Result<Vec<NodeInfo>> {
+        let mut rows = self.members_at(view, path).await?;
+        rows.retain(|n| matches!(n.file_type, FileType::File | FileType::Dir));
+        Ok(rows)
     }
 
     /// Accept only the version the caller selected. Never fall back to another
@@ -347,6 +355,48 @@ mod tests {
         );
 
         listing
+    }
+
+    #[tokio::test]
+    async fn move_inventory_includes_links_but_never_caches_them_as_files() {
+        let server = start().await;
+        let session = ReadSession::new(server.connect(5).await);
+        let mut deleted = file_node(3, "file");
+        deleted
+            .as_map_mut()
+            .unwrap()
+            .insert("is_removed".into(), 1u64.into());
+        server.set_directory(
+            "/docs",
+            vec![
+                file_node(0, "file"),
+                file_node(1, "dir"),
+                file_node(2, "symlink"),
+                deleted,
+            ],
+        );
+        let members = session.members_at(42, "/docs").await.unwrap();
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[2].file_type, FileType::Symlink);
+        assert!(
+            session
+                .cache()
+                .unwrap()
+                .find(42, "/docs", "f00000")
+                .is_some()
+        );
+        assert!(
+            session
+                .cache()
+                .unwrap()
+                .find(42, "/docs", "f00002")
+                .is_none()
+        );
+        assert_eq!(server.stats().list_calls, 1);
+        let normal = session.list_dir(42, "/docs").await.unwrap();
+        assert_eq!(normal.len(), 2);
+        assert!(normal.iter().all(|n| n.file_type != FileType::Symlink));
+        assert_eq!(server.stats().download_calls, 0);
     }
 
     #[tokio::test]
