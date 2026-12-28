@@ -1,6 +1,6 @@
 # PineDock
 
-[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.7.0/PineDock-0.7.0-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
+[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.7.1/PineDock-0.7.1-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
 
 PineDock is an independent Synology Drive client for Linux. Browse your personal files and team folders together, mount them on demand, or keep selected folders in sync. The Tauri desktop app and Ratatui terminal share one Rust engine, local cache and settings. Both interfaces support English and Simplified Chinese.
 
@@ -11,9 +11,9 @@ PineDock is an independent Synology Drive client for Linux. Browse your personal
 Download the Linux archive and `SHA256SUMS` from the same release. Run the commands below from the download directory.
 
 ```sh
-grep '  PineDock-0.7.0-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.7.0-linux-x86_64.tar.gz
-cd PineDock-0.7.0-linux-x86_64
+grep '  PineDock-0.7.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.7.1-linux-x86_64.tar.gz
+cd PineDock-0.7.1-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux --gui
 ```
@@ -35,7 +35,7 @@ Open **Mount locally**. Each mapping binds a space and a remote directory to a l
 
 ### Tune concurrency
 
-In Advanced during sign-in, or in **Preferences → General**, choose 3–16 connections. The limit applies at the next sign-in and covers all selected spaces. PineDock inherits the [protocol library's default of five](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/sproto/src/client.rs#L138-L144). File transfers can occupy up to three of those five slots, leaving two available for directory and other requests. The pool grows on demand. Increasing this limit does not split one large file into parallel downloads.
+In Advanced during sign-in, or in **Preferences → General**, choose 3–16 connections. The limit applies at the next sign-in and covers all selected spaces. PineDock inherits the [protocol library's default of five](https://github.com/Austrust/drive-native/blob/407cf47dc81a1923fe3b0583be43707fa9ca90b1/crates/sproto/src/client.rs#L138-L144). File transfers can occupy up to three of those five slots, leaving two available for directory and other requests. Use **Reset to 5** to restore the default. Editing the connection count alone leaves cached files untouched. Changes in the sign-in wizard are saved only after a space opens successfully. The pool grows on demand. Increasing this limit does not split one large file into parallel downloads.
 
 The cache has a shared 2 GiB soft limit by default. Pinned versions can exceed it. Synced folders, history, untracked objects and temporary files need additional disk space. Cached data, local history, user names and metadata are stored without additional encryption. The default data directory is `~/.local/share/pinedock-v2` under `XDG_DATA_HOME`. Passwords and one-time codes are never saved to preferences.
 

@@ -969,7 +969,10 @@ impl Browser {
             )],
             Purpose::Channels => vec![Field::new(
                 tr("连接数"),
-                self.state["channels"].as_u64().unwrap_or(5).to_string(),
+                self.state["channels"]
+                    .as_u64()
+                    .unwrap_or_else(|| pinedock_core::channels_default() as u64)
+                    .to_string(),
             )],
             Purpose::Link(i) => {
                 let existing = rows(&self.state["links"]).get(i);
@@ -1023,7 +1026,9 @@ impl Browser {
                 let channels = v(0)
                     .parse::<usize>()
                     .ok()
-                    .filter(|n| (3..=16).contains(n))
+                    .filter(|n| {
+                        (pinedock_core::MIN_CHANNELS..=pinedock_core::MAX_CHANNELS).contains(n)
+                    })
                     .ok_or(tr("常规连接数应在 3 到 16 之间。"))?;
                 Some(self.job("channels", json!({"channels":channels})))
             }

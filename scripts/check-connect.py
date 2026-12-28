@@ -129,10 +129,10 @@ def service(env):
             daemon.wait(timeout=8)
 
 
-def authenticate(call, peer):
+def authenticate(call, peer, **settings):
     endpoint = dict(host="localhost", port=peer.server_address[1])
     assert call("connection_check", **endpoint)["build"] == 16111
-    result = call("authorize", username="example", password="fixture", otp="123452")
+    result = call("authorize", username="example", password="fixture", otp="123452", **settings)
     assert [(r["id"], r["writable"]) for r in result["spaces"]] == [
         ("9", True), ("10", True), ("11", False)]
     return result
@@ -145,6 +145,7 @@ def first_run(mount):
             assert not first["hasSaved"] and not first["canImport"] and not first["demo"]
             assert not call("list", path="/")["entries"] and not peer.commands
             assert first["channels"] == 5
+            assert first["channelPolicy"] == dict(min=3, max=16, default=5, reserved=2)
             assert first["language"] == "system"
             call("language", language="zh-CN")
             assert "常规连接数" in call("channels", channels=20, error=True)
@@ -164,24 +165,28 @@ def first_run(mount):
             assert len(partial["spaces"]) == 1 and "team folders" in partial["warning"]
             call("cancel_login")
             peer.unavailable.clear()
-            authenticate(call, peer)
+            authenticate(call, peer, channels=11)
             call("cancel_login")
+            assert call("state")["channels"] == 4
             call("choose_spaces", ids=["9"], error=True)
-            authenticate(call, peer)
+            call("channels", channels=5)
+            authenticate(call, peer, channels=4)
+            assert call("state")["channels"] == 5
             assert not peer.views and not peer.transfers
             call("choose_spaces", ids=["12"], error=True)
             peer.unavailable.add("list")
             call("choose_spaces", ids=["10"], error=True)
             assert not call("state")["hasSaved"]
             peer.unavailable.clear()
+            assert call("state")["channels"] == 5
             call("choose_spaces", ids=["9", "10", "11"])
             state = call("state")
             assert state["activeChannels"] == 4 and not state["writable"] and state["readOnly"]
             assert [link["name"] for link in state["links"]] == ["Personal", "Studio", "Research"]
             assert peer.views == [9] and not peer.transfers
             call("sync_plan", path="/", local=str(home), error=True)
-            call("channels", channels=8)
-            assert call("state")["activeChannels"] == 4
+            call("general_settings", channels=8)
+            assert call("state")["activeChannels"] == 4 and call("state")["channels"] == 8
             if mount:
                 point = home / "PineDock"
                 call("mount")

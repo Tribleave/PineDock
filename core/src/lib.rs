@@ -89,9 +89,18 @@ struct Settings {
 fn read_only_default() -> bool {
     true
 }
-fn channels_default() -> usize {
+pub const MIN_CHANNELS: usize = sproto::client::MaxChannels::METADATA_RESERVE + 1;
+pub const MAX_CHANNELS: usize = 16;
+pub fn channels_default() -> usize {
     sproto::client::MaxChannels::default().0
 }
+fn checked_channels(value: &Value) -> Result<usize> {
+    usize::try_from(number(value)?)
+        .ok()
+        .filter(|n| (MIN_CHANNELS..=MAX_CHANNELS).contains(n))
+        .ok_or_else(|| tr("常规连接数应在 3 到 16 之间。").into())
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -122,7 +131,7 @@ impl Settings {
         }
         let prefs: Self = serde_json::from_reader(local(File::open(path))?)
             .map_err(|_| tr("无法解析偏好设置。"))?;
-        if !(3..=16).contains(&prefs.channels)
+        if !(MIN_CHANNELS..=MAX_CHANNELS).contains(&prefs.channels)
             || !(1..=1i64 << 60).contains(&prefs.limit)
             || (prefs.last.is_some() && !prefs.spaces.iter().any(|s| s.id == prefs.space))
         {
@@ -277,6 +286,8 @@ impl Engine {
         Ok(json!({
             "language":self.settings.language, "systemLanguage":i18n::system(),
             "readOnly":self.settings.read_only,"channels":self.settings.channels,
+            "channelPolicy":{"min":MIN_CHANNELS,"max":MAX_CHANNELS,"default":channels_default(),
+               "reserved":sproto::client::MaxChannels::METADATA_RESERVE},
             "activeChannels":if let Source::Drive(d)=&self.source{Some(d.channels)}else{None},
             "canImport":connection::can_import(), "reference":self.settings.reference,
             "links":if self.demo(){json!([])}else{json!(self.settings.links)},
@@ -285,6 +296,36 @@ impl Engine {
             "spaces":spaces,"space":self.space(),"stats":self.cache.stats(&self.scope(),self.settings.limit)?,
             "evictionEpoch":self.cache.eviction_epoch(),"activity":self.activity,"last":last,"hasSaved":self.settings.last.is_some(),"nativeReady":true
         }))
+    }
+
+    // Validate both proposed changes before replacing preferences. In particular,
+    // editing only the network budget must never run a cache eviction pass.
+    fn save_budgets(&mut self, channels: Option<&Value>, limit: Option<&Value>) -> Result<()> {
+        let channels = channels
+            .map(checked_channels)
+            .transpose()?
+            .unwrap_or(self.settings.channels);
+        let limit = limit
+            .map(number)
+            .transpose()?
+            .unwrap_or(self.settings.limit);
+        if !(1..=1i64 << 60).contains(&limit) {
+            return Err(tr("缓存容量无效。").into());
+        }
+        let cache_changed = limit != self.settings.limit;
+        if !cache_changed && channels == self.settings.channels {
+            return Ok(());
+        }
+        self.save(Settings {
+            channels,
+            limit,
+            ..self.settings.clone()
+        })?;
+        if cache_changed {
+            self.cache.trim(limit, None)?;
+            self.log(tr("已更新缓存上限"));
+        }
+        Ok(())
     }
 
     fn command(&mut self, action: &str, kw: Value) -> Result<Value> {
@@ -302,16 +343,8 @@ impl Engine {
                 })?;
                 i18n::apply(language);
             }
-            "channels" => {
-                let n = number(&kw["channels"])?;
-                if !(3..=16).contains(&n) {
-                    return Err(tr("常规连接数应在 3 到 16 之间。").into());
-                }
-                self.save(Settings {
-                    channels: n as usize,
-                    ..self.settings.clone()
-                })?;
-            }
+            "channels" => self.save_budgets(Some(&kw["channels"]), None)?,
+            "general_settings" => self.save_budgets(kw.get("channels"), kw.get("limit"))?,
             "links_save" => {
                 if self.demo() || self.settings.last.is_none() {
                     return Err(tr("请先连接服务器。").into());
@@ -340,18 +373,7 @@ impl Engine {
                     })?;
                 }
             }
-            "limit" => {
-                let limit = number(&kw["limit"])?;
-                if !(1..=1i64 << 60).contains(&limit) {
-                    return Err(tr("缓存容量无效。").into());
-                }
-                self.save(Settings {
-                    limit,
-                    ..self.settings.clone()
-                })?;
-                self.cache.trim(limit, None)?;
-                self.log(tr("已更新缓存上限"));
-            }
+            "limit" => self.save_budgets(None, Some(&kw["limit"]))?,
             "release" => {
                 let freed = self.cache.trim(self.settings.limit, Some(&self.scope()))?;
                 self.log(tr("已清理当前空间的未固定缓存"));

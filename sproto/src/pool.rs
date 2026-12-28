@@ -58,7 +58,7 @@ impl Pool {
         // Keep metadata capacity for every transfer: with `max` shared
         // channels, at most `max - 2` transfers may hold one at a time. A
         // smaller pool still allows one transfer.
-        let transfer_lanes = max.saturating_sub(2).max(1);
+        let transfer_lanes = crate::client::MaxChannels(max).transfer_limit();
         Ok(Self {
             config: Arc::new(config),
             channels: Arc::new(Mutex::new(Vec::new())),
@@ -523,6 +523,39 @@ mod lane_tests {
         panic!("condition was not reached");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn supported_pool_sizes_reserve_metadata_and_independent_poll_capacity() {
+        for n in 3..=16 {
+            let pool = Pool::new(test_config(n)).unwrap();
+            {
+                let mut channels = pool.channels.lock().unwrap();
+                for _ in 0..n {
+                    channels.push(dummy_channel());
+                }
+            }
+            *pool.long_poll_channel.lock().unwrap() = Some(dummy_channel());
+            let mut poll = pool.acquire_long_poll().await.unwrap();
+            let _ = poll.channel();
+            let mut transfers = Vec::new();
+            for _ in 0..(n - 2) {
+                transfers.push(pool.acquire_transfer().await.unwrap());
+            }
+            assert_eq!(pool.semaphore.available_permits(), 2);
+            assert!(matches!(
+                pool.acquire_transfer().await,
+                Err(Error::Timeout("native transfer lane wait"))
+            ));
+            let first = pool.acquire().await.unwrap();
+            let second = pool.acquire().await.unwrap();
+            assert_eq!(pool.semaphore.available_permits(), 0);
+            assert_eq!(pool.long_poll.available_permits(), 0);
+            assert_eq!(transfers.len(), n - 2);
+            drop((transfers, first, second, poll));
+            assert_eq!(pool.semaphore.available_permits(), n);
+            assert_eq!(pool.long_poll.available_permits(), 1);
+            assert_eq!(pool.transfers.available_permits(), n - 2);
+        }
+    }
     /// Excess callers are rejected immediately instead of extending the queue.
     #[tokio::test]
     async fn queue_bound_rejects_excess_waiters() {

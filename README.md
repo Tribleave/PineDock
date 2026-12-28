@@ -15,15 +15,15 @@
 </picture>
 
 > [!IMPORTANT]
-> **PineDock 0.7.0 默认只读。** 可同时连接个人空间和多个团队文件夹。上传或双向同步需要先打开写入权限，再确认变更计划。真实 NAS 已验证单文件只读访问。多空间、写入及冲突处理主要使用本机模拟服务验证。启用写入前请保留独立备份，避免与其他客户端共用本机同步目录。
+> **PineDock 0.7.1 默认只读。** 可同时连接个人空间和多个团队文件夹。上传或双向同步需要先打开写入权限，再确认变更计划。真实 NAS 已验证单文件只读访问。多空间、写入及冲突处理主要使用本机模拟服务验证。启用写入前请保留独立备份，避免与其他客户端共用本机同步目录。
 
 ## 快速开始
 
-在 [GitHub Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 **[Linux x86_64 完整包](https://github.com/Tribleave/PineDock/releases/download/v0.7.0/PineDock-0.7.0-linux-x86_64.tar.gz)**，其中包含桌面端、终端端和两个 FUSE 桥接库。解压即可运行，无需管理员权限。可用同页的 `SHA256SUMS` 核对下载。
+在 [GitHub Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 **[Linux x86_64 完整包](https://github.com/Tribleave/PineDock/releases/download/v0.7.1/PineDock-0.7.1-linux-x86_64.tar.gz)**，其中包含桌面端、终端端和两个 FUSE 桥接库。解压即可运行，无需管理员权限。可用同页的 `SHA256SUMS` 核对下载。
 
 ```sh
-tar -xzf PineDock-0.7.0-linux-x86_64.tar.gz
-cd PineDock-0.7.0-linux-x86_64
+tar -xzf PineDock-0.7.1-linux-x86_64.tar.gz
+cd PineDock-0.7.1-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux --gui
 ```
@@ -42,7 +42,7 @@ cd PineDock-0.7.0-linux-x86_64
 
 - **只读挂载**。点击「挂载到本机」，给每个空间或子目录起独立的本地名称。例如 `~/PineDock/Personal`、`~/PineDock/Studio` 和 `~/PineDock/Research` 可以一起出现在 Files、Dolphin 或 Thunar。修改映射前先卸载。移除映射只影响本机入口。[挂载指南](fuse/README.md)
 - **双向同步**。登录时需主动允许上传和双向同步。每个任务分别绑定远端目录和独立的本机目录。切换浏览空间可继续同步其他空间。打开「同步任务」查看各自的状态。
-- **连接与缓存**。同一台 NAS 的空间共享一个引擎、一个连接池和默认 2 GiB 的缓存预算。在登录的高级设置或「偏好设置 → 常规」中将常规连接上限设为 3 至 16。默认 5，文件传输最多占 3，余下 2 个可供目录等请求使用。在线调整下次连接生效。[依据及调度策略](docs/SYNC-DESIGN.md#多空间与连接预算)
+- **连接与缓存**。同一台 NAS 的空间共享一个引擎、一个连接池和默认 2 GiB 的缓存预算。在登录的高级设置或「偏好设置 → 常规」中将常规连接上限设为 3 至 16。默认 5，文件传输最多占 3，余下 2 个可供目录等请求使用。在线调整下次连接生效，点击「恢复默认值 5」可还原。只修改连接数不会清理缓存。[依据及调度策略](docs/SYNC-DESIGN.md#多空间与连接预算)
 - **语言**。登录页和偏好设置均可切换系统默认、简体中文或 English。终端按 `Shift+L`。文件名和团队名称保持原样。
 
 <details>

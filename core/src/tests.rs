@@ -533,3 +533,41 @@ fn shared_cache_limits_and_view_bound_mounts_survive_navigation() {
     assert_eq!(state["channels"], 7);
     assert_eq!(state["activeChannels"], Value::Null);
 }
+
+#[test]
+fn general_settings_are_validated_together_and_channels_never_trim_cache() {
+    let (tmp, mut app) = fixture();
+    let before = app.call("state", json!({})).unwrap();
+    assert_eq!(
+        before["channelPolicy"],
+        json!({"min":3,"max":16,"default":5,"reserved":2})
+    );
+    // Force the object store above its soft target. Editing a connection
+    // preference alone must leave even ordinary cached data untouched.
+    app.lock().unwrap().settings.limit = 1;
+    app.call("general_settings", json!({"channels":8})).unwrap();
+    let only = app.call("state", json!({})).unwrap();
+    assert_eq!(only["channels"], 8);
+    assert_eq!(only["stats"]["limit"], 1);
+    assert_eq!(only["evictionEpoch"], before["evictionEpoch"]);
+    assert_eq!(only["stats"]["used"], before["stats"]["used"]);
+    assert_eq!(only["activity"], before["activity"]);
+    let prefs = || fs::read(tmp.path().join("data/preferences.json")).unwrap();
+    let accepted = prefs();
+    for bad in [
+        json!({"channels":2,"limit":64}),
+        json!({"channels":13,"limit":0}),
+        json!({"channels":3.5,"limit":64}),
+    ] {
+        assert!(app.call("general_settings", bad).is_err());
+        assert_eq!(prefs(), accepted);
+    }
+    app.call("general_settings", json!({"limit":1,"channels":8}))
+        .unwrap();
+    assert_eq!(prefs(), accepted);
+    app.call("general_settings", json!({"limit":2048,"channels":5}))
+        .unwrap();
+    let after = app.call("state", json!({})).unwrap();
+    assert_eq!(after["channels"], 5);
+    assert_eq!(after["stats"]["limit"], 2048);
+}

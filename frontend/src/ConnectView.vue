@@ -32,7 +32,8 @@ const step = ref(0),
   busy = ref(false),
   shown = ref(false);
 const profile = ref({ ...props.state.last }),
-  channels = ref(props.state.channels ?? 5);
+  channels = ref(props.state.channels);
+const policy = props.state.channelPolicy;
 const saved = ref<RecordItem[]>([]),
   reference = ref(props.state.reference ?? '');
 const secret = ref(''),
@@ -75,15 +76,12 @@ function verify(record?: RecordItem) {
   return run(async () => {
     const target = record?.reference ?? reference.value;
     const p = profile.value;
-    if (!Number.isInteger(channels.value) || channels.value < 3 || channels.value > 16)
+    if (!Number.isInteger(channels.value) || channels.value < policy.min || channels.value > policy.max)
       throw t('常规连接数应在 3 到 16 之间。');
     const checked = await command<State['last'] & { build: number }>(
       'connection_check',
       target ? { reference: target } : { host: p.host, port: p.port, server_name: p.server_name },
     );
-    if (channels.value !== props.state.channels) {
-      await command('channels', { channels: channels.value });
-    }
     reference.value = target;
     build.value = checked.build;
     profile.value = {
@@ -104,6 +102,7 @@ function signIn() {
       username: profile.value.username,
       password: secret.value,
       otp: otp.value,
+      channels: channels.value,
     });
     secret.value = '';
     otp.value = '';
@@ -227,10 +226,25 @@ onBeforeUnmount(() => {
                   <label
                     >{{ t('常规连接数')
                     }}<span class="setup-input"
-                      ><input type="number" required min="3" max="16" v-model.number="channels" /></span
+                      ><input
+                        type="number"
+                        required
+                        :min="policy.min"
+                        :max="policy.max"
+                        v-model.number="channels" /></span
                   ></label>
                 </div>
-                <p>{{ t('所有空间共享连接，预留两个位置供目录请求使用。') }}</p>
+                <p>
+                  {{
+                    t(
+                      '所有空间共享连接。可设为 {0}–{1}，默认 {2}，为目录请求预留 {3} 个连接。',
+                      policy.min,
+                      policy.max,
+                      policy.default,
+                      policy.reserved,
+                    )
+                  }}
+                </p>
               </details>
               <button class="btn primary" :disabled="busy">
                 <LoaderCircle v-if="busy" class="rotating" />{{ t('下一步') }}<ArrowRight />

@@ -64,6 +64,7 @@ export function spaceTitle(space: Space) {
 }
 export type State = SyncStatus & {
   channels: number;
+  channelPolicy: { min: number; max: number; default: number; reserved: number };
   activeChannels?: number;
   language?: string;
   systemLanguage?: string;
@@ -138,7 +139,7 @@ export function useDrive() {
     modal = ref<Modal>(''),
     query = ref(''),
     page = ref(1);
-  const channels = ref(5);
+  const channels = ref(0);
   const limit = ref(2),
     gib = 1024 ** 3;
   let timer: number | undefined;
@@ -150,7 +151,7 @@ export function useDrive() {
   function dialog(next: Modal = '') {
     modal.value = next;
     error.value = '';
-    if (next === 'prefs' && state.value) channels.value = state.value.channels ?? 5;
+    if (next === 'prefs' && state.value) channels.value = state.value.channels;
     if (next === 'prefs' && state.value) limit.value = state.value.stats.limit / gib;
     if (next !== 'preview') preview.value = undefined;
   }
@@ -321,26 +322,46 @@ export function useDrive() {
       },
     );
   }
-  function setting(action: 'mount' | 'unmount' | 'limit' | 'release') {
+  function saveGeneral() {
     return run(t('正在更新'), async () => {
-      if (
-        action === 'limit' &&
-        (!Number.isFinite(limit.value) || limit.value <= 0 || limit.value > 1048576)
-      )
-        throw new Error(t('请输入有效的缓存容量。'));
-      if (action === 'limit' && channels.value !== (state.value?.channels ?? 5))
-        await command('channels', { channels: channels.value });
-      const r = await command<{ bytes: number }>(
-        action,
-        action === 'limit' ? { limit: Math.round(limit.value * gib) } : {},
+      const current = state.value;
+      if (!current) return;
+      const { min, max } = current.channelPolicy;
+      if (!Number.isInteger(channels.value) || channels.value < min || channels.value > max)
+        throw t('常规连接数应在 3 到 16 之间。');
+      const budget = Math.round(limit.value * gib);
+      if (!Number.isFinite(budget) || budget < 1 || limit.value > 1048576)
+        throw t('请输入有效的缓存容量。');
+
+      const cacheChanged = budget !== current.stats.limit;
+      const poolChanged = channels.value !== current.channels;
+      if (!cacheChanged && !poolChanged) return dialog();
+      await command('general_settings', {
+        ...(poolChanged ? { channels: channels.value } : {}),
+        ...(cacheChanged ? { limit: budget } : {}),
+      });
+      dialog();
+      // A connection change does not invalidate a directory or evict a file.
+      if (cacheChanged) await load();
+      else await update();
+      notify(
+        poolChanged
+          ? cacheChanged
+            ? t('缓存上限已更新，常规连接数将在下次连接时生效。')
+            : t('常规连接数已保存，下次连接生效')
+          : t('缓存上限已更新'),
       );
+    });
+  }
+  function setting(action: 'mount' | 'unmount' | 'release') {
+    return run(t('正在更新'), async () => {
+      const r = await command<{ bytes: number }>(action);
       dialog();
       await load();
       notify(
         {
           mount: t('已挂载到 ') + state.value?.mountpoint,
           unmount: t('挂载已解除'),
-          limit: t('缓存上限已更新'),
           release: t('已释放 ') + bytes(r.bytes || 0),
         }[action],
       );
@@ -394,6 +415,7 @@ export function useDrive() {
     refresh,
     switchTo,
     fileAction,
+    saveGeneral,
     setting,
     check,
     saveNotifications,

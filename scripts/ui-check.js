@@ -20,7 +20,7 @@ data[2781].name = '文档.pdf';
 data[2781].path = '/文档.pdf';
 const report = {};
 let notifications = {alerts:true,summary:false,updates:false};
-let release = {current:'0.7.0',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
+let release = {current:'0.7.1',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
 const reviewItems = [
   {
     path: 'previous.cpp',
@@ -37,10 +37,11 @@ const reviewItems = [
     directory: true,
   },
 ];
+let poolLimit = 5, cacheLimit = 20000000, settingsSaved = {};
 const stats = () => ({
   used: data[0].cached ? 128 : 0,
   pinned: data[0].pinned ? 128 : 0,
-  limit: 20000000,
+  limit: cacheLimit,
   count: data[0].cached ? 1 : 0,
   untracked: 456,
 });
@@ -110,9 +111,16 @@ window.__TAURI_INTERNALS__ = {
       release = {...release,checked:1780000000,available:true,message:'发现新版本 2.0.0'};
       return copy(release);
     }
+    if (action === 'general_settings') {
+      settingsSaved = copy(kw);
+      if (kw.channels !== undefined) poolLimit = kw.channels;
+      if (kw.limit !== undefined) cacheLimit = kw.limit;
+      return {};
+    }
     if (action === 'state')
       return {
-        demo: !writable,language:"zh-CN",hasSaved:writable,channels:5,links:[],
+        demo: !writable,language:"zh-CN",hasSaved:writable,channels:poolLimit,activeChannels:5,links:[],
+        channelPolicy:{min:3,max:16,default:5,reserved:2},
         notifications:copy(notifications),
         update:copy(release),
         writable,
@@ -341,9 +349,48 @@ async function exercise() {
   $('.row.entry .status').click();
   await until(() => $('.status.pinned'), 'fallback after eviction');
   expectCalls('eviction', ['pin', 'cached', 'state']);
+  await budgets();
   await notificationSettings();
   await transfers();
   document.title = 'OK ' + JSON.stringify(report);
+}
+async function budgets() {
+  async function open() {
+    $('button[title="偏好设置"]').click();
+    await until(() => $('#channel-count'), 'general settings', true);
+  }
+  function edit(input, value) {
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+  }
+  async function save() {
+    $('.preferences form .primary').click();
+    await until(() => !$('.dialog') && !$('.busy'), 'settings saved');
+  }
+  await open();
+  const channels = $('#channel-count');
+  if (channels.value !== '5' || channels.min !== '3' || channels.max !== '16') throw Error('connection policy');
+  edit(channels, '8');
+  await until(() => $('#pool-help').innerText.includes('6 个文件') && $('.pool-status')?.innerText.includes('5'), 'live connection hint', true);
+  await save();
+  expectCalls('channelsOnly', ['general_settings','state']);
+  if (JSON.stringify(settingsSaved) !== '{"channels":8}' || !$('.toast')?.innerText.includes('常规连接数已保存')) throw Error('connection save touched cache');
+  await open();
+  if ($('#channel-count').value !== '8') throw Error('setting not persisted');
+  await save();
+  expectCalls('unchangedSettings', []);
+  await open();
+  $('.reset-pool').click();
+  await until(() => $('#channel-count').value === '5', 'reset', true);
+  edit($('.preferences form input'), '1');
+  await save();
+  expectCalls('bothSettings', ['general_settings','cached','state']);
+  if (settingsSaved.limit !== 1073741824 || settingsSaved.channels !== 5 || !$('.toast')?.innerText.includes('下次连接')) throw Error('combined budget save');
+  await open();
+  edit($('.preferences form input'), '2');
+  await save();
+  expectCalls('cacheOnly', ['general_settings','cached','state']);
+  if (settingsSaved.limit !== 2147483648 || 'channels' in settingsSaved || !$('.toast')?.innerText.includes('缓存上限已更新')) throw Error('cache-only save');
 }
 async function notificationSettings() {
   async function open() {

@@ -21,10 +21,11 @@ const props = defineProps<{
   busy: string;
   stats: State['stats'];
   activeChannels?: number;
+  policy: State['channelPolicy'];
 }>();
 const emit = defineEmits<{
   close: [];
-  limit: [];
+  general: [];
   save: [prefs: Notifications];
   check: [action: 'notification_test' | 'open_releases' | 'check_update'];
   refreshed: [update: ReleaseInfo];
@@ -95,27 +96,57 @@ function checkNow() {
       <button :aria-pressed="!alerts" @click="select(false)"><Settings2 />{{ t('常规') }}</button>
       <button :aria-pressed="alerts" @click="select(true)"><Bell />{{ t('通知与更新') }}</button>
     </div>
-    <form v-show="!alerts" @submit.prevent="emit('limit')">
+    <form v-show="!alerts" @submit.prevent="emit('general')">
       <label
         >{{ t('缓存上限（GiB）')
-        }}<input v-model.number="limit" type="number" step="any" min="0.001" max="1048576" required
+        }}<input
+          v-model.number="limit"
+          type="number"
+          step="any"
+          :min="1 / 1024 ** 3"
+          max="1048576"
+          required
       /></label>
       <p>
         {{ t('所有空间') }} {{ bytes(stats.total ?? stats.used) }} {{ t('· 当前空间') }}
         {{ bytes(stats.used) }} {{ t('· 已固定') }}
         {{ bytes(stats.pinned) }}
       </p>
-      <label
-        >{{ t('常规连接数')
-        }}<input type="number" step="1" min="3" max="16" required v-model.number="channels"
-      /></label>
-      <p>
-        {{
-          t(
-            '最多同时传输 {0} 个文件，预留两个连接用于目录请求。下次连接生效。',
-            Math.max(1, channels - 2),
-          )
-        }}<span v-if="activeChannels">{{ t('当前连接上限') }} {{ activeChannels }}</span>
+      <div class="channel-title">
+        <label for="channel-count">{{ t('常规连接数') }} · {{ policy.min }}–{{ policy.max }}</label>
+        <button
+          type="button"
+          class="reset-pool"
+          @click="channels = policy.default"
+          :disabled="channels === policy.default"
+        >
+          {{ t('恢复默认值 {0}', policy.default) }}
+        </button>
+      </div>
+      <input
+        id="channel-count"
+        type="number"
+        step="1"
+        :min="policy.min"
+        :max="policy.max"
+        required
+        v-model.number="channels"
+        aria-describedby="pool-help"
+      />
+      <p id="pool-help" aria-live="polite">
+        <template v-if="Number.isInteger(channels) && channels >= policy.min && channels <= policy.max">
+          {{
+            t(
+              '所有空间共享，最多同时传输 {0} 个文件，为目录请求预留 {1} 个连接。',
+              channels - policy.reserved,
+              policy.reserved,
+            )
+          }}
+          <span class="pool-status" v-if="activeChannels && activeChannels !== channels">{{
+            t('当前上限为 {0}，新设置将在下次连接时生效。', activeChannels)
+          }}</span>
+        </template>
+        <span v-else class="pool-status">{{ t('常规连接数应在 3 到 16 之间。') }}</span>
       </p>
       <div class="pref">
         {{ t('语言') }}
@@ -182,6 +213,29 @@ function checkNow() {
 </template>
 
 <style scoped>
+.channel-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.channel-title label {
+  margin: 0;
+}
+.reset-pool {
+  color: var(--accent);
+  font-size: 12px;
+  padding: 3px 0;
+}
+.reset-pool:disabled {
+  color: var(--secondary);
+  opacity: 0.75;
+}
+.pool-status {
+  display: block;
+  color: var(--accent);
+}
+
 .setting-tabs,
 .notice-tools,
 .release-info,

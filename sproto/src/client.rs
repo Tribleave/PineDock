@@ -168,6 +168,14 @@ impl From<u16> for Port {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaxChannels(pub usize);
 
+impl MaxChannels {
+    /// Keep directory and version requests responsive during file transfers.
+    pub const METADATA_RESERVE: usize = 2;
+    pub fn transfer_limit(self) -> usize {
+        self.0.saturating_sub(Self::METADATA_RESERVE).max(1)
+    }
+}
+
 impl Default for MaxChannels {
     fn default() -> Self {
         Self(5)

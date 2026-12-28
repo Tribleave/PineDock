@@ -387,11 +387,18 @@ impl Setup {
     }
     pub fn authorize(&mut self, kw: &mut Value, previous: &Settings) -> Result<Value> {
         self.login = None;
+        // The wizard's proposed setting belongs to this attempt only. Persist
+        // the choice after successful authentication AND selection of a root.
+        let channels = kw
+            .get("channels")
+            .map(super::checked_channels)
+            .transpose()?
+            .unwrap_or(previous.channels);
         let login = self
             .endpoint
             .as_ref()
             .ok_or(tr(EXPIRED))?
-            .authenticate(kw, previous.channels)?;
+            .authenticate(kw, channels)?;
         let same = login.same_account(previous);
         let spaces: Vec<_> = login
             .spaces
@@ -464,6 +471,7 @@ impl Login {
         let links = super::links::defaults(&spaces, same.then_some(&engine.settings), legacy);
         let pending = Settings {
             last: Some(self.endpoint.profile.clone()),
+            channels: self.drive.channels,
             reference: self.endpoint.reference.clone(),
             read_only,
             space: first,

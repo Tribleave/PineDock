@@ -737,6 +737,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
             v-model:limit="limit"
             v-model:channels="channels"
             :active-channels="state.activeChannels"
+            :policy="state.channelPolicy"
             :stats="state.stats"
             v-model:night="night"
             :notifications="state.notifications"
@@ -744,7 +745,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
             :busy="busy"
             @check="drive.check"
             @save="drive.saveNotifications"
-            @limit="setting('limit')"
+            @general="drive.saveGeneral"
             @refreshed="state.update = $event"
             @close="dialog()"
           />
