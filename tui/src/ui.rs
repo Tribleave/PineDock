@@ -924,32 +924,14 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
             let (title, desc) = match form.purpose {
                 Purpose::Channels => (
                     tr("共享连接数"),
-                    tr("范围 3–16，预留两个连接用于目录查询。下次连接生效。"),
+                    tr("3–16 · 目录预留 2 个连接 · 重连后生效"),
                 ),
-                Purpose::Link(_) => (
-                    tr("挂载目录映射"),
-                    tr("输入当前空间的绝对目录和唯一的本地目录名。"),
-                ),
-                Purpose::Login => (
-                    tr("连接 Synology Drive"),
-                    tr("直连主机，动态码与 TLS 域名可选。密码与动态码不会保存。"),
-                ),
-                Purpose::Sync => (
-                    tr("双向同步当前目录"),
-                    tr("输入本地目录绝对路径。先比较两端，确认后才同步。"),
-                ),
-                Purpose::Upload => (
-                    tr("上传到当前目录"),
-                    tr("输入本地文件绝对路径。先检查同名文件，确认后才上传。"),
-                ),
-                Purpose::Limit => (
-                    tr("缓存总上限"),
-                    tr("所有空间共用上限。已固定的文件不会自动清理。"),
-                ),
-                Purpose::Export => (
-                    tr("另存副本"),
-                    tr("填写新文件的绝对路径。已有文件不会被覆盖。"),
-                ),
+                Purpose::Link(_) => (tr("挂载目录映射"), tr("远端目录 → 本地目录名")),
+                Purpose::Login => (tr("连接 Synology Drive"), tr("动态码和 TLS 域名可选")),
+                Purpose::Sync => (tr("双向同步当前目录"), tr("本地目录绝对路径")),
+                Purpose::Upload => (tr("上传到当前目录"), tr("本地文件绝对路径")),
+                Purpose::Limit => (tr("缓存总上限"), tr("所有空间共享")),
+                Purpose::Export => (tr("另存副本"), tr("新文件的绝对路径")),
                 Purpose::Filter => (tr("筛选当前列表"), tr("输入文件名的一部分，按 Esc 取消。")),
             };
             put(f, x, y, width, title, strong(MINT));

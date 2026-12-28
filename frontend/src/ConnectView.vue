@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { t, locale } from './i18n';
-import { ref, nextTick, onMounted, onBeforeUnmount, computed } from 'vue';
+import { t } from './i18n';
+import { ref, nextTick, onMounted, onBeforeUnmount, computed, watch } from 'vue';
 import {
   ArrowRight,
   Check,
+  ArrowLeftRight,
+  ExternalLink,
   ChevronRight,
   Server,
   KeyRound,
@@ -43,10 +45,29 @@ const spaces = ref<Space[]>([]),
   ids = ref<string[]>([]),
   write = ref(false);
 const mayWrite = computed(() => spaces.value.some((s) => s.writable && ids.value.includes(s.id)));
+watch(mayWrite, (allowed) => {
+  if (!allowed) write.value = false;
+});
+const about = ref<HTMLDetailsElement>();
+function dismissAbout(event: Event) {
+  if (about.value?.open && !about.value.contains(event.target as Node)) about.value.open = false;
+}
+function closeAbout() {
+  if (!about.value?.open) return;
+  about.value.open = false;
+  about.value.querySelector('summary')?.focus();
+}
+function releases() {
+  closeAbout();
+  return run(async () => {
+    await command('open_releases');
+  });
+}
 const host = ref<HTMLInputElement>(),
   user = ref<HTMLInputElement>(),
   password = ref<HTMLInputElement>();
 let complete = false;
+let checkedAt = 0;
 async function run(task: () => Promise<void>) {
   if (busy.value) return;
   error.value = '';
@@ -59,11 +80,12 @@ async function run(task: () => Promise<void>) {
     busy.value = false;
   }
 }
-function discover() {
-  return run(async () => {
+async function discover(openSingle = false) {
+  await run(async () => {
     const info = await command<{ profiles: RecordItem[] }>('drive_profiles');
     saved.value = info.profiles;
   });
+  if (openSingle && saved.value.length === 1) await verify(saved.value[0]);
 }
 function manual() {
   reference.value = '';
@@ -83,6 +105,7 @@ function verify(record?: RecordItem) {
       target ? { reference: target } : { host: p.host, port: p.port, server_name: p.server_name },
     );
     reference.value = target;
+    checkedAt = performance.now();
     build.value = checked.build;
     profile.value = {
       host: checked.host,
@@ -98,6 +121,12 @@ function verify(record?: RecordItem) {
 }
 function signIn() {
   return run(async () => {
+    // The daemon expires the verified endpoint after five minutes. Refresh
+    // only the original imported record, without sending credentials twice.
+    if (reference.value && performance.now() - checkedAt > 240_000) {
+      await command('connection_check', { reference: reference.value });
+      checkedAt = performance.now();
+    }
     const task = command<{ spaces: Space[]; warning?: string }>('authorize', {
       username: profile.value.username,
       password: secret.value,
@@ -135,8 +164,15 @@ function back() {
   error.value = '';
   void command('cancel_login').catch(() => {});
 }
-onMounted(() => host.value?.focus());
+onMounted(() => {
+  if (props.state.importDrive && props.state.canImport) void discover(true);
+  else host.value?.focus();
+  document.addEventListener('pointerdown', dismissAbout);
+  document.addEventListener('focusin', dismissAbout);
+});
 onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', dismissAbout);
+  document.removeEventListener('focusin', dismissAbout);
   secret.value = '';
   otp.value = '';
   if (!complete) void command('cancel_login').catch(() => {});
@@ -145,24 +181,37 @@ onBeforeUnmount(() => {
 <template>
   <div class="app onboarding" :class="{ night }">
     <div class="onboarding-bar">
-      <div><img :src="logo" alt="" />PineDock</div>
-      <div>
-        <LanguageSwitch /><button
-          class="icon"
+      <details class="about" ref="about" @keydown.esc.prevent="closeAbout">
+        <summary :title="t('关于 PineDock')" :aria-label="t('关于 PineDock')">
+          <img :src="logo" alt="" />PineDock
+        </summary>
+        <div class="about-panel">
+          <strong>PineDock {{ state.update.current }}</strong>
+          <button type="button" @click="releases" :disabled="busy">
+            {{ t('GitHub 发布页') }}<ExternalLink />
+          </button>
+        </div>
+      </details>
+      <div class="appearance">
+        <LanguageSwitch />
+        <button
+          class="theme-toggle"
+          type="button"
+          :aria-pressed="night"
           :aria-label="night ? t('浅色模式') : t('深色模式')"
+          :title="night ? t('浅色模式') : t('深色模式')"
           @click="night = !night"
         >
-          <Sun v-if="night" /><Moon v-else />
+          <component :is="night ? Sun : Moon" />
         </button>
       </div>
     </div>
     <div class="setup-wrap">
-      <div class="setup-card">
+      <div class="setup-card" :data-step="step">
         <section class="scene">
           <div class="art"><img :src="night ? moon : lake" alt="" /></div>
           <div class="scene-info">
             <h1>{{ t('连接群晖 Drive') }}</h1>
-            <p>{{ t('把个人文件和团队文件夹放在一起。打开文件时，才下载到本机。') }}</p>
             <ol>
               <li
                 v-for="(line, i) in [t('验证服务器'), t('登录账号'), t('选择空间')]"
@@ -172,7 +221,7 @@ onBeforeUnmount(() => {
               >
                 <i
                   ><Check v-if="step > i" /><template v-else>{{ i + 1 }}</template></i
-                >{{ line }}
+                ><span>{{ line }}</span>
               </li>
             </ol>
           </div>
@@ -183,7 +232,6 @@ onBeforeUnmount(() => {
               <div class="setup-avatar"><Server /></div>
               <div>
                 <h2>{{ t('连接服务器') }}</h2>
-                <p>{{ t('使用 Synology Drive 的直连地址。') }}</p>
               </div>
             </div>
             <form @submit.prevent="verify()" autocomplete="off">
@@ -224,7 +272,7 @@ onBeforeUnmount(() => {
                         :placeholder="t('默认与主机名一致')" /></span
                   ></label>
                   <label
-                    >{{ t('常规连接数')
+                    >{{ t('常规连接数') }} · {{ policy.min }}–{{ policy.max
                     }}<span class="setup-input"
                       ><input
                         type="number"
@@ -234,17 +282,6 @@ onBeforeUnmount(() => {
                         v-model.number="channels" /></span
                   ></label>
                 </div>
-                <p>
-                  {{
-                    t(
-                      '所有空间共享连接。可设为 {0}–{1}，默认 {2}，为目录请求预留 {3} 个连接。',
-                      policy.min,
-                      policy.max,
-                      policy.default,
-                      policy.reserved,
-                    )
-                  }}
-                </p>
               </details>
               <button class="btn primary" :disabled="busy">
                 <LoaderCircle v-if="busy" class="rotating" />{{ t('下一步') }}<ArrowRight />
@@ -254,7 +291,7 @@ onBeforeUnmount(() => {
                 v-if="state.canImport && !saved.length && !reference"
                 type="button"
                 :disabled="busy"
-                @click="discover"
+                @click="discover()"
               >
                 {{ t('从本机 Synology Drive 导入连接') }}
               </button>
@@ -323,7 +360,6 @@ onBeforeUnmount(() => {
                     autocomplete="one-time-code"
                     :placeholder="t('已启用两步验证时填写')" /></span
               ></label>
-              <p>{{ t('密码和验证码仅用于本次登录。') }}</p>
               <div class="setup-actions">
                 <button class="btn" type="button" @click="back" :disabled="busy">
                   <ArrowLeft />{{ t('返回') }}</button
@@ -334,15 +370,13 @@ onBeforeUnmount(() => {
             </form>
           </template>
           <template v-if="step === 2">
-            <div>
-              <h2>{{ t('选择空间') }}</h2>
-              <p>{{ t('可以多选。之后可为每个空间添加独立的挂载目录。') }}</p>
-            </div>
+            <h2>{{ t('选择空间') }}</h2>
             <form @submit.prevent="enter">
               <div v-if="warning" role="alert" class="setup-error">{{ warning }}</div>
               <div class="space-list">
                 <label
                   class="space-option"
+                  :title="s.writable ? t('可读写') : t('只读')"
                   v-for="s in spaces"
                   :key="s.id"
                   :class="{ picked: ids.includes(s.id) }"
@@ -352,24 +386,34 @@ onBeforeUnmount(() => {
                   <span
                     ><bdi>{{ spaceTitle(s) }}</bdi
                     ><small
-                      >{{ s.personal ? t('个人空间') : t('团队文件夹') }} ·
-                      {{ s.writable ? t('可读写') : t('只读') }}</small
+                      >{{ s.personal ? t('个人空间') : t('团队文件夹')
+                      }}<template v-if="!s.writable"> · {{ t('只读') }}</template></small
                     ></span
                   >
                 </label>
               </div>
-              <label class="grant"
-                ><input type="checkbox" v-model="write" :disabled="!mayWrite" />{{
-                  t('允许上传和双向同步')
-                }}</label
-              >
-              <p>
-                {{
-                  write && mayWrite
-                    ? t('写入前还会显示变更预览，请逐项核对。')
-                    : t('本次以只读方式连接。文件管理器挂载始终只读。')
-                }}
-              </p>
+              <div class="mode-row">
+                <span id="mode-label">{{ t('连接模式') }}</span>
+                <div class="modes" role="radiogroup" aria-labelledby="mode-label">
+                  <label :class="{ chosen: !write }">
+                    <input type="radio" v-model="write" name="mode" :value="false" />
+                    <Eye />{{ t('只读') }}
+                  </label>
+                  <label
+                    :class="{ chosen: write, disabled: !mayWrite }"
+                    :title="t('允许上传和双向同步')"
+                  >
+                    <input
+                      type="radio"
+                      v-model="write"
+                      name="mode"
+                      :value="true"
+                      :disabled="!mayWrite"
+                    />
+                    <ArrowLeftRight />{{ t('读写') }}
+                  </label>
+                </div>
+              </div>
               <div class="setup-actions">
                 <button type="button" class="btn" :disabled="busy" @click="back">{{ t('返回') }}</button>
                 <button class="btn primary" :disabled="busy || !ids.length">
@@ -402,12 +446,10 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 .onboarding-bar,
-.onboarding-bar > div,
+.appearance,
 .account-line,
 .setup-ok,
-.setup-file,
 .setup-actions,
-.setup-note,
 .setup-input,
 .setup-out,
 li,
@@ -416,32 +458,81 @@ summary {
   align-items: center;
 }
 .onboarding-bar {
+  flex: none;
   justify-content: space-between;
-  padding: 22px 32px 0;
+  padding: 18px 28px 0;
+  gap: 12px;
 }
-.onboarding-bar > div {
+.about {
+  position: relative;
+}
+.about summary {
+  margin: 0;
+  padding: 6px;
+  border-radius: 12px;
   gap: 11px;
+  color: var(--fg);
   font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.6px;
+  list-style: none;
 }
-.onboarding-bar img {
+summary::-webkit-details-marker {
+  display: none;
+}
+.about img {
   width: 34px;
   height: 34px;
 }
-.onboarding-bar span {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--secondary);
-  letter-spacing: 0;
-  border-left: 1px solid var(--line);
-  margin-left: 4px;
-  padding-left: 14px;
+.about-panel {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 2;
+  padding: 16px;
+  background: var(--base);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  min-width: 200px;
 }
+.about-panel button {
+  padding: 10px 0 0;
+  font-size: 13px;
+  color: var(--accent);
+}
+.about-panel svg {
+  width: 15px;
+}
+.appearance {
+  gap: 10px;
+}
+.theme-toggle {
+  width: 40px;
+  height: 40px;
+  justify-content: center;
+  background: var(--base);
+  color: var(--secondary);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.theme-toggle svg {
+  width: 20px;
+  height: 20px;
+  pointer-events: none;
+}
+.about summary:hover,
+.about[open] summary,
+.theme-toggle:hover {
+  background: var(--pressed);
+  color: var(--accent);
+}
+
 .setup-wrap {
   margin: auto;
-  width: min(902px, 100%);
-  padding: 26px 24px 72px;
+  flex: none;
+  width: min(930px, 100%);
+  padding: 24px 24px 68px;
 }
 .setup-card {
   display: grid;
@@ -481,24 +572,12 @@ h1 {
   letter-spacing: -0.9px;
   line-height: 1.32;
 }
-p {
-  color: var(--secondary);
-  line-height: 1.75;
-  font-size: 13px;
-}
-p svg {
-  vertical-align: middle;
-  margin-right: 7px;
-  color: var(--accent);
-}
-.scene-info p {
-  margin: 12px 0 26px;
-}
+
 ol {
   padding: 0;
   list-style: none;
-  margin: 0;
-  font-size: 13px;
+  margin: 26px 0 0;
+  font-size: 14px;
   color: var(--secondary);
 }
 li {
@@ -533,7 +612,8 @@ li svg {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 18px;
+  gap: 20px;
+  min-height: 444px;
 }
 .account-line {
   gap: 13px;
@@ -608,31 +688,20 @@ label > span:not(.setup-input) {
   gap: 11px;
 }
 .setup-actions .btn {
-  height: 41px;
+  height: 44px;
   flex: 1;
 }
 .setup-actions .primary {
   flex: 1.4;
 }
 h2 {
-  font-size: 19px;
+  font-size: 22px;
 }
-.good {
-  color: var(--good);
-}
-.bad,
 .setup-error {
   color: var(--warn);
-}
-.setup-note,
-.setup-error,
-.mount-point {
   font-size: 13px;
   line-height: 1.6;
   overflow-wrap: anywhere;
-}
-.mount-point {
-  user-select: text;
 }
 .rotating {
   animation: rotate-onboarding 1s linear infinite;
@@ -647,33 +716,7 @@ h2 {
   font-size: 13px;
   color: var(--secondary);
 }
-@media (max-width: 850px), (max-height: 670px) {
-  .setup-wrap {
-    padding: 14px 24px 24px;
-  }
-  .onboarding-content {
-    padding: 23px 28px;
-    gap: 13px;
-  }
-  .scene-info {
-    padding: 28px 26px 0;
-  }
-  .onboarding-bar {
-    padding: 12px 24px 0;
-  }
-  .scene-info p {
-    margin-bottom: 14px;
-  }
-  li {
-    padding: 6px 0;
-  }
-  .onboarding-content form {
-    gap: 12px;
-  }
-  .art img {
-    height: 135px;
-  }
-}
+
 li[aria-current] {
   font-weight: 650;
   color: var(--fg);
@@ -682,11 +725,7 @@ li[aria-current] i {
   background: var(--brand);
   color: white;
 }
-.onboarding-content {
-  min-height: 465px;
-}
 .onboarding-content .space-option,
-.onboarding-content .grant,
 .record {
   display: flex;
   gap: 12px;
@@ -694,14 +733,15 @@ li[aria-current] i {
   cursor: pointer;
 }
 .space-list {
-  max-height: 225px;
+  max-height: 256px;
   overflow: auto;
   display: grid;
-  gap: 7px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
 }
 .space-option,
 .record {
-  padding: 11px 14px;
+  padding: 13px 16px;
   background: var(--bar);
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -715,6 +755,7 @@ li[aria-current] i {
 }
 .record {
   justify-content: space-between;
+  white-space: normal;
 }
 .record button {
   font-size: 12px;
@@ -722,7 +763,7 @@ li[aria-current] i {
   color: var(--accent);
 }
 .onboarding-content label.space-option span {
-  font-size: 14px;
+  font-size: 15px;
   color: var(--fg);
   font-weight: 600;
 }
@@ -738,11 +779,12 @@ li[aria-current] i {
   display: block;
   color: var(--secondary);
   font-weight: 400;
-  font-size: 12px;
+  font-size: 13px;
+  margin-top: 2px;
 }
 input[type='checkbox'] {
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   flex-shrink: 0;
   margin: 0;
   accent-color: var(--brand);
@@ -776,18 +818,233 @@ h2 {
 .setup-input input {
   padding: 0;
 }
+.onboarding-content .btn {
+  min-height: 42px;
+  height: auto;
+  padding-block: 10px;
+  font-size: 14px;
+  white-space: normal;
+}
 .setup-actions .btn {
   white-space: nowrap;
 }
-@media (max-height: 670px) {
+.advanced .two {
+  grid-template-columns: minmax(0, 1fr) 136px;
+}
+.advanced label:only-child {
+  grid-column: 1 / -1;
+}
+.advanced summary {
+  width: fit-content;
+}
+.space-option:focus-within,
+.record:hover {
+  border-color: var(--accent);
+}
+.space-option:hover {
+  background: var(--pressed);
+}
+.mode-row,
+.modes,
+.onboarding-content .modes label {
+  display: flex;
+  align-items: center;
+}
+.mode-row {
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-weight: 500;
+}
+.modes {
+  background: var(--bar);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 3px;
+  gap: 2px;
+}
+.onboarding-content .modes label {
+  position: relative;
+  justify-content: center;
+  padding: 0 13px;
+  min-height: 34px;
+  gap: 6px;
+  color: var(--secondary);
+  border-radius: 9px;
+  cursor: pointer;
+  font-size: 14px;
+}
+.modes svg {
+  width: 16px;
+}
+.onboarding-content .modes .chosen {
+  color: var(--accent);
+  background: var(--base);
+  box-shadow: 0 1px 4px #3436741c;
+  font-weight: 600;
+}
+.modes label:hover:not(.disabled) {
+  color: var(--accent);
+}
+.modes input {
+  position: absolute;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+  cursor: inherit;
+  margin: 0;
+}
+.modes label:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+}
+.onboarding-content .modes .disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+/* Tiled windows switch to a vertical layout. Text and controls keep their size. */
+@media (max-width: 920px), (max-width: 1080px) and (max-aspect-ratio: 1/1) {
+  .setup-wrap {
+    width: min(618px, 100%);
+    padding: 22px 22px 54px;
+  }
+  .setup-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .scene {
+    display: block;
+  }
+  .scene-info {
+    position: relative;
+    padding: 0;
+  }
+  h1 {
+    display: flex;
+    align-items: center;
+    height: 126px;
+    width: 56%;
+    padding-left: 34px;
+    text-wrap: balance;
+  }
+  .art {
+    position: absolute;
+    top: 0;
+    right: 0;
+    height: 126px;
+    width: 58%;
+    justify-content: flex-end;
+  }
+  .art img {
+    height: 100%;
+    width: auto;
+    mask-image: linear-gradient(to right, transparent 0%, #000 45%);
+  }
+  ol {
+    display: flex;
+    margin: 0;
+    justify-content: space-between;
+    align-items: center;
+    padding: 20px 34px;
+    background: var(--base);
+    border-bottom: 1px solid var(--line);
+  }
+  li {
+    display: flex;
+    padding: 0;
+    gap: 8px;
+    flex: 1;
+  }
+  li:not(:last-child)::after {
+    content: '';
+    flex: 1;
+    height: 1px;
+    background: var(--line);
+    margin: 0 14px 0 6px;
+  }
+  li:last-child {
+    flex: none;
+  }
+  li i {
+    flex: none;
+    background: var(--bar);
+  }
+  li.done i {
+    background: var(--good);
+    color: var(--base);
+  }
   .onboarding-content {
-    min-height: 396px;
+    padding: 28px 34px 34px;
+    min-height: 0;
+  }
+}
+@media (max-height: 780px) {
+  .onboarding-bar {
+    padding: 10px 20px 0;
+  }
+  .setup-wrap {
+    padding-block: 16px 28px;
+  }
+  .onboarding-content {
+    padding-block: 24px;
+    gap: 16px;
   }
   .space-list {
-    max-height: 150px;
+    max-height: 210px;
+  }
+}
+@media (max-height: 780px) and (max-width: 920px) {
+  .art,
+  h1 {
+    display: none;
+  }
+  ol {
+    padding-block: 16px;
+  }
+}
+@media (max-height: 660px) {
+  .onboarding-bar {
+    padding-top: 6px;
+  }
+  .setup-wrap {
+    padding-block: 10px 16px;
+  }
+  .onboarding-content {
+    padding-block: 16px;
+    min-height: 0;
+    gap: 12px;
+  }
+  .onboarding-content form {
+    gap: 12px;
+  }
+  .space-list {
+    max-height: 166px;
+  }
+  .space-option {
+    padding-block: 10px;
   }
   .setup-input {
-    height: 36px;
+    margin-top: 4px;
+  }
+}
+@media (max-width: 560px) {
+  .onboarding-bar {
+    padding-inline: 12px;
+  }
+  .setup-wrap {
+    padding-inline: 12px;
+  }
+  .onboarding-content,
+  ol {
+    padding-inline: 20px;
+  }
+  li:not([aria-current]) span {
+    display: none;
+  }
+  h1 {
+    padding-left: 20px;
+  }
+  .onboarding-content .modes label {
+    padding-inline: 8px;
   }
 }
 </style>

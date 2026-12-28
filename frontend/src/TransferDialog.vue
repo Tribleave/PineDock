@@ -81,8 +81,7 @@ const summary = computed(() => {
       </div>
       <div>
         <h2 id="modal-title">{{ title }}</h2>
-        <small v-if="pending">{{ t('尚未写入，请核对两端路径和变更') }}</small>
-        <small v-else-if="result && sync">{{
+        <small v-if="result && sync">{{
           result.auto ? t('已开启自动同步') : t('已执行一次同步')
         }}</small>
       </div>
@@ -128,10 +127,7 @@ const summary = computed(() => {
           </div>
           <MoveList :entries="reviews" v-model="selection" :disabled="busy" />
           <p v-if="(pending.reviewCount ?? 0) > reviews.length">
-            {{ t('本次可核对前 {0} 组，其余项目将保留原样。', reviews.length) }}
-          </p>
-          <p class="fine">
-            {{ t('仅移动勾选项。回收后原件仍在原目录，名称隐藏。回收 NAS 原件前另存本地备份。') }}
+            {{ t('本次显示前 {0} 组', reviews.length) }}
           </p>
         </template>
         <div
@@ -149,35 +145,23 @@ const summary = computed(() => {
             </div>
           </div>
         </div>
-        <p v-if="summary.truncated">{{ t('常规传输清单已截断，确认后会执行全部可用的上传和下载。') }}</p>
+        <p v-if="summary.truncated">{{ t('仅显示部分文件，确认后传输全部计划项。') }}</p>
         <template v-if="sync">
-          <p class="fine">{{ t('跳过冲突和隐藏项。旧版保存在本机的 .pinedock-history 目录。') }}</p>
-          <p v-if="pending.task" class="preserve">
-            <FolderSync />{{ t('确认后继续自动同步。之后的改名和回收仍需逐项确认。') }}
-          </p>
+          <p class="fine">{{ t('历史版本 · .pinedock-history') }}</p>
+          <p v-if="pending.task" class="preserve"><FolderSync />{{ t('恢复自动同步') }}</p>
           <label v-else class="opt-in">
             <input type="checkbox" v-model="auto" :disabled="busy" />
             <span
               >{{ t('自动同步') }}
-              <small
-                >{{ t('自动传输新增和单边修改。改名与回收需确认。')
-                }}{{ background ? t('关闭窗口后后台继续运行。') : t('退出客户端后停止。')
-                }}{{ t('断开连接即停止。') }}</small
-              >
+              <small>{{ background ? t('关闭窗口后后台继续运行。') : t('退出客户端后停止。') }}</small>
             </span>
           </label>
         </template>
-        <p v-else>
-          {{
-            summary.upload
-              ? t('仅上传所选文件，远端已有同名文件时跳过。')
-              : t('没有可上传的变更，远端同名文件会保留。')
-          }}
-        </p>
+        <p v-else-if="!summary.upload">{{ t('没有可上传的变更') }}</p>
       </template>
       <template v-else>
         <p v-if="panel.failure" class="trouble">
-          {{ panel.failure }}<br />{{ t('请先刷新并检查两端文件，再重新预览变更。') }}
+          {{ panel.failure }}
         </p>
         <template v-if="result">
           <div class="counts">
@@ -206,9 +190,6 @@ const summary = computed(() => {
               <b>{{ t('已完成移动') }}</b><small>{{ result.moved.length }} {{ t('组') }}</small>
             </div>
             <MoveList :entries="result.moved" completed />
-            <p v-if="result.moved.some((m) => m.action.startsWith('recycle'))">
-              {{ t('恢复时，在原目录显示隐藏文件，再将回收项改回原名。') }}
-            </p>
           </template>
           <div
             v-if="result.issues.length"
@@ -220,7 +201,6 @@ const summary = computed(() => {
               <CircleAlert /><bdi>{{ issue }}</bdi>
             </div>
           </div>
-          <p v-if="result.conflicts">{{ t('未确认的变更保留原样，可在同步任务中重新核对。') }}</p>
         </template>
       </template>
     </div>

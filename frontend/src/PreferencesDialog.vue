@@ -41,20 +41,17 @@ const rows = computed(
       {
         key: 'alerts',
         icon: ShieldAlert,
-        title: t('同步需要处理'),
-        note: t('自动任务暂停或出现新的待核对项时提醒。'),
+        title: t('任务暂停与冲突'),
       },
       {
         key: 'summary',
         icon: CloudCheck,
         title: t('传输摘要'),
-        note: t('合并近期上传、下载和移动，只显示数量。'),
       },
       {
         key: 'updates',
         icon: RefreshCw,
-        title: t('新版本提醒'),
-        note: t('每天检查一次 GitHub 正式版，不自动下载。'),
+        title: t('每日检查更新'),
       },
     ] as const,
 );
@@ -137,13 +134,13 @@ function checkNow() {
         <template v-if="Number.isInteger(channels) && channels >= policy.min && channels <= policy.max">
           {{
             t(
-              '所有空间共享，最多同时传输 {0} 个文件，为目录请求预留 {1} 个连接。',
+              '共享上限 · 并发传输 {0} 个文件 · 目录预留 {1} 个连接',
               channels - policy.reserved,
               policy.reserved,
             )
           }}
           <span class="pool-status" v-if="activeChannels && activeChannels !== channels">{{
-            t('当前上限为 {0}，新设置将在下次连接时生效。', activeChannels)
+            t('当前 {0} · 重连后生效', activeChannels)
           }}</span>
         </template>
         <span v-else class="pool-status">{{ t('常规连接数应在 3 到 16 之间。') }}</span>
@@ -179,8 +176,7 @@ function checkNow() {
       >
         <component :is="row.icon" />
         <span
-          ><b>{{ row.title }}</b
-          ><small>{{ row.note }}</small></span
+          ><b>{{ row.title }}</b></span
         >
         <i aria-hidden="true"></i>
       </button>

@@ -33,11 +33,7 @@ const emit = defineEmits<{ stop: [id?: string]; review: [id: string]; close: [] 
         <small>{{ space }} · {{ background ? t('后台服务运行中') : t('前台运行中') }}</small>
       </div>
     </div>
-    <p v-if="stale" class="issue" role="alert">{{ t('暂时无法读取最新状态，请检查客户端连接。') }}</p>
-    <p v-else>
-      {{ background ? t('关闭窗口后继续同步。') : t('退出客户端后停止同步。')
-      }}{{ t('切换服务器或断开连接会停止所有任务。停止后保留两端文件。') }}
-    </p>
+    <p v-if="stale" class="issue" role="alert">{{ t('任务状态暂不可用') }}</p>
     <div class="task-list">
       <article v-for="task in tasks" :key="task.id" class="task">
         <div class="status-line">
@@ -86,7 +82,7 @@ const emit = defineEmits<{ stop: [id?: string]; review: [id: string]; close: [] 
       </article>
     </div>
     <p v-if="!tasks.length">
-      {{ t('尚无任务。在远端目标目录点击「双向同步」，预览时勾选「自动同步」。') }}
+      {{ t('暂无同步任务') }}
     </p>
     <div class="actions">
       <button v-if="tasks.length > 1" class="btn" :disabled="busy" @click="emit('stop')">
@@ -111,6 +107,7 @@ const emit = defineEmits<{ stop: [id?: string]; review: [id: string]; close: [] 
 .heading {
   gap: 13px;
   padding-right: 24px;
+  margin-bottom: 16px;
 }
 .heading .medal {
   margin: 0;

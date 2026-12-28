@@ -69,6 +69,7 @@ export type State = SyncStatus & {
   language?: string;
   systemLanguage?: string;
   canImport?: boolean;
+  importDrive?: boolean;
   reference?: string;
   links: Link[];
   notifications: Notifications;
@@ -387,7 +388,7 @@ export function useDrive() {
         if (state.value) state.value.update = result;
       } else {
         await command(action);
-        if (action === 'notification_test') notify(t('已交给桌面通知服务，显示方式由系统设置决定'));
+        if (action === 'notification_test') notify(t('已发送测试通知'));
       }
     });
   }

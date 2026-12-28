@@ -181,7 +181,7 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
       await command('sync_stop', selected ? { id: selected.id } : {});
       await update();
       if (!tasks.value.length) dialog();
-      notify(selected && !selected.active ? t('已移除任务记录') : t('已停止同步，两端文件均已保留'));
+      notify(selected && !selected.active ? t('已移除任务记录') : t('同步已停止'));
     });
   }
 

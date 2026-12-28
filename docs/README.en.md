@@ -1,6 +1,6 @@
 # PineDock
 
-[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.7.1/PineDock-0.7.1-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
+[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.7.2/PineDock-0.7.2-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
 
 PineDock is an independent Synology Drive client for Linux. Browse your personal files and team folders together, mount them on demand, or keep selected folders in sync. The Tauri desktop app and Ratatui terminal share one Rust engine, local cache and settings. Both interfaces support English and Simplified Chinese.
 
@@ -11,9 +11,9 @@ PineDock is an independent Synology Drive client for Linux. Browse your personal
 Download the Linux archive and `SHA256SUMS` from the same release. Run the commands below from the download directory.
 
 ```sh
-grep '  PineDock-0.7.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.7.1-linux-x86_64.tar.gz
-cd PineDock-0.7.1-linux-x86_64
+grep '  PineDock-0.7.2-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.7.2-linux-x86_64.tar.gz
+cd PineDock-0.7.2-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux --gui
 ```
@@ -24,9 +24,11 @@ To add a desktop entry and `~/.local/bin/pinedock`, run `./packaging/install.sh`
 
 ### Connect to your NAS
 
+On first setup, `./pinedock-linux --gui --import-drive` looks for existing local Synology Drive connections. With one eligible profile, the app verifies the server and goes straight to the password field. With several profiles, it lets you choose. Ordinary launches require an explicit click to import.
+
 1. Enter a reachable hostname or IP address and the Drive port (default 6690). If the certificate uses a different DNS name, enter that name under Advanced. The TLS chain must be trusted by the system. QuickConnect relay connections are unavailable.
 2. Sign in with your existing account, password and optional one-time code. On the desktop, you can import supported direct TLS connection details from a local Synology Drive installation. The importer checks the recorded server identity and certificate. It does not reuse passwords or login sessions.
-3. Choose one or more spaces. Only folders for which the server grants sync and download access appear. The labels show server permissions. **Each login starts with read-only access selected**, even if your account can write.
+3. Choose one or more spaces. Only folders for which the server grants sync and download access appear. Folders restricted to read-only access are marked. **Each login starts with read-only access selected**, even if your account can write.
 4. Open a folder or a file. Listing reads metadata. The first preview, pin, export or file read downloads the full file. Reopening the same cached version reuses the local copy. On restart, saved metadata and cached files remain available offline. Sign in again to refresh them.
 
 ### Mount several folders
@@ -41,7 +43,7 @@ The cache has a shared 2 GiB soft limit by default. Pinned versions can exceed i
 
 ## Upload and two-way sync
 
-To enable writes, explicitly select **Allow uploads and two-way sync** during sign-in. Open a writable folder, choose an upload or a separate local directory, inspect the plan and confirm it. Mounts always remain read-only.
+To enable writes, explicitly select **Read/write** under **Access** during sign-in. Open a writable folder, choose an upload or a separate local directory, inspect the plan and confirm it. Mounts always remain read-only.
 
 | Change | Action |
 | --- | --- |

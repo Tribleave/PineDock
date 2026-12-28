@@ -417,9 +417,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
               </button>
             </template>
           </div>
-          <div class="info" v-if="!state.online">
-            <WifiOff />{{ t('正在浏览离线索引，仅能打开已缓存的文件。') }}
-          </div>
+          <div class="info" v-if="!state.online"><WifiOff />{{ t('离线模式') }}</div>
           <div class="info" v-if="tab === 'cache'">
             <Database />{{
               t(
@@ -431,12 +429,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
             }}
           </div>
           <div class="info" v-if="tab === 'cache' && state.stats.untracked">
-            <Info />{{
-              t(
-                '所有空间另有 {0} 未登记文件，未计入限额。清理时会保留这些文件。',
-                bytes(state.stats.untracked),
-              )
-            }}
+            <Info />{{ t('未计入缓存的文件 · {0}', bytes(state.stats.untracked)) }}
           </div>
           <template v-if="tab === 'activity'">
             <div v-for="(log, i) in logs" :key="i" class="event">
@@ -608,7 +601,6 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                       ? t('本机缓存为空')
                       : t('此文件夹为空')
               }}</b>
-              <p v-if="tab === 'pins' && !query">{{ t('点击文件旁的状态，即可保留离线副本。') }}</p>
               <button class="btn" v-if="query" @click="query = ''">{{ t('清空搜索') }}</button>
               <button class="btn" v-else-if="tab !== 'all'" @click="section('all')">
                 {{ t('浏览全部文件') }}
@@ -717,7 +709,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                 v-else-if="
                   preview.kind === 'text'
                 ">{{preview.text}}<span v-if="preview.truncated">{{t('\n… 仅显示前 128 KiB')}}</span></pre>
-              <div v-else class="empty"><FileBox />{{ t('暂不支持预览此文件，请另存后查看。') }}</div>
+              <div v-else class="empty"><FileBox />{{ t('不支持预览此文件') }}</div>
             </div>
             <div class="actions">
               <small>{{ bytes(active.size) }} · {{ stamp(active.mtime, true) }}</small>
@@ -761,15 +753,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
           <template v-else>
             <div class="medal"><Trash2 /></div>
             <h2 id="modal-title">{{ modal === 'clear' ? t('清理本机缓存？') : t('移除本地副本？') }}</h2>
-            <p>
-              {{
-                modal === 'clear'
-                  ? t('将清理当前空间中未固定的文件，固定的离线副本会保留。')
-                  : active?.stale
-                    ? t('此旧版文件可能无法再次获取。移除后将无法恢复。')
-                    : t('再次打开此文件时需要重新下载。')
-              }}{{ t('NAS 上的文件不会改变。') }}
-            </p>
+            <p v-if="modal === 'clear'">{{ t('当前空间的未固定副本') }}</p>
+            <p v-else-if="active?.stale">{{ t('永久删除这个本地旧版本？') }}</p>
             <div class="actions">
               <button class="btn" @click="dialog()">{{ t('取消') }}</button><button
                 class="btn primary"

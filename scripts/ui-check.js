@@ -20,7 +20,7 @@ data[2781].name = '文档.pdf';
 data[2781].path = '/文档.pdf';
 const report = {};
 let notifications = {alerts:true,summary:false,updates:false};
-let release = {current:'0.7.1',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
+let release = {current:'0.7.2',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
 const reviewItems = [
   {
     path: 'previous.cpp',
@@ -406,7 +406,7 @@ async function notificationSettings() {
   if (values() !== 'true,false,false') throw Error('unexpected defaults');
   toggles()[1].click();
   $('.notice-tools button').click();
-  await until(() => $('.toast')?.innerText.includes('桌面通知服务') && !$('.busy'), 'test notice',true);
+  await until(() => $('.toast')?.innerText.includes('已发送测试通知') && !$('.busy'), 'test notice',true);
   $('.release-info button').click();
   await until(() => $('.release-info .newer')?.innerText.includes('2.0.0') && !$('.busy'),'new version',true);
   $('.notice-tools button:last-child').click();

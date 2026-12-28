@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, locale } from './i18n';
 import { ref, computed } from 'vue';
-import { HardDrive, Trash2, Plus, FolderTree } from '@lucide/vue';
+import { HardDrive, Trash2, Plus } from '@lucide/vue';
 import { type State, type Link, spaceTitle } from './drive';
 const props = defineProps<{ state: State; path: string; busy: boolean }>();
 const emit = defineEmits<{ save: [links: Link[]]; action: [action: 'mount' | 'unmount']; close: [] }>();
@@ -23,7 +23,6 @@ function add() {
     <div class="medal"><HardDrive /></div>
     <h2 id="modal-title">{{ state.mounted ? t('已挂载到本机') : t('挂载到本机') }}</h2>
     <code>{{ state.mountpoint }}</code>
-    <p>{{ t('文件管理器只读挂载，读取时下载整个文件。缩略图也可能触发下载。') }}</p>
     <template v-if="!state.demo">
       <div class="link-table" v-if="links.length">
         <div class="map-row">
@@ -53,8 +52,6 @@ function add() {
         </div>
       </div>
       <button v-if="!state.mounted" class="btn add" @click="add"><Plus />{{ t('添加当前目录') }}</button>
-      <p v-if="state.mounted"><FolderTree /> {{ t('如需修改目录映射，请先卸载。') }}</p>
-      <p v-else>{{ t('可添加多个空间或子目录。移除映射会保留本地缓存和 NAS 文件。') }}</p>
     </template>
     <p class="reason" v-if="!state.mounted && state.mountReason">{{ state.mountReason }}</p>
     <div class="actions">
@@ -122,5 +119,6 @@ function add() {
 }
 .mapping code {
   user-select: text;
+  margin-bottom: 18px;
 }
 </style>

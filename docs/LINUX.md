@@ -16,15 +16,21 @@
 
 ### 下载与校验
 
-从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.7.1-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
+从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.7.2-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
 
 ```sh
-grep '  PineDock-0.7.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.7.1-linux-x86_64.tar.gz
-cd PineDock-0.7.1-linux-x86_64
+grep '  PineDock-0.7.2-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.7.2-linux-x86_64.tar.gz
+cd PineDock-0.7.2-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux
 ```
+
+## 启动器与分屏
+
+安装器把应用菜单的图标指向安装目录中的 SVG，同时保留 hicolor 主题入口。Qt 与 Quickshell 菜单无需依赖主题缓存刷新。登录页在窄窗口中使用单栏，在高度不足时收起插画，输入框和操作按钮保持原有尺寸。
+
+首次配置可用 `~/.local/bin/pinedock --gui --import-drive` 读取官方客户端的直连设置。参数只适用于桌面端，已经配置过 PineDock 时沿用原先的启动流程。
 
 ## 桌面通知
 

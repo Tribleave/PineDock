@@ -150,10 +150,12 @@ fn run() -> Result<(), String> {
     let mut point = home.join("PineDock");
     let mut custom_point = false;
     let mut demo = false;
+    let mut import_drive = false;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--demo") => demo = true,
+            Some("--import-drive") => import_drive = true,
             Some("--mountpoint") => {
                 custom_point = true;
                 point = PathBuf::from(args.next().ok_or(tr("--mountpoint 需要目录"))?);
@@ -166,7 +168,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             Some("--help" | "-h") => {
-                println!("pinedock-desktop [--demo] [--mountpoint /path]");
+                println!("pinedock-desktop [--demo | --import-drive] [--mountpoint /path]");
                 return Ok(());
             }
             _ => return Err(tr("无法识别的参数，请运行 --help").into()),
@@ -187,7 +189,20 @@ fn run() -> Result<(), String> {
             if action == "quit" {
                 break;
             }
-            let _ = reply.send(app.call(&action, kw));
+            let mut result = app.call(&action, kw);
+            // Only a fresh setup launched with the explicit desktop flag may
+            // request discovery. Keep this one-shot UI hint out of the daemon.
+            if action == "state"
+                && std::mem::take(&mut import_drive)
+                && let Ok(ref mut state) = result
+                && state["demo"] == false
+                && state["online"] == false
+                && state["hasSaved"] == false
+                && state["canImport"] == true
+            {
+                state["importDrive"] = json!(true);
+            }
+            let _ = reply.send(result);
         }
     });
     wait.recv().map_err(|_| tr("无法创建文件服务"))??;

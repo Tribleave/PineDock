@@ -14,17 +14,9 @@ scripts = Path(__file__).resolve().parent
 dist = scripts.parent / "frontend" / "dist" / "assets"
 bundle, = dist.glob("index-*.js")
 styles, = dist.glob("index-*.css")
-fixture = (scripts / "ui-check.js").read_text()
 # Vite emits root-relative URLs for Tauri. The test view is rooted at
 # dist/assets so resolve those same bundle assets below its file:// base.
 client = bundle.read_text().replace('"/assets/', '"./')
-html = f"""<!doctype html>
-<html><head><meta charset="utf-8"><style>{styles.read_text()}</style></head>
-<body><div id="app"></div>
-<script>{fixture}</script>
-<script type="module">{client}</script>
-</body></html>"""
-
 passed = False
 
 
@@ -43,13 +35,30 @@ def timeout():
     return False
 
 
-window = Gtk.Window()
-window.set_default_size(1220, 820)
-view = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
-window.add(view)
-window.show_all()
-view.connect("notify::title", changed)
-view.load_html(html, dist.as_uri() + "/")
-GLib.timeout_add_seconds(45, timeout)
-Gtk.main()
-sys.exit(0 if passed else 1)
+for fixture_name, width, height in [
+    ("ui-connect.js", 800, 990),
+    ("ui-connect.js", 800, 560),
+    ("ui-connect.js", 1220, 820),
+    ("ui-check.js", 1220, 820),
+]:
+    passed = False
+    fixture = (scripts / fixture_name).read_text()
+    html = f"""<!doctype html>
+<html><head><meta charset="utf-8"><style>{styles.read_text()}</style></head>
+<body><div id="app"></div>
+<script>{fixture}</script>
+<script type="module">{client}</script>
+</body></html>"""
+    window = Gtk.Window()
+    window.set_default_size(width, height)
+    view = WebKit2.WebView.new_with_context(WebKit2.WebContext.new_ephemeral())
+    window.add(view)
+    window.show_all()
+    view.connect("notify::title", changed)
+    view.load_html(html, dist.as_uri() + "/")
+    timer = GLib.timeout_add_seconds(45, timeout)
+    Gtk.main()
+    if not passed:
+        sys.exit(1)
+    GLib.source_remove(timer)
+    window.destroy()
