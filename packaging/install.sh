@@ -39,7 +39,7 @@ while IFS= read -r line; do
 done < "$tree/packaging/pinedock.desktop" > "$tree/pinedock.desktop"
 (
     cd -- "$tree"
-    printf 'PineDock-0.5\0%s\0' "$data"
+    printf 'PineDock-0.6\0%s\0' "$data"
     find . -type f -print0 | xargs -0 -r sha256sum --zero --
 ) > "$stage/manifest"
 mv -- "$stage/manifest" "$tree/.pinedock-files"

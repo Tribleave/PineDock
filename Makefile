@@ -1,4 +1,4 @@
-.PHONY: all frontend desktop tui fuse check test install uninstall
+.PHONY: all frontend desktop tui fuse check test check-sync install uninstall
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 
@@ -24,6 +24,10 @@ check:
 
 test:
 	cargo test --locked -p sproto -p pinedock-core -p pinedock-tui
+
+check-sync:
+	cargo test --locked -p sproto --lib delta::tests::rdiff_interop -- --ignored --nocapture
+	python3 scripts/check-sync.py
 
 install:
 	./packaging/install.sh
