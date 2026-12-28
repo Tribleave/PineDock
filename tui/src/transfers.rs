@@ -19,6 +19,61 @@ pub fn absolute(value: &str) -> Result<String, String> {
     Ok(path)
 }
 
+pub struct MoveChoice {
+    pub label: String,
+    pub selected: bool,
+    pub count: u64,
+    pub recycle_remote: bool,
+}
+
+fn move_label(v: &Value) -> Option<String> {
+    let action = match text(&v["action"]) {
+        "rename_local" => "本机改名或移动",
+        "rename_remote" => "NAS 改名或移动",
+        "recycle_local" => "回收本机原件",
+        "recycle_remote" => "回收 NAS 原件",
+        _ => return None,
+    };
+    let (from, to) = (text(&v["path"]), text(&v["to"]));
+    if from.is_empty() || to.is_empty() || num(&v["count"]) == 0 || !v["directory"].is_boolean() {
+        return None;
+    }
+    Some(format!(
+        "{action} · {} 项\n  {}  →  {}",
+        num(&v["count"]),
+        clean(from),
+        clean(to)
+    ))
+}
+
+pub fn choices(v: &Value) -> Option<Vec<MoveChoice>> {
+    if v.get("reviews").is_none() {
+        return Some(Vec::new());
+    }
+    let list = v["reviews"].as_array()?;
+    if list.len() > 100 || list.len() as u64 > num(&v["conflicts"]) {
+        return None;
+    }
+    list.iter()
+        .map(|entry| {
+            Some(MoveChoice {
+                label: move_label(entry)?,
+                selected: false,
+                count: num(&entry["count"]),
+                recycle_remote: entry["action"] == "recycle_remote",
+            })
+        })
+        .collect()
+}
+
+pub fn moved(v: &Value) -> String {
+    rows(&v["moved"])
+        .iter()
+        .filter_map(move_label)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn plan(v: &Value, sync: bool, state: &Value) -> String {
     let space = rows(&state["spaces"])
         .iter()
@@ -37,9 +92,19 @@ pub fn plan(v: &Value, sync: bool, state: &Value) -> String {
         num(&v["unchanged"])
     );
     if sync {
-        body.push_str("数量包含新建目录。\n\n本机新增文件及单边修改会上传，云端新增文件及单边修改会写入本机。\n首次同名但内容不同、两端同时修改的文件会跳过。不传播删除。\n跳过以点开头的隐藏项目。替换前的旧版保存在本机同步目录的 .pinedock-history 中。\n");
+        body.push_str("数量包含新建目录。\n\n本机新增文件及单边修改会上传，云端新增文件及单边修改会写入本机。\n两端都修改时跳过。默认不传播删除，只有本次勾选的项目会改名或回收。\n跳过以点开头的隐藏项目。替换前的旧版保存在本机同步目录的 .pinedock-history 中。\n");
     } else {
         body.push_str("\n只上传本次选定的文件。云端已有同名项目时跳过，不覆盖。\n");
+    }
+    let reviews = rows(&v["reviews"]);
+    if !reviews.is_empty() {
+        let _ = writeln!(
+            body,
+            "\n改名与回收    可核对 {} / {} 组",
+            reviews.len(),
+            num(&v["reviewCount"])
+        );
+        body.push_str("回收会将原件改为同目录下的隐藏名称，NAS 原件另有本机备份。\n");
     }
     let items = rows(&v["items"]);
     let total = num(&v["upload"])
@@ -60,6 +125,10 @@ pub fn plan(v: &Value, sync: bool, state: &Value) -> String {
                 .take(100)
                 .filter(|v| (v["action"] == "conflict") == conflict)
             {
+                if let Some(i) = reviews.iter().position(|r| r["path"] == item["path"]) {
+                    let _ = writeln!(body, "核对 #{}  {}", i + 1, clean(text(&item["path"])));
+                    continue;
+                }
                 let label = match text(&item["action"]) {
                     "upload" => "上传",
                     "download" => "下载",
@@ -81,7 +150,7 @@ pub fn plan(v: &Value, sync: bool, state: &Value) -> String {
 }
 
 pub fn summary(v: &Value) -> String {
-    format!(
+    let mut summary = format!(
         "已上传 {}  已下载 {}  冲突 {}{}",
         num(&v["uploaded"]),
         num(&v["downloaded"]),
@@ -91,7 +160,17 @@ pub fn summary(v: &Value) -> String {
         } else {
             ""
         }
-    )
+    );
+    let moved = v["moved"]
+        .as_u64()
+        .unwrap_or_else(|| rows(&v["moved"]).len() as u64);
+    if moved > 0 {
+        let _ = write!(summary, "  移动 {moved}");
+    }
+    if num(&v["savedBytes"]) > 0 {
+        let _ = write!(summary, "  差量节省 {}", bytes(num(&v["savedBytes"])));
+    }
+    summary
 }
 
 pub fn changes(previous: &Value, current: &Value) -> Option<(String, bool)> {
@@ -122,7 +201,7 @@ pub fn changes(previous: &Value, current: &Value) -> Option<(String, bool)> {
                 true,
             ));
         }
-        if num(&task["uploaded"]) > 0 || num(&task["downloaded"]) > 0 {
+        if num(&task["uploaded"]) > 0 || num(&task["downloaded"]) > 0 || num(&task["moved"]) > 0 {
             last = Some((format!("{}  ·  t 查看任务", summary(task)), false));
         }
     }

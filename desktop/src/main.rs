@@ -36,10 +36,20 @@ fn transfer_args(action: &str, kw: &Value, picked: Option<&Path>) -> Response {
                 .filter(|v| !v.is_empty())
                 .ok_or("缺少传输计划。")?;
             let auto = kw["auto"].as_bool().ok_or("缺少自动同步选项。")?;
-            Ok(json!({"id":id,"auto":auto}))
+            let mut args = json!({"id":id,"auto":auto});
+            if let Some(reviews) = kw.get("reviews") {
+                let indices = reviews.as_array().ok_or("核对项目无效。")?;
+                if indices.len() > 100
+                    || indices.iter().any(|v| v.as_u64().is_none_or(|n| n >= 100))
+                {
+                    return Err("核对项目无效。".into());
+                }
+                args["reviews"] = reviews.clone();
+            }
+            Ok(args)
         }
-        "sync_stop" => match kw.get("id") {
-            None => Ok(json!({})),
+        "sync_review" | "sync_stop" => match kw.get("id") {
+            None if action == "sync_stop" => Ok(json!({})),
             Some(Value::String(id)) if !id.is_empty() => Ok(json!({"id":id})),
             _ => Err("同步任务编号无效。".into()),
         },
@@ -90,7 +100,7 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             kw = transfer_args(&action, &kw, Some(picked.path()))?;
             &action
         }
-        "sync_apply" | "sync_stop" | "sync_tick" | "sync_status" => {
+        "sync_apply" | "sync_review" | "sync_stop" | "sync_tick" | "sync_status" => {
             kw = transfer_args(&action, &kw, None)?;
             &action
         }
@@ -208,6 +218,31 @@ mod tests {
             json!({"id":"test","auto":false})
         );
         assert!(transfer_args("sync_apply", &json!({"id":"test","auto":"yes"}), None).is_err());
+        let review = json!({"id":"approved","auto":true,"reviews":[2,0],"to":"/injected","local":"/tmp/other"});
+        assert_eq!(
+            transfer_args("sync_review", &review, None).unwrap(),
+            json!({"id":"approved"})
+        );
+        assert_eq!(
+            transfer_args("sync_apply", &review, None).unwrap(),
+            json!({"id":"approved","auto":true,"reviews":[2,0]})
+        );
+        for invalid in [
+            json!([100]),
+            json!([-1]),
+            json!([{"path":"/abs"}]),
+            json!(true),
+        ] {
+            assert!(
+                transfer_args(
+                    "sync_apply",
+                    &json!({"id":"plan","auto":false,"reviews":invalid}),
+                    None
+                )
+                .is_err()
+            );
+        }
+        assert!(transfer_args("sync_review", &json!({}), None).is_err());
         for action in ["sync_tick", "sync_status"] {
             assert_eq!(transfer_args(action, &kw, None).unwrap(), json!({}));
         }

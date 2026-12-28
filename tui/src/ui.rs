@@ -582,11 +582,29 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
             scroll,
             review,
         } => {
-            let lines = wrapped(body, width);
+            let prefix = review
+                .as_ref()
+                .and_then(|p| p.move_header())
+                .unwrap_or_default();
+            let mut lines = wrapped(&prefix, width);
+            if prefix.is_empty() {
+                lines.clear();
+            }
+            let highlighted = lines.len();
+            lines.extend(wrapped(body, width));
             *scroll = (*scroll).min(lines.len().saturating_sub(cap));
             put(f, x, y, width, title, strong(MINT));
             for (i, l) in lines.iter().skip(*scroll).take(cap).enumerate() {
-                let style = if title == "快捷键" && !l.contains("  ") {
+                let style = if *scroll + i < highlighted {
+                    if review
+                        .as_ref()
+                        .is_some_and(|p| p.moves.get(p.cursor).is_some_and(|m| m.selected))
+                    {
+                        strong(MINT)
+                    } else {
+                        strong(SKY)
+                    }
+                } else if title == "快捷键" && !l.contains("  ") {
                     strong(SKY)
                 } else {
                     fg(INK)
@@ -594,6 +612,16 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 put(f, x, y + 2 + i as u16, width, l, style);
             }
             let info = match review {
+                Some(plan) if !plan.moves.is_empty() && width < 44 => {
+                    "←→选 空格勾 y执行".to_owned()
+                }
+                Some(plan) if !plan.moves.is_empty() && plan.task => {
+                    "←→ 切换   空格 勾选   y 确认并继续   Esc 取消".to_owned()
+                }
+                Some(plan) if !plan.moves.is_empty() => {
+                    "←→ 切换   空格 勾选   y 执行   t 自动   Esc 取消".to_owned()
+                }
+                Some(plan) if plan.task => "y 确认并继续自动同步   Esc 取消".to_owned(),
                 Some(plan) if plan.sync && width >= 40 => {
                     "y 执行一次   t 自动同步   Esc 取消   ↑↓ 滚动".to_string()
                 }
@@ -653,9 +681,9 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 );
             }
             let info = if width >= 52 {
-                "←→ 切换任务   ↑↓ 滚动   x 停止或移除   Esc 返回"
+                "←→ 切换   ↑↓ 滚动   r 核对   x 停止或移除   Esc 返回"
             } else {
-                "←→切换 x移除 Esc返回"
+                "←→切换 r核对 x移除"
             };
             put(f, x, base, width, info, fg(DIM));
         }

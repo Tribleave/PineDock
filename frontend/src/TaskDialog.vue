@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import {
   ArrowLeftRight,
+  MoveRight,
+  ListChecks,
   ArrowDown,
   ArrowUp,
   Cloud,
@@ -9,7 +11,7 @@ import {
   X,
   TriangleAlert,
 } from '@lucide/vue';
-import { stamp, type SyncTask } from './drive';
+import { stamp, bytes, type SyncTask } from './drive';
 
 defineProps<{
   tasks: SyncTask[];
@@ -18,7 +20,7 @@ defineProps<{
   busy: boolean;
   stale: boolean;
 }>();
-const emit = defineEmits<{ stop: [id?: string]; close: [] }>();
+const emit = defineEmits<{ stop: [id?: string]; review: [id: string]; close: [] }>();
 </script>
 
 <template>
@@ -40,12 +42,15 @@ const emit = defineEmits<{ stop: [id?: string]; close: [] }>();
       <article v-for="task in tasks" :key="task.id" class="task">
         <div class="status-line">
           <b :class="{ issue: !task.active || task.conflicts }">
-            <i></i>{{ !task.active ? '已停止' : task.conflicts ? '有冲突' : '运行中' }}
+            <i></i>{{ !task.active ? '已停止' : task.conflicts ? '需核对' : '运行中' }}
           </b>
           <small v-if="task.active">
             {{ task.watching ? '本机监听' : '本机扫描' }} ·
             {{ task.incremental ? 'NAS 增量' : 'NAS 扫描' }}
           </small>
+          <button class="btn task-review" :disabled="busy || stale" @click="emit('review', task.id)">
+            <ListChecks />{{ task.active ? '核对变更' : '重新预览' }}
+          </button>
           <button class="btn" :disabled="busy" @click="emit('stop', task.id)">
             <Pause v-if="task.active" /><X v-else />{{ task.active ? '停止' : '移除记录' }}
           </button>
@@ -56,14 +61,19 @@ const emit = defineEmits<{ stop: [id?: string]; close: [] }>();
         <div class="location">
           <HardDrive aria-label="本机" /><bdi>{{ task.local }}</bdi>
         </div>
-        <div class="summary">
+        <div
+          class="summary"
+          :title="task.transferTime ? '上次传输 ' + stamp(task.transferTime, true) : '暂无传输'"
+        >
           <small>{{ task.last ? '上次检查 ' + stamp(task.last, true) : '等待首次检查' }}</small>
+          <small v-if="task.savedBytes" class="saving">节省 {{ bytes(task.savedBytes) }}</small>
+          <span v-if="task.moved" title="移动"><MoveRight />{{ task.moved }}</span>
           <span title="上传"><ArrowUp />{{ task.uploaded }}</span>
           <span title="下载"><ArrowDown />{{ task.downloaded }}</span>
         </div>
         <div v-if="task.error" class="issue reason"><TriangleAlert />{{ task.error }}</div>
         <details v-if="task.issues.length || task.conflicts" class="issue">
-          <summary>跳过 {{ task.conflicts }} 个冲突 · 查看详情</summary>
+          <summary>{{ task.conflicts }} 项待处理 · 查看详情</summary>
           <div v-for="(issue, i) in task.issues" :key="i">
             <bdi>{{ issue }}</bdi>
           </div>
@@ -131,8 +141,15 @@ const emit = defineEmits<{ stop: [id?: string]; close: [] }>();
   vertical-align: 2px;
   margin-right: 7px;
 }
-.status-line .btn {
+.status-line .task-review {
   margin-left: auto;
+  color: var(--accent);
+}
+.summary .saving {
+  color: var(--good);
+  margin-right: 4px;
+}
+.status-line .btn {
   height: 30px;
   padding: 0 10px;
   gap: 5px;

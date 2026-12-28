@@ -676,3 +676,68 @@ fn failed_space_switch_checks_whether_core_stopped_tasks() {
             .is_none()
     );
 }
+
+#[test]
+fn review_task_shows_recovery_name_and_sends_only_the_selected_index() {
+    let mut b = writable_browser();
+    b.state["tasks"] = json!([{"local":"/tmp/in","path":"/trips","id":"travel","active":true,
+        "watching":true,"incremental":true,"revision":4,"conflicts":2,"issues":["a","b"]}]);
+    key(&mut b, Char('t'));
+    let query = key(&mut b, Char('r')).unwrap();
+    assert_eq!(query.action, "sync_review");
+    let moves = json!([
+        {"path":"a","to":"new-a","action":"rename_local","count":1,"directory":false},
+        {"path":"b","to":".pinedock-recycle-abc-b","action":"recycle_remote","count":9,"directory":true}
+    ]);
+    b.complete(query.execute(|op,kw|{
+        assert_eq!(op,"sync_review");
+        assert_eq!(kw,json!({"id":"travel"}));
+        Ok(json!({"task":"travel","local":"/tmp/in","path":"/trips","id":"preview",
+            "items":[],"reviews":moves,"reviewCount":2,"conflicts":2,"upload":0,"download":0,"unchanged":4}))
+    }));
+    for (w, h) in [(26, 9), (60, 22), (120, 42)] {
+        let output = screen(&mut b, w, h);
+        if w > 50 {
+            assert!(output.contains("new-a"));
+        }
+    }
+    assert!(key(&mut b, Right).is_none());
+    assert!(screen(&mut b, 114, 38).contains(".pinedock-recycle-abc-b"));
+    key(&mut b, Char(' '));
+    assert!(screen(&mut b, 114, 38).contains("[x]"));
+    assert!(key(&mut b, Char('y')).is_none());
+    assert!(
+        screen(&mut b, 112, 32)
+            .replace(' ', "")
+            .contains("回收NAS原件")
+    );
+    let apply = key(&mut b, Char('y')).unwrap();
+    assert_eq!(apply.action, "sync_apply");
+    assert_eq!(apply.kw, json!({"id":"preview","auto":true,"reviews":[1]}));
+    let state = b.state.clone();
+    b.complete(apply.execute(|op, _| {
+        Ok(match op {
+            "sync_apply" => json!({"moved":[moves[1]],"conflicts":1,"uploaded":0,"downloaded":0,
+            "savedBytes":1048576,"issues":["a"],"auto":true}),
+            "state" => state.clone(),
+            "list" => json!({"entries":[]}),
+            _ => panic!("Unexpected command"),
+        })
+    }));
+    let output = screen(&mut b, 120, 42);
+    assert!(output.contains(".pinedock-recycle-abc-b"));
+    assert!(output.contains("MiB"));
+}
+
+#[test]
+fn wrong_task_or_unrecognized_move_cannot_be_approved_in_terminal() {
+    for (id, action) in [("other", "rename_local"), ("right", "unknown")] {
+        let mut b = writable_browser();
+        b.state["tasks"] = json!([{"id":"right","path":"/docs","local":"/tmp/in","active":true}]);
+        key(&mut b, Char('t'));
+        let q = key(&mut b, Char('r')).unwrap();
+        let output=q.execute(|_,_|Ok(json!({"task":id,"id":"test","path":"/docs","local":"/tmp/in","unchanged":0,
+          "items":[],"conflicts":1,"upload":0,"download":0,"reviews":[{"path":"a","to":"b","count":1,"directory":false,"action":action}]})));
+        assert!(output.is_err());
+    }
+}

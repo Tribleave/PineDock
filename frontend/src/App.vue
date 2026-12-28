@@ -12,14 +12,6 @@ import {
   Cloud,
   Clock3,
   CloudCheck,
-  File,
-  FileText,
-  FileSpreadsheet,
-  FileCode2,
-  FileArchive,
-  FileImage,
-  FileMusic,
-  FilePlay,
   Home,
   HardDrive,
   History,
@@ -61,6 +53,7 @@ import moon from './illustrations/moon.svg';
 import lake from './illustrations/lake.svg';
 import coast from './illustrations/coast.svg';
 import { useDrive, stamp, bytes, type Section, type FileItem } from './drive';
+import { categories, kind, type Category } from './filetypes';
 import TransferDialog from './TransferDialog.vue';
 import TaskDialog from './TaskDialog.vue';
 import { useTransfers } from './transfers';
@@ -90,7 +83,7 @@ const {
   fileAction,
   setting,
 } = drive;
-const { panel, writable, tasks, activeCount, attention, stale, choose, apply, stop } =
+const { panel, writable, tasks, activeCount, attention, stale, choose, review, apply, stop } =
   useTransfers(drive);
 const sections = [
   { id: 'all', title: '全部文件', icon: FolderOpen },
@@ -134,15 +127,37 @@ const filtered = computed(() =>
 );
 const covers = [moon, coast, lake];
 const folders = computed(() => filtered.value.filter((x) => x.dir));
+const category = ref<Category>('all');
+const grouped = computed(() => {
+  const groups = new Map<Category, FileItem[]>([['all', []]]);
+  for (const file of filtered.value) {
+    if (file.dir) continue;
+    const group = kind(file)[2];
+    groups.get('all')!.push(file);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group)!.push(file);
+  }
+  return groups;
+});
+const filters = computed(() =>
+  (Object.keys(categories) as Category[]).filter(
+    (id) => id === category.value || id === 'all' || grouped.value.has(id),
+  ),
+);
+watch([path, tab, () => state.value?.space, () => state.value?.profile], () => {
+  category.value = 'all';
+});
+watch(category, () => {
+  page.value = 1;
+  menu.value = '';
+});
 const files = computed(() => {
   const { value: key } = sort;
   const collator = new Intl.Collator('zh-CN', { numeric: true });
-  return filtered.value
-    .filter((x) => !x.dir)
-    .sort(
-      (a, b) =>
-        (asc.value ? 1 : -1) * (key === 'name' ? collator.compare(a.name, b.name) : a[key] - b[key]),
-    );
+  return [...(grouped.value.get(category.value) ?? [])].sort(
+    (a, b) =>
+      (asc.value ? 1 : -1) * (key === 'name' ? collator.compare(a.name, b.name) : a[key] - b[key]),
+  );
 });
 const logs = computed(
   () =>
@@ -155,19 +170,6 @@ watch([query, path, tab], () => {
   page.value = 1;
   folderPage.value = 1;
 });
-const kind = (f: FileItem) => {
-  const ext = f.name.split('.').pop()?.toLowerCase() || '';
-  if (/^(png|jpg|jpeg|svg|webp|gif|avif|bmp)$/.test(ext)) return [FileImage, 'purple'] as const;
-  if (/^(xls|xlsx|csv|tsv|ods)$/.test(ext)) return [FileSpreadsheet, 'green'] as const;
-  if (/^(py|rs|go|tsx?|jsx?|html|css|c|cpp|h|yaml|json|toml|sh)$/.test(ext))
-    return [FileCode2, 'teal'] as const;
-  if (/^(zip|rar|tar|gz|7z)$/.test(ext)) return [FileArchive, 'amber'] as const;
-  if (/^(wav|mp3|flac|ogg)$/.test(ext)) return [FileMusic, 'purple'] as const;
-  if (/^(mkv|mov|mp4|avi)$/.test(ext)) return [FilePlay, 'coral'] as const;
-  if (/^(md|docx?|odt|rtf)$/.test(ext)) return [FileText, 'blue'] as const;
-  if (/^(txt|pdf|log)$/.test(ext)) return [FileText, ext === 'pdf' ? 'coral' : 'amber'] as const;
-  return [File, 'grey'] as const;
-};
 const status = (f: FileItem) =>
   f.stale ? '旧版副本' : f.pinned ? '已固定' : f.cached ? '已缓存' : '按需读取';
 const section = (s: Section) => navigate({ section: s, path: '/' });
@@ -422,11 +424,29 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                 显示更多文件夹
               </button>
             </section>
-            <section v-if="files.length">
+            <section v-if="grouped.get('all')!.length || category !== 'all'" class="file-section">
               <div class="toolbar">
                 <h2>
                   {{ tab === 'all' ? '文件' : '文件列表' }} <span>{{ files.length }}</span>
                 </h2>
+                <div
+                  v-if="filters.length > 2 || category !== 'all'"
+                  class="categories"
+                  role="group"
+                  aria-label="按文件类型筛选"
+                >
+                  <button
+                    v-for="id in filters"
+                    :key="id"
+                    :data-filter="id"
+                    :title="categories[id] + ' · ' + (grouped.get(id)?.length ?? 0) + ' 个文件'"
+                    :aria-pressed="category === id"
+                    @click="category = id"
+                  >
+                    {{ categories[id] }}
+                    <span v-if="id !== 'all'">{{ grouped.get(id)?.length ?? 0 }}</span>
+                  </button>
+                </div>
                 <div class="spacer"></div>
                 <button class="sort" @click.stop="popup($event, 'sort')">
                   <ArrowDownUp />{{ orders[sort] }}<ChevronDown />
@@ -447,7 +467,11 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                   </button>
                 </div>
               </div>
-              <div class="row columns" v-if="layout === 'list'">
+              <div class="empty filter-empty" v-if="!files.length">
+                <Search /><b>没有匹配的{{ categories[category] }}文件</b>
+                <button class="btn" @click="category = 'all'">显示全部类型</button>
+              </div>
+              <div class="row columns" v-if="layout === 'list' && files.length">
                 <button @click="order('name')">
                   名称<component v-if="sort === 'name'" :is="asc ? ArrowUp : ArrowDown" />
                 </button>
@@ -467,17 +491,40 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                   @click="fileAction('preview', f)"
                   @contextmenu.stop.prevent="popup($event, 'file', f)"
                 >
-                  <button class="filename" :title="f.path">
-                    <span class="type" :class="kind(f)[1]"><component :is="kind(f)[0]" /></span
-                    ><span class="cut"
-                      ><b>{{ f.name }}</b
-                      ><small v-if="tab !== 'all'">{{
-                        f.path.slice(0, f.path.lastIndexOf('/')) || '/'
-                      }}</small></span
-                    >
-                  </button>
+                  <div class="name-cell">
+                    <button class="filename" :title="f.path">
+                      <span class="type" :class="kind(f)[1]"><component :is="kind(f)[0]" /></span
+                      ><span class="cut"
+                        ><b>{{ f.name }}</b
+                        ><small v-if="tab !== 'all'">{{
+                          f.path.slice(0, f.path.lastIndexOf('/')) || '/'
+                        }}</small></span
+                      >
+                    </button>
+                    <div class="quick" @click.stop>
+                      <button
+                        class="icon quick-pin"
+                        v-if="!f.stale"
+                        :disabled="!state.online && !f.cached"
+                        :title="(f.pinned ? '取消固定' : '固定到本机') + ' · ' + f.name"
+                        :aria-label="(f.pinned ? '取消固定' : '固定到本机') + ' · ' + f.name"
+                        @click="togglePin(f)"
+                      >
+                        <component :is="f.pinned ? PinOff : Pin" />
+                      </button>
+                      <button
+                        class="icon quick-save"
+                        :disabled="!state.online && !f.cached"
+                        :title="'另存副本 · ' + f.name"
+                        :aria-label="'另存副本 · ' + f.name"
+                        @click="fileAction('save', f)"
+                      >
+                        <Download />
+                      </button>
+                    </div>
+                  </div>
                   <button
-                    :disabled="f.stale"
+                    :disabled="f.stale || (!state.online && !f.cached)"
                     :title="f.stale ? '已保留的旧版本' : f.pinned ? '取消固定' : '固定到本机'"
                     class="status"
                     :class="{ pinned: f.pinned, cached: f.cached, stale: f.stale }"
@@ -503,7 +550,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                 显示更多文件
               </button>
             </section>
-            <div class="empty" v-if="!filtered.length">
+            <div class="empty" v-if="!filtered.length && category === 'all'">
               <component
                 :is="query ? Search : tab === 'pins' ? Pin : tab === 'cache' ? HardDrive : FolderOpen"
               />
@@ -603,6 +650,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
             :stale="stale"
             :busy="!!busy"
             @stop="stop"
+            @review="review"
             @close="dialog()"
           />
           <template v-else-if="modal === 'login'">
@@ -713,7 +761,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                   <component :is="night ? Moon : Sun" />{{ night ? '深色' : '浅色' }}
                 </button>
               </div>
-              <p>PineDock 0.5.0 · Linux 开发预览版</p>
+              <p>PineDock 0.6.0 · Linux 开发预览版</p>
               <div class="actions">
                 <button type="button" class="btn" @click="dialog()">关闭</button
                 ><button class="btn primary">保存设置</button>

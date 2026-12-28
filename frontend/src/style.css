@@ -964,7 +964,57 @@ code {
   width: min(760px, 92vw);
 }
 .dialog.transfer-dialog {
-  width: min(548px, 92vw);
+  width: min(592px, 92vw);
+  padding: 0;
+  overflow: hidden;
+}
+.transfer-dialog .tasks {
+  overflow: auto;
+  max-height: 93vh;
+  scroll-padding-bottom: 76px;
+}
+.transfer-dialog :is(.tasks, .transfer) {
+  padding: 24px 28px 0;
+}
+.transfer-dialog :is(.tasks, .transfer) > .actions {
+  padding: 14px 28px 17px;
+  margin: 15px -28px 0;
+  background: var(--base);
+  border-top: 1px solid var(--line);
+  z-index: 2;
+}
+.transfer-dialog .tasks > .actions {
+  position: sticky;
+  bottom: 0;
+}
+.transfer-dialog .close {
+  z-index: 3;
+}
+@media (max-height: 660px) {
+  .profile {
+    height: 58px;
+  }
+  nav {
+    gap: 3px;
+  }
+  nav button,
+  .foot button {
+    height: 38px;
+  }
+  nav .sync-task {
+    margin-top: 7px;
+    height: 50px;
+  }
+  .track {
+    margin: 7px 0;
+  }
+  .transfer-dialog :is(.tasks, .transfer) {
+    padding: 16px 22px 0;
+  }
+  .transfer-dialog :is(.tasks, .transfer) > .actions {
+    padding: 10px 22px 13px;
+    margin: 10px -22px 0;
+  }
 }
 .preview-title {
   margin: 0 25px 18px 0;
@@ -1166,5 +1216,165 @@ button.toast:hover:not(:disabled) {
   }
   .dialog {
     padding: 19px 24px;
+  }
+}
+
+/* File type filters share the existing toolbar, leaving the cover strip and
+   the visible row count unchanged. */
+.toolbar h2 {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.categories,
+.categories button,
+.name-cell,
+.quick {
+  display: flex;
+  align-items: center;
+}
+.categories {
+  gap: 3px;
+  padding: 3px 4px;
+  margin: -3px 0;
+  min-width: 0;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.categories button {
+  height: 29px;
+  padding: 0 10px;
+  gap: 5px;
+  font-size: 13px;
+  border-radius: 8px;
+  color: var(--secondary);
+}
+.categories button span {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.categories button:hover {
+  background: var(--tint);
+}
+.categories button[aria-pressed='true'] {
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--pressed);
+}
+.categories button[aria-pressed='true'] span {
+  color: inherit;
+}
+.filter-empty {
+  min-height: 170px;
+}
+.name-cell {
+  min-width: 0;
+  position: relative;
+}
+.name-cell .filename {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.entry:focus-within {
+  background: var(--tint);
+}
+.quick {
+  opacity: 0;
+  pointer-events: none;
+  position: absolute;
+  right: 6px;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  color: var(--secondary);
+  transition: opacity 0.12s ease;
+}
+.quick .icon {
+  width: 29px;
+  height: 29px;
+  border-radius: 8px;
+}
+.quick .icon svg {
+  width: 16px;
+  height: 16px;
+}
+.entry:is(:hover, :focus-within) .quick {
+  opacity: 1;
+  pointer-events: auto;
+}
+.list .entry:is(:hover, :focus-within) .name-cell {
+  padding-right: 75px;
+}
+.quick .icon:hover:not(:disabled),
+.quick .icon:focus-visible {
+  background: var(--base);
+  color: var(--accent);
+  box-shadow: 0 2px 6px #12235814;
+}
+.grid .name-cell {
+  width: 100%;
+  position: static;
+}
+.grid .quick {
+  top: 5px;
+  left: 6px;
+  right: auto;
+}
+.grid .entry {
+  transition:
+    border-color 0.15s,
+    background 0.15s,
+    box-shadow 0.15s;
+}
+.grid .entry:is(:hover, :focus-within) {
+  border-color: var(--pressed);
+  box-shadow: 0 4px 14px #33345d0b;
+}
+.grid .entry:is(:hover, :focus-within) .quick {
+  background: var(--tint);
+}
+.grid .entry .type {
+  transition: transform 0.15s ease;
+}
+.grid .entry:is(:hover, :focus-within) .type {
+  transform: scale(0.91) translateY(5px);
+}
+@media (max-width: 1120px) {
+  .toolbar {
+    gap: 10px;
+  }
+  .categories button {
+    padding: 0 8px;
+  }
+  .categories button span {
+    display: none;
+  }
+}
+@media (max-width: 940px) {
+  .toolbar {
+    flex-wrap: wrap;
+    row-gap: 9px;
+  }
+  .categories {
+    order: 5;
+    flex: 1 0 100%;
+    padding: 3px 0;
+  }
+  .categories button {
+    padding: 0 10px;
+  }
+  .list .quick-pin {
+    display: none;
+  }
+  .list .entry:is(:hover, :focus-within) .name-cell {
+    padding-right: 41px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .grid .entry:is(:hover, :focus-within) .type {
+    transform: none;
+  }
+  .quick {
+    transition: none;
   }
 }

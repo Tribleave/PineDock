@@ -4,7 +4,17 @@ import { command, type SyncStatus, type useDrive } from './drive';
 
 type Kind = 'upload' | 'sync';
 type Pair = { local: string; path: string };
+export type ReviewedMove = {
+  path: string;
+  to: string;
+  action: 'rename_remote' | 'rename_local' | 'recycle_remote' | 'recycle_local';
+  count: number;
+  directory: boolean;
+};
 type Plan = Pair & {
+  task?: string;
+  reviewCount?: number;
+  reviews?: ReviewedMove[];
   id: string;
   upload: number;
   download: number;
@@ -17,6 +27,10 @@ type Plan = Pair & {
   }[];
 };
 type Outcome = {
+  moved?: ReviewedMove[];
+  savedBytes?: number;
+  deltaUploads?: number;
+  deltaDownloads?: number;
   uploaded: number;
   downloaded: number;
   conflicts: number;
@@ -111,14 +125,30 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     });
   }
 
-  function apply(auto: boolean) {
+  function review(id: string) {
+    const task = tasks.value.find((t) => t.id === id);
+    if (!task || busy.value || !writable.value) return;
+    return run('正在重新核对两端的变更', async () => {
+      const plan = await command<Plan>('sync_review', { id });
+      if (plan.task !== id || plan.local !== task.local || plan.path !== task.path)
+        throw new Error('同步任务已变化，请刷新后重新核对。');
+      panel.value = { kind: 'sync', local: plan.local, path: plan.path, plan };
+      dialog('transfer');
+    });
+  }
+
+  function apply(auto: boolean, reviews: number[] = []) {
     const p = panel.value;
     if (!p?.plan || !writable.value || modal.value !== 'transfer' || busy.value) return;
     const { kind, path, local } = p;
     const id = p.plan.id;
     return run(kind === 'sync' ? '正在双向同步' : '正在上传并校验文件', async () => {
       try {
-        const result = await command<Outcome>('sync_apply', { id, auto: kind === 'sync' && auto });
+        const result = await command<Outcome>('sync_apply', {
+          id,
+          auto: kind === 'sync' && auto,
+          ...(reviews.length ? { reviews } : {}),
+        });
         panel.value = { kind, path, local, result };
       } catch (e) {
         // The write could already have succeeded. Never resubmit a consumed plan.
@@ -147,5 +177,5 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     });
   }
 
-  return { panel, writable, tasks, activeCount: active, attention, stale, choose, apply, stop };
+  return { panel, writable, tasks, activeCount: active, attention, stale, choose, review, apply, stop };
 }

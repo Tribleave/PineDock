@@ -26,6 +26,9 @@ export type SyncTask = {
   last: number;
   uploaded: number;
   downloaded: number;
+  moved?: number;
+  savedBytes?: number;
+  transferTime?: number;
   conflicts: number;
   issues: string[];
   error: string;

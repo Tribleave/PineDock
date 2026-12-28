@@ -110,6 +110,7 @@ impl Job {
         match self.action {
             "upload_plan" => "正在检查上传目标",
             "sync_plan" => "正在比较本机与云端目录",
+            "sync_review" => "正在核对同步任务",
             "sync_apply" => "正在执行传输计划",
             "sync_status" => "正在查询同步状态",
             "sync_stop" => "正在关闭自动同步",
@@ -134,6 +135,7 @@ impl Job {
         };
         let requested =
             matches!(self.action, "sync_plan" | "upload_plan").then(|| self.kw["local"].clone());
+        let task = (self.action == "sync_review").then(|| self.kw["id"].clone());
         let transfer = self.action == "sync_apply";
         let mut operation_error = None;
         let mut result = if self.action.is_empty() || self.action == "activity" {
@@ -176,6 +178,7 @@ impl Job {
                     && (current != before.wrapping_add(1)
                         || num(&task["uploaded"]) > 0
                         || num(&task["downloaded"]) > 0
+                        || num(&task["moved"]) > 0
                         || !text(&task["error"]).is_empty())
             })
         {
@@ -201,10 +204,16 @@ impl Job {
                 operation_error: None,
             });
         }
-        if let Some(requested) = requested {
+        if requested.is_some() || task.is_some() {
             if text(&result["id"]).is_empty()
-                || result["local"] != requested
-                || result["path"] != self.path
+                || requested.is_some_and(|local| {
+                    result["local"] != local
+                        || result["path"] != self.path
+                        || result.get("task").is_some()
+                })
+                || task.is_some_and(|id| text(&id).is_empty() || result["task"] != id)
+                || (self.action == "upload_plan" && !rows(&result["reviews"]).is_empty())
+                || transfers::choices(&result).is_none()
                 || !std::path::Path::new(text(&result["local"])).is_absolute()
                 || !result["items"].is_array()
                 || ["upload", "download", "conflicts", "unchanged"]
@@ -401,6 +410,24 @@ impl Form {
 pub struct Review {
     pub id: String,
     pub sync: bool,
+    pub task: bool,
+    pub moves: Vec<transfers::MoveChoice>,
+    pub cursor: usize,
+}
+
+impl Review {
+    pub fn move_header(&self) -> Option<String> {
+        let item = self.moves.get(self.cursor)?;
+        let selected = self.moves.iter().filter(|m| m.selected).count();
+        Some(format!(
+            "改名与回收  {}/{}  ·  已选 {} 组\n[{}] {}\n\n",
+            self.cursor + 1,
+            self.moves.len(),
+            selected,
+            if item.selected { "x" } else { " " },
+            item.label
+        ))
+    }
 }
 
 pub enum Dialog {
@@ -642,13 +669,25 @@ impl Browser {
         let incoming = match r.listing {
             Ok(Listing::Keep) => None,
             Ok(Listing::Plan) => {
-                if moved || self.view != View::Files || !self.writable() {
+                let task = r.action == "sync_review";
+                if moved
+                    || (self.view != View::Files && !task)
+                    || !self.writable()
+                    || (task
+                        && !rows(&self.state["tasks"]).iter().any(|entry| {
+                            entry["id"] == r.result["task"]
+                                && entry["local"] == r.result["local"]
+                                && entry["path"] == r.result["path"]
+                        }))
+                {
                     self.fail("目录或连接已变化，请重新生成计划。");
                     return;
                 }
-                let sync = r.action == "sync_plan";
+                let sync = r.action == "sync_plan" || task;
                 self.dialog = Some(Dialog::Article {
-                    title: if sync {
+                    title: if task {
+                        "核对同步变更"
+                    } else if sync {
                         "双向同步计划"
                     } else {
                         "上传计划"
@@ -658,6 +697,9 @@ impl Browser {
                     scroll: 0,
                     review: (sync || num(&r.result["upload"]) > 0).then(|| Review {
                         id: text(&r.result["id"]).to_owned(),
+                        moves: transfers::choices(&r.result).unwrap_or_default(),
+                        cursor: 0,
+                        task,
                         sync,
                     }),
                 });
@@ -757,7 +799,15 @@ impl Browser {
                     .map(|v| clean(text(v)))
                     .collect::<Vec<_>>()
                     .join("\n");
-                if yes(&r.result["auto"]) {
+                let moved = transfers::moved(&r.result);
+                if !moved.is_empty() {
+                    self.article(
+                        "移动与回收结果",
+                        format!(
+                            "{summary}\n\n{moved}\n\n在原目录显示隐藏文件即可查看回收项。\n{detail}"
+                        ),
+                    );
+                } else if yes(&r.result["auto"]) {
                     if !detail.is_empty() {
                         summary.push_str("  ·  t 查看详情");
                     }
@@ -961,6 +1011,9 @@ impl Browser {
                             *id = text(&tasks[(at + step) % tasks.len()]["id"]).to_owned();
                             *scroll = 0;
                         }
+                        Char('r') if !id.is_empty() && self.writable() => {
+                            return Some(self.job("sync_review", json!({"id":id})));
+                        }
                         Char('x') if !id.is_empty() => {
                             let pair = &tasks[at];
                             let action = if yes(&pair["active"]) {
@@ -991,18 +1044,62 @@ impl Browser {
                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                         && key.kind == crossterm::event::KeyEventKind::Press
                     {
-                        let auto = code == Char('t') && plan.sync;
-                        if auto || code == Char('y') {
-                            let job = self.job("sync_apply", json!({"id":plan.id,"auto":auto}));
+                        let n = plan.moves.len();
+                        if n > 0 && matches!(code, Left | Right | Tab | BackTab | Char(' ')) {
+                            if code == Char(' ') {
+                                let entry = &mut plan.moves[plan.cursor];
+                                entry.selected = !entry.selected;
+                            } else {
+                                let step = if matches!(code, Left | BackTab) {
+                                    n - 1
+                                } else {
+                                    1
+                                };
+                                plan.cursor = (plan.cursor + step) % n;
+                            }
+                            *scroll = 0;
+                            self.dialog = Some(dialog);
+                            return None;
+                        }
+                        let auto = plan.task || (code == Char('t') && plan.sync);
+                        if code == Char('y') || (code == Char('t') && plan.sync) {
+                            let selected: Vec<_> = plan
+                                .moves
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, m)| m.selected)
+                                .map(|(i, _)| i)
+                                .collect();
+                            let mut args = json!({"id":plan.id,"auto":auto});
+                            let mut prompt = String::new();
+                            if !selected.is_empty() {
+                                args["reviews"] = json!(selected);
+                                let count = plan
+                                    .moves
+                                    .iter()
+                                    .filter(|m| m.selected)
+                                    .fold(0u64, |sum, m| sum.saturating_add(m.count));
+                                let warning =
+                                    if plan.moves.iter().any(|m| m.selected && m.recycle_remote) {
+                                        "含回收 NAS 原件。"
+                                    } else {
+                                        ""
+                                    };
+                                prompt = format!(
+                                    "确认移动 {} 组，共 {count} 项。{warning}未勾选的变更保留原样。\n",
+                                    selected.len()
+                                );
+                            }
+                            let job = self.job("sync_apply", args);
                             if auto {
                                 let mode = if yes(&self.state["background"]) {
                                     "退出终端后后台服务继续运行。"
                                 } else {
                                     "退出终端后停止。"
                                 };
-                                let prompt = format!(
-                                    "现在同步，后续变更将自动写入两端。{mode}切换连接或空间后停止全部任务。"
-                                );
+                                prompt.push_str(&format!("现在同步，后续新增和单边修改将自动传输，改名和回收仍需核对。{mode}切换连接或空间后停止全部任务。"));
+                            }
+                            if !prompt.is_empty() {
                                 self.dialog = Some(Dialog::Confirm(prompt, job));
                                 return None;
                             }
@@ -1211,11 +1308,11 @@ l               设置所有空间的缓存总上限
 u               上传本机文件到当前 Drive 目录，跳过同名文件
 y               比较本机目录与当前 Drive 目录
 计划中按 y 执行一次，按 t 后再次确认可启用自动同步。
-t               查看任务，左右切换，x 停止选中任务
+t               查看任务，左右切换，r 核对变更，x 停止任务\n改名与回收用左右键切换，空格勾选，y 确认。回收项保留在原目录。
 Shift+Y         停止全部自动同步，不会中断当前操作
 前台运行时退出终端会停止自动同步。后台服务会继续同步。
 切换连接或空间会停止全部任务。
-双向同步会将本机变更上传并将云端变更写入本机。跳过冲突，不传播删除。
+双向同步会跳过冲突。后续新增和单边修改自动传输，改名与回收仍需核对。
 
 连接
 c               连接 Synology Drive

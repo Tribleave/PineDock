@@ -14,7 +14,27 @@ const data = Array.from({ length: 2785 }, (_, i) => ({
   size: 128,
   mtime: 1780000000 - i,
 }));
+data[2780].name = '高山.JPG';
+data[2780].path = '/高山.JPG';
+data[2781].name = '文档.pdf';
+data[2781].path = '/文档.pdf';
 const report = {};
+const reviewItems = [
+  {
+    path: 'previous.cpp',
+    to: 'new.cpp',
+    action: 'rename_remote',
+    count: 1,
+    directory: false,
+  },
+  {
+    path: 'old',
+    to: '.pinedock-recycle-test-old',
+    action: 'recycle_local',
+    count: 3,
+    directory: true,
+  },
+];
 const stats = () => ({
   used: data[0].cached ? 128 : 0,
   pinned: data[0].pinned ? 128 : 0,
@@ -119,7 +139,46 @@ window.__TAURI_INTERNALS__ = {
         unchanged: sync ? 2 : 0,
       };
     }
+    if (action === 'sync_review') {
+      if (kw.id !== 'work' || Object.keys(kw).length !== 1)
+        throw Error('Unexpected review target');
+      return {
+        ...pair,
+        task: kw.id,
+        id: 'review',
+        reviewCount: 2,
+        reviews: copy(reviewItems),
+        upload: 0,
+        download: 0,
+        unchanged: 35,
+        conflicts: 2,
+        items: reviewItems.map((x) => ({
+          path: x.path,
+          action: 'conflict',
+          reason: '待核对',
+        })),
+      };
+    }
     if (action === 'sync_apply') {
+      if (kw.id === 'review') {
+        if (
+          kw.auto !== true ||
+          JSON.stringify(kw.reviews) !== '[1]' ||
+          Object.keys(kw).length !== 3
+        )
+          throw Error('Only approved review indexes are allowed');
+        return {
+          uploaded: 0,
+          downloaded: 0,
+          conflicts: 1,
+          issues: ['previous.cpp'],
+          auto: true,
+          moved: reviewItems.slice(1),
+          savedBytes: 3145728,
+          deltaUploads: 1,
+          deltaDownloads: 1,
+        };
+      }
       const sync = kw.id === 'sync_plan';
       if (
         (!sync && kw.id !== 'upload_plan') ||
@@ -152,6 +211,7 @@ window.__TAURI_INTERNALS__ = {
     }
     if (kw.path !== data[0].path || kw.rev !== data[0].rev)
       throw Error('Unexpected selection');
+    if (action === 'save') return { cancelled: true };
     const row = data[0];
     if (action === 'preview') row.cached = true;
     else if (action === 'pin') row.pinned = row.cached = true;
@@ -187,6 +247,26 @@ async function exercise() {
   if ($('.headline').innerText.includes('上传文件'))
     throw Error('Writes offered without permission');
   expectCalls('start', ['list', 'state']);
+  $('[data-filter="images"]').click();
+  await until(
+    () => count() === 1 && $('.filename').innerText.includes('高山.JPG'),
+    'image filter',
+  );
+  $('[data-filter="documents"]').click();
+  await until(
+    () => count() === 1 && $('.filename').innerText.includes('文档.pdf'),
+    'document filter',
+  );
+  $('[data-filter="all"]').click();
+  await until(() => count() === 100, 'reset type filter');
+  expectCalls('categories', []);
+  $('.quick-save').focus();
+  await sleep(200);
+  if (getComputedStyle($('.quick')).opacity !== '1')
+    throw Error('Quick actions inaccessible by keyboard');
+  $('.quick-save').click();
+  await until(() => ops.length > 0, 'quick save');
+  expectCalls('quickSave', ['save']);
   for (let i = 0; i < 9; i++) {
     $('.more').click();
     await until(() => count() === (i + 2) * 100, 'page ' + i);
@@ -260,6 +340,10 @@ async function transfers() {
   writable = true;
   $('nav button').click();
   await until(() => button('.headline', '上传文件'), 'writable space');
+  await until(
+    () => $('.cover img')?.complete && $('.cover img').naturalWidth > 0,
+    'folder artwork',
+  );
   expectCalls('writable', ['list', 'state']);
   const header = $('.headline');
   if (
@@ -337,6 +421,34 @@ async function transfers() {
     () => $('.task details').innerText.includes('c.cpp'),
     'conflict details',
   );
+  document.querySelectorAll('.task-review')[1].click();
+  await ready(() => $('.moves input'), 'live task review');
+  if (
+    [...document.querySelectorAll('.moves input')].some((el) => el.checked) ||
+    $('.opt-in')
+  )
+    throw Error('Unsafe move selection');
+  if (
+    !$('.moves').innerText.includes('NAS') ||
+    !$('.moves').innerText.includes('本机')
+  )
+    throw Error('Missing sides');
+  document.querySelectorAll('.moves input')[1].click();
+  await ready(() => $('.move.selected'), 'review selection');
+  $('.transfer .actions .primary').click();
+  await ready(
+    () =>
+      $('.transfer .moves') &&
+      !$('.move input') &&
+      $('.transfer').innerText.includes('3 MiB'),
+    'review result',
+  );
+  if (!$('.moves').innerText.includes('.pinedock-recycle-test-old'))
+    throw Error('Missing recovery path');
+  expectCalls('review', ['sync_review', 'sync_apply', 'list', 'state']);
+  await close();
+  $('nav .sync-task').click();
+  await ready(() => button('.tasks', '停止全部'), 'return to tasks');
   tasks[0].revision++;
   tasks[0].active = false;
   tasks[0].error = '传输中断';

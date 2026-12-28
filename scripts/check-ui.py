@@ -15,11 +15,14 @@ dist = scripts.parent / "frontend" / "dist" / "assets"
 bundle, = dist.glob("index-*.js")
 styles, = dist.glob("index-*.css")
 fixture = (scripts / "ui-check.js").read_text()
+# Vite emits root-relative URLs for Tauri. The test view is rooted at
+# dist/assets so resolve those same bundle assets below its file:// base.
+client = bundle.read_text().replace('"/assets/', '"./')
 html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><style>{styles.read_text()}</style></head>
 <body><div id="app"></div>
 <script>{fixture}</script>
-<script type="module">{bundle.read_text()}</script>
+<script type="module">{client}</script>
 </body></html>"""
 
 passed = False
