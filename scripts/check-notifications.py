@@ -97,6 +97,23 @@ cat "$HOME/feed"
     return setup
 
 
+def check_icon(hints):
+    # Check the actual pixels, not just the theme name. Quickshell can accept
+    # an unresolvable icon name and display a checkerboard instead.
+    width, height, stride, alpha, bits, channels, raw = hints["image-data"]
+    assert (width, height, stride, alpha, bits, channels) == (64, 64, 256, True, 8, 4)
+    data = bytes(raw)
+    assert len(data) == height * stride and data[3] == 0
+
+    def pixel(x, y):
+        offset = y * stride + x * channels
+        return tuple(data[offset:offset + channels])
+
+    assert pixel(32, 32) == (255, 255, 255, 255)
+    assert pixel(46, 17) == (154, 255, 236, 255)
+    assert pixel(10, 32)[2] > pixel(10, 32)[0]
+
+
 def exercise(messages):
     def scenario(conn, peer, directory, initial):
         root = directory.parent
@@ -169,7 +186,8 @@ def exercise(messages):
             assert requests.read_text().splitlines().count(feed) == 4
             assert len(messages) == 5, messages
             for app, _, icon, title, body, actions, hints, timeout in messages:
-                assert (app, icon, actions, timeout) == ("PineDock", "pinedock", [], -1)
+                assert (app, icon, actions, timeout) == ("PineDock", "", [], -1)
+                check_icon(hints)
                 assert hints["desktop-entry"] == "pinedock" and hints["urgency"] in [0, 1]
             data = json.dumps(messages) + requests.read_text()
             for secret in ["127.0.0.1", "fixture", "synthetic-only", "secret-name",
@@ -193,6 +211,7 @@ def helpers(address, messages):
         exchange(conn, ["notification_test", {}])
         assert len(messages) == before + 1 and messages[-1][3] == "测试通知"
         assert messages[-1][6]["desktop-entry"] == "pinedock"
+        check_icon(messages[-1][6])
 
     def headless(conn, *_):
         before = len(messages)

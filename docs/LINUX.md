@@ -16,7 +16,7 @@
 
 ## 桌面通知
 
-PineDock 通过用户会话 D-Bus 的 [freedesktop 通知接口](https://specifications.freedesktop.org/notification/latest/protocol.html)发送提醒。X11 和 Wayland 都能使用。先运行 `./pinedock-linux --doctor` 查看桌面和现有通知服务，再到「偏好设置 → 通知与更新」发送测试。终端按 `n` 打开，按 `t` 测试。在未安装桌面入口的解压目录中运行时，部分桌面可能显示通用图标。
+PineDock 通过用户会话 D-Bus 的 [freedesktop 通知接口](https://specifications.freedesktop.org/notification/latest/protocol.html)发送提醒。X11 和 Wayland 都能使用。先运行 `./pinedock-linux --doctor` 查看桌面和现有通知服务，再到「偏好设置 → 通知与更新」发送测试。终端按 `n` 打开，按 `t` 测试。即使没有安装桌面入口，通知也通过 [image-data](https://specifications.freedesktop.org/notification/latest/icons-and-images.html) 携带 64 × 64 像素的 PineDock 图标。是否展示图像由通知服务决定。
 
 - **Hyprland 和 Caelestia** 可直接使用 [Quickshell 的通知服务](https://quickshell.org/docs/v0.2.1/types/Quickshell.Services.Notifications/NotificationServer/)。如果诊断已显示 `quickshell`，无需另启通知守护进程。勿扰模式或打开的侧栏可能抑制横幅，可在通知历史中查找。独立配置的合成器需要一个实现通用接口的[通知服务](https://wiki.hypr.land/useful-utilities/must-have/)。
 - **GNOME、KDE Plasma、Xfce** 使用当前会话的通知服务。先检查系统通知设置和勿扰模式。已测试 Quickshell 和 Xfce，其他桌面依据标准接口适配，尚未逐一实测。

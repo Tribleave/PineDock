@@ -2516,6 +2516,7 @@ dependencies = [
  "fs2",
  "libc",
  "libloading 0.8.9",
+ "png 0.17.16",
  "rusqlite",
  "semver",
  "serde",

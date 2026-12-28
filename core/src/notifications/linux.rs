@@ -4,7 +4,9 @@
 use super::Message;
 use crate::Result;
 use std::{
-    env, io,
+    env,
+    fmt::Write,
+    io,
     os::unix::fs::FileTypeExt,
     path::PathBuf,
     process::{Command, Stdio},
@@ -14,6 +16,23 @@ use std::{
 
 const UNAVAILABLE: &str =
     "无法联系桌面通知服务。请检查用户会话、通知守护进程以及 gdbus 或 notify-send。";
+
+const RGBA: &[u8; 64 * 64 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/notification.rgba"));
+
+fn image_data() -> String {
+    // At most four characters per byte, well below Linux's per-argument
+    // limit. The desktop never has to open a file inside the user's home.
+    let mut value = String::with_capacity(4 * RGBA.len() + 64);
+    value.push_str("(64,64,256,true,8,4,@ay [");
+    for (i, pixel_byte) in RGBA.iter().enumerate() {
+        if i != 0 {
+            value.push(',');
+        }
+        write!(&mut value, "{pixel_byte}").unwrap();
+    }
+    value.push_str("])");
+    value
+}
 
 fn run(mut cmd: Command) -> io::Result<bool> {
     let mut child = cmd
@@ -55,11 +74,13 @@ pub(super) fn send(msg: Message) -> Result<()> {
     if !session() {
         return Err("当前没有桌面 D-Bus 会话。仍可在任务和活动记录里查看同步状态。".into());
     }
-    let hints = if msg.quiet {
-        "{'desktop-entry': <'pinedock'>, 'urgency': <byte 0>, 'suppress-sound': <true>}"
+    let image = image_data();
+    let level = if msg.quiet {
+        "'urgency': <byte 0>, 'suppress-sound': <true>"
     } else {
-        "{'desktop-entry': <'pinedock'>, 'urgency': <byte 1>}"
+        "'urgency': <byte 1>"
     };
+    let hints = format!("{{'desktop-entry': <'pinedock'>, {level}, 'image-data': <{image}>}}");
     let mut dbus = Command::new("gdbus");
     dbus.args([
         "call",
@@ -75,11 +96,11 @@ pub(super) fn send(msg: Message) -> Result<()> {
         "--",
         "PineDock",
         "0",
-        "pinedock",
+        "",
         msg.title,
         &msg.body,
         "[]",
-        hints,
+        &hints,
         "-1",
     ]);
     match run(dbus) {
@@ -92,8 +113,8 @@ pub(super) fn send(msg: Message) -> Result<()> {
     notify.args([
         "-a",
         "PineDock",
-        "-i",
-        "pinedock",
+        "-h",
+        &format!("variant:image-data:{image}"),
         "-h",
         "string:desktop-entry:pinedock",
     ]);
