@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Exercise the built Vue app with an isolated WebKitGTK view and synthetic IPC."""
+import json
 import sys
 from pathlib import Path
 
@@ -19,6 +20,12 @@ styles, = dist.glob("index-*.css")
 client = bundle.read_text().replace('"/assets/', '"./')
 passed = False
 
+# A webview test alone cannot detect a native minimum. A tiling compositor can
+# squeeze an oversized GTK surface into the tile without resizing the DOM.
+window_config = json.loads((scripts.parent / "desktop/tauri.conf.json").read_text())["app"]["windows"][0]
+if window_config.get("minWidth") or window_config.get("minHeight"):
+    sys.exit("Allow the window manager to set the PineDock tile size.")
+
 
 def changed(view, _prop):
     global passed
@@ -36,6 +43,11 @@ def timeout():
 
 
 for fixture_name, width, height in [
+    ("ui-connect.js", 212, 480),
+    ("ui-connect.js", 225, 921),
+    ("ui-connect.js", 375, 720),
+    ("ui-connect.js", 520, 360),
+    ("ui-connect.js", 750, 930),
     ("ui-connect.js", 800, 990),
     ("ui-connect.js", 800, 560),
     ("ui-connect.js", 1220, 820),
@@ -46,7 +58,8 @@ for fixture_name, width, height in [
     html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><style>{styles.read_text()}</style></head>
 <body><div id="app"></div>
-<script>{fixture}</script>
+<script>window.testViewport = [{width}, {height}];
+{fixture}</script>
 <script type="module">{client}</script>
 </body></html>"""
     window = Gtk.Window()

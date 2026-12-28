@@ -183,7 +183,7 @@ onBeforeUnmount(() => {
     <div class="onboarding-bar">
       <details class="about" ref="about" @keydown.esc.prevent="closeAbout">
         <summary :title="t('关于 PineDock')" :aria-label="t('关于 PineDock')">
-          <img :src="logo" alt="" />PineDock
+          <img :src="logo" alt="" /><span>PineDock</span>
         </summary>
         <div class="about-panel">
           <strong>PineDock {{ state.update.current }}</strong>
@@ -214,6 +214,7 @@ onBeforeUnmount(() => {
             <h1>{{ t('连接群晖 Drive') }}</h1>
             <ol>
               <li
+                :aria-label="line"
                 v-for="(line, i) in [t('验证服务器'), t('登录账号'), t('选择空间')]"
                 :key="i"
                 :aria-current="step === i ? 'step' : undefined"
@@ -320,8 +321,10 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div class="setup-ok">
-              <ShieldCheck />{{ t('已验证 TLS 证书')
-              }}<span v-if="build"> · Drive Server {{ build }}</span>
+              <ShieldCheck /><span
+                >{{ t('已验证 TLS 证书')
+                }}<template v-if="build"> · Drive Server {{ build }}</template></span
+              >
             </div>
             <form @submit.prevent="signIn" autocomplete="off">
               <label
@@ -494,7 +497,7 @@ summary::-webkit-details-marker {
   border: 1px solid var(--line);
   border-radius: 14px;
   box-shadow: var(--shadow);
-  min-width: 200px;
+  width: min(208px, calc(100vw - 24px));
 }
 .about-panel button {
   padding: 10px 0 0;
@@ -804,6 +807,8 @@ input[type='checkbox'] {
   margin: 14px 0 8px;
 }
 .account-copy strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
   font-size: 13px;
   font-weight: 400;
   display: block;
@@ -921,7 +926,7 @@ h2 {
   h1 {
     display: flex;
     align-items: center;
-    height: 126px;
+    height: 100px;
     width: 56%;
     padding-left: 34px;
     text-wrap: balance;
@@ -930,13 +935,14 @@ h2 {
     position: absolute;
     top: 0;
     right: 0;
-    height: 126px;
+    height: 100px;
     width: 58%;
     justify-content: flex-end;
   }
   .art img {
     height: 100%;
     width: auto;
+    flex: none;
     mask-image: linear-gradient(to right, transparent 0%, #000 45%);
   }
   ol {
@@ -944,7 +950,7 @@ h2 {
     margin: 0;
     justify-content: space-between;
     align-items: center;
-    padding: 20px 34px;
+    padding: 16px 34px;
     background: var(--base);
     border-bottom: 1px solid var(--line);
   }
@@ -973,7 +979,7 @@ h2 {
     color: var(--base);
   }
   .onboarding-content {
-    padding: 28px 34px 34px;
+    padding: 24px 34px 28px;
     min-height: 0;
   }
 }
@@ -1045,6 +1051,107 @@ h2 {
   }
   .onboarding-content .modes label {
     padding-inline: 8px;
+  }
+}
+@media (max-width: 480px) {
+  .art,
+  h1,
+  li span {
+    display: none;
+  }
+  .setup-card {
+    border-radius: 18px;
+  }
+  li:not(:last-child)::after {
+    margin: 0 8px 0 0;
+  }
+  .setup-wrap {
+    width: 100%;
+    padding-block: 14px 28px;
+  }
+  .onboarding-bar {
+    padding-top: 10px;
+    gap: 8px;
+  }
+  .appearance {
+    gap: 8px;
+  }
+  .onboarding-content {
+    padding: 20px 16px;
+    gap: 16px;
+  }
+  ol {
+    padding: 16px;
+  }
+  .two,
+  .advanced .two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .record {
+    flex-wrap: wrap;
+  }
+  .record strong,
+  .record span {
+    min-width: 0;
+    flex: 1 1 135px;
+  }
+  .space-option small,
+  .record small {
+    white-space: normal;
+  }
+  .onboarding-content .space-option {
+    gap: 8px;
+    padding: 11px;
+  }
+  .setup-actions .btn {
+    padding-inline: 10px;
+    white-space: normal;
+  }
+}
+@media (max-width: 370px) {
+  .setup-wrap,
+  .onboarding-bar {
+    padding-inline: 8px;
+  }
+  .onboarding-content {
+    padding-inline: 12px;
+  }
+  .setup-avatar {
+    display: none;
+  }
+  .setup-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .setup-actions .primary {
+    grid-row: 1;
+  }
+  .setup-actions .btn {
+    height: auto;
+  }
+  .modes {
+    width: 100%;
+  }
+  .onboarding-content .modes label {
+    flex: 1;
+  }
+}
+@media (max-width: 300px) {
+  .about summary span,
+  .space-option svg {
+    display: none;
+  }
+  .modes {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .setup-input {
+    gap: 4px;
+    padding-inline: 8px;
+  }
+  .setup-ok {
+    align-items: flex-start;
   }
 }
 </style>

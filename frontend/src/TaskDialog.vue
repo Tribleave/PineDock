@@ -194,4 +194,13 @@ details div,
 .tasks .issue summary {
   margin-top: 10px;
 }
+@media (max-width: 440px) {
+  .heading,
+  .location {
+    flex-wrap: wrap;
+  }
+  .summary small {
+    white-space: normal;
+  }
+}
 </style>

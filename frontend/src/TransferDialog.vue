@@ -407,4 +407,27 @@ bdi {
   white-space: normal;
   font-weight: 400;
 }
+@media (max-width: 440px), (max-height: 420px) {
+  .transfer {
+    display: block;
+    overflow: auto;
+  }
+  .transfer-title,
+  .pair > div,
+  .review-title {
+    flex-wrap: wrap;
+  }
+  .transfer-title small {
+    white-space: normal;
+  }
+  .transfer-body {
+    margin: 0;
+    padding: 0;
+    overflow: visible;
+  }
+  .changes:not(.issues) > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}
 </style>

@@ -5,10 +5,15 @@ const frame = () => new Promise((done) => requestAnimationFrame(() => requestAni
 function expect(value, label) {
   if (!value) throw Error(label);
 }
-const record = { host: 'studio.example.org', username: 'example', port: 6690, reference: 'local' };
+const record = {
+  host: '192-168-3-42.studio.direct.quickconnect.test',
+  username: 'example',
+  port: 6690,
+  reference: 'local',
+};
 const spaces = [
   { id: '1', name: 'Home', personal: true, selected: true, writable: true },
-  { id: '2', name: 'Studio', writable: true },
+  { id: '2', name: 'Shared studio and production documents', writable: true },
   { id: '3', name: 'Archive', writable: false },
 ];
 let chosen,
@@ -17,7 +22,20 @@ let chosen,
   language = 'zh-CN';
 window.__TAURI_INTERNALS__ = {
   async invoke(_cmd, { action, kw }) {
-    if (action === 'list') return { entries: [] };
+    if (action === 'list')
+      return {
+        entries: ['Design archive', 'A long project name that needs truncation.pdf', 'image.png'].map(
+          (name, i) => ({
+            name,
+            path: '/' + name,
+            id: String(i),
+            dir: i === 0,
+            rev: 'v' + i,
+            size: 100,
+            mtime: 1780000000,
+          }),
+        ),
+      };
     if (action === 'state')
       return {
         language,
@@ -30,9 +48,16 @@ window.__TAURI_INTERNALS__ = {
         last: { port: 6690 },
         update: { current: '1.2.3' },
         spaces: chosen ? spaces : [],
+        links: [
+          { name: 'Personal', path: '/', space: '1' },
+          { name: 'Design', path: '/', space: '2' },
+        ],
+        mountpoint: '/home/example/PineDock',
+        readOnly: true,
+        writable: false,
         space: '1',
         tasks: [],
-        stats: { used: 0, limit: 1 << 30 },
+        stats: { used: 0, pinned: 0, limit: 1 << 30 },
         activity: [],
         notifications: {},
         profile: record.host,
@@ -41,6 +66,7 @@ window.__TAURI_INTERNALS__ = {
       language = kw.language;
       return {};
     }
+    if (action === 'update_status') return { current: '1.2.3', checking: false };
     if (action === 'drive_profiles') return { profiles: [record] };
     if (action === 'connection_check') {
       expect(
@@ -62,13 +88,37 @@ window.__TAURI_INTERNALS__ = {
     throw Error('Unexpected command ' + action);
   },
 };
+function fits(selector) {
+  const node = $(selector);
+  expect(node && node.clientWidth > 0, selector + ' missing');
+  expect(
+    node.scrollWidth <= node.clientWidth + 1,
+    selector + ' width ' + node.scrollWidth + ' > ' + node.clientWidth,
+  );
+}
 function testGeometry() {
   const box = $('.onboarding');
   const form = $('.onboarding-content').getBoundingClientRect();
   const scene = $('.scene').getBoundingClientRect();
-  expect(box.scrollWidth <= innerWidth && box.scrollHeight <= innerHeight + 1, 'unexpected overflow');
-  expect(form.width >= 400, 'form squeezed');
-  expect(innerWidth <= 920 ? form.top >= scene.bottom - 1 : form.left >= scene.right - 1, 'wrong layout');
+  expect(innerWidth === testViewport[0] && innerHeight === testViewport[1], 'wrong viewport');
+  for (const selector of [
+    '.onboarding',
+    '.onboarding-bar',
+    '.setup-card',
+    '.onboarding-content',
+    'form',
+    '.setup-actions',
+  ])
+    fits(selector);
+  if (innerHeight >= 560 && innerWidth >= 600)
+    expect(box.scrollHeight <= innerHeight + 1, 'unexpected overflow');
+  expect(form.width >= Math.min(innerWidth - 46, 400), 'form squeezed');
+  const step = $('li i').getBoundingClientRect();
+  expect(step.width === 24 && step.height === step.width, 'step circle distorted');
+  expect(
+    innerWidth <= 920 ? form.top >= scene.bottom - 1 : form.left >= scene.right - 1,
+    'wrong layout',
+  );
   expect(getComputedStyle($('.onboarding-content h2')).fontSize === '22px', 'title scaled');
   expect($('.setup-actions .primary').getBoundingClientRect().height >= 42, 'action scaled');
 }
@@ -84,7 +134,10 @@ async function run() {
   expect($('.about').open && $('.about-panel').innerText.includes('1.2.3'), 'about');
   $('.theme-toggle').click();
   await frame();
-  expect($('.onboarding.night') && $('.theme-toggle').getAttribute('aria-pressed') === 'true', 'dark theme');
+  expect(
+    $('.onboarding.night') && $('.theme-toggle').getAttribute('aria-pressed') === 'true',
+    'dark theme',
+  );
   $('.theme-toggle').click();
   sel.value = 'en';
   sel.dispatchEvent(new Event('change'));
@@ -121,7 +174,45 @@ async function run() {
   $('.setup-actions .primary').click();
   await frame();
   expect(chosen?.readOnly === true && chosen?.ids.join(',') === '1,2', 'explicit read-only request');
-  document.title = 'OK onboarding ' + innerWidth + ' × ' + innerHeight;
+  for (let i = 0; i < 40 && !$('.entry'); i++) await frame();
+  for (const selector of ['.shell', '.desk', 'header', 'main', '.entry', '.toolbar', '.headline'])
+    fits(selector);
+  expect($('.entry .dots').getBoundingClientRect().right <= innerWidth, 'file menu off screen');
+  $('.entry .dots').click();
+  await frame();
+  fits('.popup');
+  expect($('.popup').getBoundingClientRect().right <= innerWidth, 'menu off screen');
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+  await frame();
+  $('.headline .btn').click();
+  await frame();
+  for (const selector of ['.mapping-dialog', '.link-table', '.mapping .actions']) fits(selector);
+  $('.dialog .close').click();
+  await frame();
+  if (innerWidth <= 760) {
+    const toggle = $('.toggle');
+    expect(!$('aside').clientWidth, 'sidebar took up space');
+    toggle.click();
+    await frame();
+    fits('aside');
+    expect($('.desk').inert && document.activeElement === $('.profile'), 'drawer focus');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await frame();
+    expect(
+      !$('aside').clientWidth && !$('.desk').inert && document.activeElement === toggle,
+      'drawer close',
+    );
+    toggle.click();
+    await frame();
+    $('.foot button').click();
+    await frame();
+    expect(!$('aside').clientWidth, 'drawer still open');
+    fits('.preferences-dialog');
+    $('.setting-tabs button:last-child').click();
+    await frame();
+    fits('.preferences-dialog');
+  }
+  document.title = 'OK onboarding and library ' + innerWidth + ' × ' + innerHeight;
 }
 run().catch((e) => {
   document.title = 'ERROR ' + e.message;

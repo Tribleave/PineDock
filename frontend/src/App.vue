@@ -26,6 +26,7 @@ import {
   LayoutGrid,
   LockKeyhole,
   Ellipsis,
+  Eye,
   X,
   Download,
   Folder,
@@ -98,6 +99,29 @@ const term = ref<HTMLInputElement>();
 const layout = ref(localStorage.getItem('layout') === 'grid' ? 'grid' : 'list');
 const night = ref(localStorage.getItem('night') === 'true');
 const collapsed = ref(false);
+const compactScreen = window.matchMedia('(max-width: 760px)');
+const compact = ref(compactScreen.matches);
+const drawer = ref(false);
+const toggle = ref<HTMLButtonElement>();
+const profile = ref<HTMLButtonElement>();
+function resize() {
+  compact.value = compactScreen.matches;
+  drawer.value = false;
+  menu.value = '';
+}
+function closeDrawer() {
+  if (!drawer.value) return;
+  drawer.value = false;
+  nextTick(() => toggle.value?.focus());
+}
+function toggleNavigation() {
+  if (!compact.value) collapsed.value = !collapsed.value;
+  else if (drawer.value) closeDrawer();
+  else {
+    drawer.value = true;
+    nextTick(() => profile.value?.focus());
+  }
+}
 watch(layout, (v) => localStorage.setItem('layout', v));
 watch(night, (v) => localStorage.setItem('night', String(v)));
 const onboarding = computed(
@@ -189,7 +213,10 @@ watch([query, path, tab], () => {
 });
 const status = (f: FileItem) =>
   f.stale ? t('旧版副本') : f.pinned ? t('已固定') : f.cached ? t('已缓存') : t('按需读取');
-const section = (s: Section) => navigate({ section: s, path: '/' });
+function section(s: Section) {
+  closeDrawer();
+  return navigate({ section: s, path: '/' });
+}
 const enter = (p: string) => navigate({ section: 'all', path: p });
 const togglePin = (f: FileItem) => fileAction(f.pinned ? 'unpin' : 'pin', f);
 function popup(e: MouseEvent, which: string, f?: FileItem) {
@@ -207,6 +234,7 @@ function keys(e: KeyboardEvent) {
   if (onboarding.value) return;
   if (e.key === 'Escape') {
     if (menu.value) menu.value = '';
+    else if (drawer.value) closeDrawer();
     else if (modal.value && !busy.value) dialog();
     else {
       error.value = '';
@@ -215,7 +243,7 @@ function keys(e: KeyboardEvent) {
     }
     return;
   }
-  if (modal.value) return;
+  if (modal.value || drawer.value) return;
   if (e.ctrlKey && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     term.value?.select();
@@ -231,6 +259,7 @@ function keys(e: KeyboardEvent) {
   }
 }
 watch(modal, async (m) => {
+  if (m) drawer.value = false;
   menu.value = '';
   await nextTick();
   if (m && m !== 'login') document.querySelector<HTMLElement>('.dialog .close')?.focus();
@@ -238,12 +267,21 @@ watch(modal, async (m) => {
 onMounted(() => {
   init();
   document.addEventListener('keydown', keys);
+  compactScreen.addEventListener('change', resize);
 });
-onBeforeUnmount(() => document.removeEventListener('keydown', keys));
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', keys);
+  compactScreen.removeEventListener('change', resize);
+});
 </script>
 
 <template>
-  <div class="app" :class="{ night, collapsed }" @click="menu = ''" @contextmenu.prevent>
+  <div
+    class="app"
+    :class="{ night, collapsed: collapsed && !compact, compact }"
+    @click="menu = ''"
+    @contextmenu.prevent
+  >
     <ConnectView
       v-if="onboarding && state"
       :state="state"
@@ -252,9 +290,18 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
       @close="dialog()"
     />
     <div class="shell" v-else-if="state" :inert="!!modal || !!busy">
-      <aside>
-        <div class="brand"><img :src="logo" alt="" /><b>PineDock</b></div>
-        <button class="profile" :title="t('切换空间')" @click.stop="popup($event, 'spaces')">
+      <div v-if="drawer" class="drawer-shade" @click="closeDrawer"></div>
+      <aside id="navigation" v-show="!compact || drawer">
+        <div class="brand">
+          <img :src="logo" alt="" /><b>PineDock</b>
+          <button v-if="compact" class="icon" @click="closeDrawer" :aria-label="t('关闭')"><X /></button>
+        </div>
+        <button
+          ref="profile"
+          class="profile"
+          :title="t('切换空间')"
+          @click.stop="popup($event, 'spaces')"
+        >
           <span class="server"><Server /><i :class="{ offline: !state.online }"></i></span>
           <span class="cut"
             ><b>{{ state.profile }}</b
@@ -326,9 +373,16 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
           </button>
         </div>
       </aside>
-      <section class="desk">
+      <section class="desk" :inert="drawer">
         <header>
-          <button class="icon toggle" @click="collapsed = !collapsed" :title="t('切换侧栏')">
+          <button
+            class="icon toggle"
+            ref="toggle"
+            aria-controls="navigation"
+            :aria-expanded="compact ? drawer : !collapsed"
+            @click="toggleNavigation"
+            :title="t('切换侧栏')"
+          >
             <PanelLeft />
           </button>
           <button
@@ -350,7 +404,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
           <div class="divider"></div>
           <div class="crumbs">
             <button class="crumb" :title="t('根目录')" @click="section('all')">
-              <Home />{{ currentSpace }}
+              <Home /><span class="cut">{{ currentSpace }}</span>
             </button>
             <template v-if="crumbs.length > 2"
               ><ChevronRight /><button @click.stop="popup($event, 'crumbs')"><Ellipsis /></button
@@ -382,7 +436,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
         </header>
         <main @scroll="menu = ''">
           <div class="headline">
-            <h1 class="cut">{{ title }}</h1>
+            <h1 class="cut" :title="title">{{ title }}</h1>
             <span v-if="!writable" class="readonly"><LockKeyhole />{{ t('只读') }}</span>
             <div class="spacer"></div>
             <button
@@ -646,14 +700,23 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
         <button
           v-for="s in state.spaces"
           :key="s.id"
-          @click="s.id !== state.space && switchTo('space', s.id)"
+          @click="
+            closeDrawer();
+            s.id !== state.space && switchTo('space', s.id);
+          "
         >
           <FolderTree /><span class="cut">{{ spaceTitle(s) }}</span
           ><Check v-if="s.id === state.space" />
         </button>
         <hr />
         <button @click="dialog('login')"><Plus />{{ t('连接 NAS') }}</button>
-        <button v-if="state.hasSaved && (state.online || state.demo)" @click="switchTo('offline')">
+        <button
+          v-if="state.hasSaved && (state.online || state.demo)"
+          @click="
+            closeDrawer();
+            switchTo('offline');
+          "
+        >
           <WifiOff />{{ t('浏览离线副本') }}
         </button>
         <button @click="dialog('mount')"><HardDrive />{{ t('管理挂载目录') }}</button>

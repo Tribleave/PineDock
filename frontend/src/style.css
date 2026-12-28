@@ -517,6 +517,8 @@ h2 span {
   width: 100%;
   height: 100%;
   z-index: -1;
+  object-fit: cover;
+  object-position: bottom;
 }
 .cover.c0,
 .cover.c0:hover:not(:disabled) {
@@ -822,8 +824,8 @@ h2 span {
 .popup {
   position: fixed;
   z-index: 3;
-  width: 218px;
-  max-height: 340px;
+  width: min(218px, calc(100vw - 20px));
+  max-height: min(340px, calc(100vh - 16px));
   overflow: auto;
   padding: 6px;
   animation: appear 0.12s ease-out;
@@ -1193,9 +1195,6 @@ button.toast:hover:not(:disabled) {
   .crumbs {
     font-size: 12px;
   }
-  .foldericon {
-    transform: scale(0.86);
-  }
 }
 @media (prefers-reduced-motion: reduce) {
   * {
@@ -1382,5 +1381,229 @@ button.toast:hover:not(:disabled) {
   }
   .quick {
     transition: none;
+  }
+}
+
+/* Keep navigation out of the content column when a compositor tiles the window. */
+.compact .shell {
+  grid-template-columns: minmax(0, 1fr);
+}
+.drawer-shade {
+  position: fixed;
+  inset: 0;
+  background: #0f13324a;
+  z-index: 1;
+}
+.compact aside {
+  position: fixed;
+  inset: 0 auto 0 0;
+  width: min(255px, calc(100vw - 18px));
+  z-index: 2;
+  box-shadow: var(--shadow);
+}
+.compact .brand {
+  height: 67px;
+  padding-left: 4px;
+  gap: 7px;
+}
+.compact .brand button {
+  margin-left: auto;
+}
+.compact .brand img {
+  width: 32px;
+  height: 32px;
+}
+.compact header {
+  height: auto;
+  min-height: 54px;
+  padding: 10px 12px;
+  row-gap: 8px;
+  flex-wrap: wrap;
+}
+.compact main {
+  padding: 16px;
+  min-width: 0;
+}
+.headline {
+  flex-wrap: wrap;
+}
+.compact .headline {
+  margin-bottom: 20px;
+  gap: 8px;
+}
+.compact .folders {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-bottom: 20px;
+}
+.compact .grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(160px, 100%), 1fr));
+}
+@media (max-width: 580px) {
+  .compact .folders {
+    grid-template-columns: repeat(auto-fill, minmax(min(166px, 100%), 1fr));
+    gap: 8px;
+  }
+  .compact .cover {
+    height: 54px;
+    align-items: center;
+    border-radius: 11px;
+  }
+  .compact .cover img {
+    opacity: 0.35;
+    mask-image: linear-gradient(90deg, transparent 30%, black);
+  }
+  .compact .cover.c0 {
+    background: #efeeff;
+  }
+  .compact .cover.c1 {
+    background: #fff1e6;
+  }
+  .compact .cover.c2 {
+    background: #e0f7f4;
+  }
+  .compact .cover b {
+    color: #202638;
+  }
+  .search {
+    order: 1;
+    flex: 1 0 100%;
+    margin: 0;
+  }
+  .divider {
+    display: none;
+  }
+  .toggle {
+    margin: 0;
+  }
+  .crumbs {
+    min-width: 0;
+  }
+  .headline h1 {
+    flex: 1 1 50%;
+  }
+  .headline .btn {
+    flex: 1 1 auto;
+  }
+  .headline .spacer,
+  .actions .spacer {
+    display: none;
+  }
+  .columns,
+  .list .quick,
+  .list time,
+  .list .size {
+    display: none;
+  }
+  .list .entry {
+    height: auto;
+    padding: 10px 0;
+    grid-template-columns: minmax(0, 1fr) 32px;
+    grid-template-areas: 'file more' 'status more';
+    gap: 2px 4px;
+  }
+  .list .entry:is(:hover, :focus-within) .name-cell {
+    padding-right: 0;
+  }
+  .list .name-cell {
+    grid-area: file;
+  }
+  .list .status {
+    grid-area: status;
+    max-width: 100%;
+    margin-left: 42px;
+    white-space: normal;
+    text-align: left;
+  }
+  .list .dots {
+    grid-area: more;
+  }
+  .actions,
+  .pref {
+    flex-wrap: wrap;
+  }
+  .dialog .btn,
+  main .btn {
+    padding-block: 8px;
+    height: auto;
+    min-height: 37px;
+    max-width: 100%;
+    white-space: normal;
+  }
+}
+@media (max-width: 440px) {
+  .compact main {
+    padding: 12px;
+  }
+  .compact .headline {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .headline .btn {
+    grid-column: 1/-1;
+  }
+  .dialog {
+    padding: 18px 14px;
+    overflow-wrap: anywhere;
+  }
+  .dialog .close {
+    top: 10px;
+    right: 8px;
+  }
+  .dialog #modal-title {
+    padding-right: 24px;
+  }
+  .dialog .actions > .btn {
+    flex: 1 1 114px;
+  }
+  .transfer-dialog :is(.tasks, .transfer) {
+    padding: 18px 14px 0;
+  }
+  .transfer-dialog :is(.tasks, .transfer) > .actions {
+    padding: 10px 14px 14px;
+    margin-inline: -14px;
+  }
+  .popup button {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .toast {
+    width: calc(100vw - 16px);
+    max-width: none;
+    padding: 10px;
+  }
+}
+@media (max-width: 340px) {
+  .toolbar h2 {
+    flex-basis: 100%;
+  }
+  .toolbar .spacer {
+    display: none;
+  }
+  .toolbar .layouts {
+    margin-left: auto;
+  }
+  .compact .headline {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+  }
+  .headline .btn {
+    width: 100%;
+  }
+  .compact .crumbs {
+    order: 1;
+    flex: 1 0 100%;
+  }
+  .compact header > .icon:last-child {
+    margin-left: auto;
+  }
+  .event {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .event span {
+    width: 100%;
+  }
+  .list .status {
+    margin-left: 0;
   }
 }

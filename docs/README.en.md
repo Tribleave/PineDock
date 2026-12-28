@@ -31,6 +31,8 @@ On first setup, `./pinedock-linux --gui --import-drive` looks for existing local
 3. Choose one or more spaces. Only folders for which the server grants sync and download access appear. Folders restricted to read-only access are marked. **Each login starts with read-only access selected**, even if your account can write.
 4. Open a folder or a file. Listing reads metadata. The first preview, pin, export or file read downloads the full file. Reopening the same cached version reuses the local copy. On restart, saved metadata and cached files remain available offline. Sign in again to refresh them.
 
+When a narrow tile leaves little room, sign-in switches to one column. In the library, use the top-left button to show the sidebar and press Esc to close it. The menu beside each filename provides preview, pin and save actions.
+
 ### Mount several folders
 
 Open **Mount locally**. Each mapping binds a space and a remote directory to a local name inside `~/PineDock`. Map a whole team to `Studio` and a personal subfolder to `Notes`, for example. One shared read-only mount serves all mappings and remains stable when you switch the space in the browser. Unmount before editing mappings or reconnecting. Removing a mapping keeps your cache and NAS files. File manager thumbnails and indexers can trigger downloads.

@@ -353,4 +353,37 @@ function checkNow() {
     margin-top: 14px;
   }
 }
+@media (max-width: 440px) {
+  .setting-tabs,
+  .notice-tools,
+  .release-info,
+  .channel-title {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .setting-tabs button {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: auto;
+    min-height: 34px;
+    white-space: normal;
+    padding: 5px 8px;
+  }
+  .notice-option i {
+    flex: none;
+  }
+  .notice-option span,
+  .release-info > div {
+    min-width: 0;
+  }
+  .preferences small,
+  .notice-tools button {
+    white-space: normal;
+  }
+}
+@media (max-width: 320px) {
+  .notice-option svg {
+    display: none;
+  }
+}
 </style>

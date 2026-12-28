@@ -18,7 +18,7 @@ async function select(e: Event) {
   <div class="language">
     <div class="language-control">
       <Languages aria-hidden="true" />
-      <select :aria-label="t('语言')" :value="language" @change="select">
+      <select :title="t('语言')" :aria-label="t('语言')" :value="language" @change="select">
         <option value="system">{{ t('跟随系统') }}</option>
         <option value="zh-CN">{{ t('简体中文') }}</option>
         <option value="en">English</option>
@@ -70,5 +70,40 @@ async function select(e: Event) {
 }
 small {
   color: var(--warn);
+}
+@media (max-width: 440px) {
+  .language-control {
+    width: 40px;
+    height: 40px;
+    overflow: hidden;
+    justify-content: center;
+    border-radius: 12px;
+    background: var(--base);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .language-control:hover {
+    background: var(--pressed);
+    color: var(--accent);
+  }
+  .language-control:focus-within {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .language-control svg {
+    position: static;
+  }
+  .language-control svg:last-child {
+    display: none;
+  }
+  .language-control select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    height: 100%;
+    padding: 0;
+    opacity: 0;
+  }
 }
 </style>
