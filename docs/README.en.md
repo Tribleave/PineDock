@@ -13,6 +13,8 @@ In 0.3, opening several files from a recent directory listing reuses the same me
 
 ## Upload and two-way sync in 0.4
 
+Version 0.4.1 remembers unresolved conflicts and uncertain folder uploads across restarts. Automatic scans can reuse local hashes for unchanged files on supported filesystems. Both directory trees are still enumerated. See [design decisions and measurements in Chinese](SYNC-DESIGN.md).
+
 In a writable Drive folder, select **上传文件** or press `u` to upload a new file. A name collision skips the upload. Choose **双向同步** or press `y` to pair the current remote folder with a local folder. Check both paths and the preview before approving. The preview may download files to verify equal content.
 
 New files and one-sided edits propagate in either direction. Conflicting edits and one-sided deletions are skipped. Folder sync skips dotfiles. Old content is retained in `.pinedock-history` under the local folder. This history has no size limit. Uploads are read back for verification. An uncertain receipt stops the task, so check the server before retrying.

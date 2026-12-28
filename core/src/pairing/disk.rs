@@ -107,6 +107,94 @@ fn child(dir: &File, name: &str, create: bool) -> Result<File> {
     directory(&path)
 }
 
+const REHASH_INTERVAL: Duration = Duration::from_secs(3600);
+
+#[derive(Eq, PartialEq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    mode: u32,
+    links: u64,
+}
+
+impl Stamp {
+    fn new(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+            mode: m.mode(),
+            links: m.nlink(),
+        }
+    }
+
+    fn stable(&self) -> bool {
+        // ctime cannot be restored by an editor preserving mtime. Reject
+        // whole-second ctimes and writes in the current coarse clock tick.
+        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        self.ctime.0 >= 0
+            && self.ctime.1 > 0
+            && now.saturating_sub(Duration::new(self.ctime.0 as u64, self.ctime.1 as u32))
+                >= Duration::from_millis(10)
+    }
+}
+
+fn trusted_fs(dir: &File) -> bool {
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: dir remains open, and fstatfs initializes the buffer on success.
+    let kind = unsafe {
+        if libc::fstatfs(dir.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+            return false;
+        }
+        stat.assume_init().f_type
+    };
+    matches!(
+        kind,
+        libc::EXT4_SUPER_MAGIC
+            | libc::BTRFS_SUPER_MAGIC
+            | libc::XFS_SUPER_MAGIC
+            | libc::TMPFS_MAGIC
+            | libc::F2FS_SUPER_MAGIC
+    )
+}
+
+struct Cached {
+    stamp: Stamp,
+    checked: Instant,
+    value: Local,
+}
+
+/// Owned by one active pair. An entry survives only contiguous scans, and
+/// hits never advance the deadline for the next full content check.
+#[derive(Default)]
+pub(super) struct ScanCache {
+    entries: BTreeMap<String, Cached>,
+    #[cfg(test)]
+    hashes: usize,
+}
+
+impl ScanCache {
+    #[cfg(test)]
+    pub(super) fn hash_count(&self) -> usize {
+        self.hashes
+    }
+
+    fn read(&mut self, path: &Path) -> Result<Local> {
+        #[cfg(test)]
+        {
+            self.hashes += 1;
+        }
+        digest(path, None)
+    }
+}
+
 pub(super) struct Tree {
     root: File,
     device: u64,
@@ -168,13 +256,28 @@ impl Tree {
         Ok((parent, dest))
     }
 
-    pub fn scan(&self, single: Option<&str>) -> Result<BTreeMap<String, Local>> {
+    pub fn directory_id(&self, rel: &str) -> Result<u64> {
+        let (_parent, path) = self.target(rel)?;
+        let m = local(directory(&path)?.metadata())?;
+        if m.dev() != self.device {
+            return Err(CHANGED.into());
+        }
+        Ok(m.ino())
+    }
+
+    pub fn scan(
+        &self,
+        single: Option<&str>,
+        cache: &mut ScanCache,
+    ) -> Result<BTreeMap<String, Local>> {
+        let mut previous = std::mem::take(&mut cache.entries);
         let mut found = BTreeMap::new();
         if let Some(name) = single {
             let (_parent, path) = self.target(name)?;
-            found.insert(name.into(), digest(&path, None)?);
+            found.insert(name.into(), cache.read(&path)?);
             return Ok(found);
         }
+        let reuse = trusted_fs(&self.root);
         let mut pending = vec![(String::new(), 0usize)];
         while let Some((prefix, depth)) = pending.pop() {
             let handle = if prefix.is_empty() {
@@ -204,7 +307,30 @@ impl Tree {
                     pending.push((rel.clone(), depth + 1));
                     Local::Directory(meta.ino())
                 } else if meta.is_file() {
-                    digest(&entry.path(), None)?
+                    let stamp = Stamp::new(&meta);
+                    if reuse && stamp.stable() {
+                        let record = if let Some(hit) = previous
+                            .remove(&rel)
+                            .filter(|r| r.stamp == stamp && r.checked.elapsed() < REHASH_INTERVAL)
+                        {
+                            hit
+                        } else {
+                            let value = cache.read(&entry.path())?;
+                            if Stamp::new(&local(entry.path().symlink_metadata())?) != stamp {
+                                return Err(CHANGED.into());
+                            }
+                            Cached {
+                                stamp,
+                                checked: Instant::now(),
+                                value,
+                            }
+                        };
+                        let value = record.value.clone();
+                        cache.entries.insert(rel.clone(), record);
+                        value
+                    } else {
+                        cache.read(&entry.path())?
+                    }
                 } else {
                     Local::Skip
                 };
@@ -302,5 +428,64 @@ impl Tree {
         }
         local(parent.sync_all())?;
         Ok(got)
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn warm_scan_expires_and_detects_preserved_mtime_and_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a");
+        fs::write(&file, "old").unwrap();
+        let tree = Tree::open(tmp.path()).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        let m = file.metadata().unwrap();
+        let reuse = trusted_fs(&tree.root) && Stamp::new(&m).stable();
+        let mut cache = ScanCache::default();
+        let first = tree.scan(None, &mut cache).unwrap();
+        assert_eq!(cache.hash_count(), 1);
+        assert_eq!(first, tree.scan(None, &mut cache).unwrap());
+        assert_eq!(cache.hash_count(), if reuse { 1 } else { 2 });
+        if reuse {
+            cache.entries.get_mut("a").unwrap().checked -= REHASH_INTERVAL;
+            assert_eq!(first, tree.scan(None, &mut cache).unwrap());
+            assert_eq!(cache.hash_count(), 2);
+        }
+        fs::write(&file, "new").unwrap();
+        File::open(&file)
+            .unwrap()
+            .set_modified(m.modified().unwrap())
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        let changed = tree.scan(None, &mut cache).unwrap();
+        assert_ne!(first, changed);
+        assert_eq!(cache.hash_count(), 3);
+        let other = tmp.path().join(".replacement");
+        fs::write(&other, "alt").unwrap();
+        fs::rename(other, &file).unwrap();
+        assert_ne!(changed, tree.scan(None, &mut cache).unwrap());
+        assert_eq!(cache.hash_count(), 4);
+        fs::remove_file(file).unwrap();
+        assert!(tree.scan(None, &mut cache).unwrap().is_empty());
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn directory_identity_refuses_links_and_tracks_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("dir");
+        fs::create_dir(&p).unwrap();
+        let tree = Tree::open(tmp.path()).unwrap();
+        let id = tree.directory_id("dir").unwrap();
+        fs::rename(&p, tmp.path().join("old")).unwrap();
+        symlink("old", &p).unwrap();
+        assert!(tree.directory_id("dir").is_err());
+        fs::remove_file(&p).unwrap();
+        fs::create_dir(&p).unwrap();
+        assert_ne!(tree.directory_id("dir").unwrap(), id);
     }
 }

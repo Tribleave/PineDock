@@ -443,3 +443,141 @@ fn history_redirection_cannot_replace_the_destination() {
         assert_eq!(l.peer.read("/x"), if upload { "old" } else { "new" });
     }
 }
+
+#[test]
+fn first_conflict_survives_missing_peer_and_restart_without_rereading_unchanged_content() {
+    let mut l = Lab::new();
+    l.write("report", "local");
+    l.peer.set("/report", "cloud");
+    l.start();
+    let reads = l.peer.reads.get();
+    assert_eq!(l.tick().unwrap()["conflicts"], 1);
+    assert_eq!(l.peer.reads.get(), reads);
+    l.peer.entries.borrow_mut().remove("/report");
+    assert_eq!(l.tick().unwrap()["conflicts"], 1);
+    l.controller = Coordinator::default();
+    let p = l.plan();
+    assert_eq!(p["conflicts"], 1);
+    assert_eq!(p["upload"], 0);
+    l.apply(&p, true).unwrap();
+    assert_eq!(l.peer.writes.get(), 0);
+    l.peer.set("/report", "local");
+    assert_eq!(l.tick().unwrap()["conflicts"], 0);
+    l.write("report", "edited");
+    assert_eq!(l.tick().unwrap()["uploaded"], 1);
+    assert_eq!(l.peer.read("/report"), "edited");
+}
+
+#[test]
+fn replaced_local_directory_blocks_every_child_even_when_paths_match() {
+    let mut l = Lab::new();
+    fs::create_dir(l.dir.join("docs")).unwrap();
+    l.write("docs/a", "original");
+    l.start();
+    fs::rename(l.dir.join("docs"), l.dir.with_file_name("moved")).unwrap();
+    fs::create_dir(l.dir.join("docs")).unwrap();
+    l.write("docs/a", "unrelated");
+    l.write("docs/private", "do not send");
+    let r = l.tick().unwrap();
+    assert_eq!(r["conflicts"], 1);
+    assert_eq!(r["uploaded"], 0);
+    assert_eq!(l.peer.read("/docs/a"), "original");
+    assert!(!l.peer.entries.borrow().contains_key("/docs/private"));
+    l.controller = Coordinator::default();
+    assert_eq!(l.plan()["upload"], 0);
+}
+
+#[test]
+fn replacing_a_conflicting_file_with_a_folder_does_not_publish_children() {
+    let mut l = Lab::new();
+    fs::create_dir(l.dir.join("docs")).unwrap();
+    l.write("docs/a", "private");
+    l.peer.set("/docs", "other");
+    l.start();
+    l.peer.entries.borrow_mut().remove("/docs");
+    l.peer.add("/docs", None);
+    assert_eq!(l.tick().unwrap()["conflicts"], 1);
+    assert_eq!(l.peer.writes.get(), 0);
+}
+
+#[test]
+fn remote_identity_change_blocks_later_edits_even_if_bytes_matched() {
+    let mut l = Lab::new();
+    l.write("x", "original");
+    l.start();
+    l.peer.entries.borrow_mut().remove("/x");
+    l.peer.set("/x", "original");
+    assert_eq!(l.tick().unwrap()["conflicts"], 1);
+    l.write("x", "unrelated");
+    assert_eq!(l.tick().unwrap()["conflicts"], 1);
+    assert_eq!(l.peer.read("/x"), "original");
+}
+
+#[test]
+fn lost_receipt_followed_by_disappearance_does_not_allow_another_create() {
+    let mut l = Lab::new();
+    l.start();
+    l.write("x", "original");
+    l.peer.lose_receipt.set(true);
+    assert!(l.tick().is_err());
+    l.peer.entries.borrow_mut().remove("/x");
+    l.controller = Coordinator::default();
+    let p = l.plan();
+    assert_eq!(p["conflicts"], 1);
+    l.apply(&p, true).unwrap();
+    assert_eq!(l.tick().unwrap()["uploaded"], 0);
+    assert_eq!(l.peer.writes.get(), 1);
+}
+
+#[test]
+fn losing_the_journal_does_not_make_automatic_sync_repeat_initial_pairing() {
+    let mut l = Lab::new();
+    l.start();
+    fs::rename(l.root.join("pairs.sqlite3"), l.root.join("old.db")).unwrap();
+    l.write("x", "do not send");
+    assert!(l.tick().is_err());
+    assert!(l.controller.state().is_null());
+    assert_eq!(l.peer.writes.get(), 0);
+}
+
+/// Run explicitly to measure warm scans on the developer's filesystem.
+/// The larger fixture stores 128 MiB on disk and another copy in the peer.
+#[test]
+#[ignore = "manual idle scan benchmark"]
+fn idle_scan_benchmark() {
+    for (files, size, ext) in [(2785, 12, "cpp"), (128, 1024 * 1024, "bin")] {
+        let mut l = Lab::new();
+        let mut body = if size == 12 {
+            b"int main(){}".to_vec()
+        } else {
+            vec![0x5a; size]
+        };
+        for index in 0..files {
+            if size > 12 {
+                body[0] = index as u8;
+            }
+            let name = format!("{index}.{ext}");
+            l.peer.add(&format!("/{name}"), Some(&body));
+            fs::write(l.dir.join(name), &body).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        l.start();
+        assert_eq!(l.peer.reads.get(), files);
+        for round in 1..=4 {
+            let before = l.controller.scan.hash_count();
+            let start = Instant::now();
+            let r = l.tick().unwrap();
+            let elapsed = start.elapsed();
+            let hashes = l.controller.scan.hash_count() - before;
+            assert_eq!(r["conflicts"], 0);
+            assert_eq!(r["downloaded"], 0);
+            assert_eq!(r["uploaded"], 0);
+            assert_eq!(l.peer.reads.get(), files);
+            assert_eq!(l.peer.writes.get(), 0);
+            println!(
+                "files={files} round={round} hashes={hashes} bytes={} elapsed={elapsed:?}",
+                hashes * size
+            );
+        }
+    }
+}

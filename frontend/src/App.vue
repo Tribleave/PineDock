@@ -692,7 +692,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keys));
                   <component :is="night ? Moon : Sun" />{{ night ? '深色' : '浅色' }}
                 </button>
               </div>
-              <p>PineDock 0.4.0 · Linux 开发预览版</p>
+              <p>PineDock 0.4.1 · Linux 开发预览版</p>
               <div class="actions">
                 <button type="button" class="btn" @click="dialog()">关闭</button
                 ><button class="btn primary">保存设置</button>

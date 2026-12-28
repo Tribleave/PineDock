@@ -17,7 +17,7 @@ while (($#)); do
         'pinedock-linux --doctor | --version'
       exit 0 ;;
     --doctor)
-      echo "PineDock 0.4.0 · $(uname -m) · $(getconf GNU_LIBC_VERSION || true)"
+      echo "PineDock 0.4.1 · $(uname -m) · $(getconf GNU_LIBC_VERSION || true)"
       for name in desktop tui; do
         if [[ -x "$bin/pinedock-$name" ]] && "$bin/pinedock-$name" --version >/dev/null; then
           echo "$name  组件就绪"
@@ -28,7 +28,7 @@ while (($#)); do
         echo '已找到 FUSE 设备、辅助程序与桥接库，权限以实际挂载为准。'
       else echo '未找到可用的 FUSE 设备、辅助程序或桥接库，仍可在客户端内浏览文件。'; fi
       exit 0 ;;
-    --version|-V) echo 'PineDock 0.4.0'; exit 0 ;;
+    --version|-V) echo 'PineDock 0.4.1'; exit 0 ;;
     *) args+=("$1");;
   esac
   shift
