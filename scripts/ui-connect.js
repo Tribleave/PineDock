@@ -189,12 +189,22 @@ async function run() {
   for (const selector of ['.mapping-dialog', '.link-table', '.mapping .actions']) fits(selector);
   $('.dialog .close').click();
   await frame();
+  // Wider fallback glyphs must not push the close or theme buttons out of the sidebar.
+  const sidebar = $('aside');
+  async function checkSidebar() {
+    for (const font of ['', '"DejaVu Sans", sans-serif']) {
+      sidebar.style.fontFamily = font;
+      await frame();
+      for (const selector of ['aside', '.brand', '.foot']) fits(selector);
+    }
+    sidebar.style.fontFamily = '';
+  }
   if (innerWidth <= 760) {
     const toggle = $('.toggle');
     expect(!$('aside').clientWidth, 'sidebar took up space');
     toggle.click();
     await frame();
-    fits('aside');
+    await checkSidebar();
     expect($('.desk').inert && document.activeElement === $('.profile'), 'drawer focus');
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     await frame();
@@ -211,7 +221,7 @@ async function run() {
     $('.setting-tabs button:last-child').click();
     await frame();
     fits('.preferences-dialog');
-  }
+  } else await checkSidebar();
   document.title = 'OK onboarding and library ' + innerWidth + ' × ' + innerHeight;
 }
 run().catch((e) => {

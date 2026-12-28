@@ -1147,6 +1147,20 @@ button.toast:hover:not(:disabled) {
   aside {
     padding: 0 11px;
   }
+  .brand {
+    padding-left: 4px;
+    gap: 7px;
+  }
+  .foot button:first-child {
+    min-width: 0;
+    flex-shrink: 1;
+    gap: 8px;
+    padding: 0 7px;
+    white-space: normal;
+  }
+  .foot button:last-child {
+    padding: 0 9px;
+  }
   header {
     padding: 0 14px;
   }
@@ -1403,8 +1417,6 @@ button.toast:hover:not(:disabled) {
 }
 .compact .brand {
   height: 67px;
-  padding-left: 4px;
-  gap: 7px;
 }
 .compact .brand button {
   margin-left: auto;
@@ -1605,5 +1617,17 @@ button.toast:hover:not(:disabled) {
   }
   .list .status {
     margin-left: 0;
+  }
+}
+@media (max-width: 260px) {
+  .compact .brand b {
+    display: none;
+  }
+  .compact nav button {
+    padding-inline: 8px;
+    gap: 8px;
+  }
+  .compact nav span {
+    min-width: 0;
   }
 }
