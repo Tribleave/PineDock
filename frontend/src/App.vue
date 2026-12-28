@@ -48,6 +48,7 @@ import {
   Database,
 } from '@lucide/vue';
 import logo from '../../assets/pinedock.svg';
+import { useColumns } from './columns';
 import { pageSize, useTree } from './tree';
 import TreeNotice from './TreeNotice.vue';
 import ConnectView from './ConnectView.vue';
@@ -198,6 +199,24 @@ function compare(a: FileItem, b: FileItem) {
     (asc.value ? 1 : -1) * (key === 'name' ? collator.value.compare(a.name, b.name) : a[key] - b[key])
   );
 }
+const {
+  header: columnHeader,
+  style: columnStyle,
+  sizes: columnSizes,
+  active: resizing,
+  start: startResize,
+  keydown: resizeKey,
+  reset: resetWidths,
+} = useColumns();
+const headers = computed(
+  () =>
+    [
+      { label: orders.value.name, key: 'name' },
+      { label: t('状态'), key: undefined },
+      { label: orders.value.size, key: 'size' },
+      { label: orders.value.mtime, key: 'mtime' },
+    ] as const,
+);
 const files = computed(() => grouped.value.get(category.value) ?? []);
 const folders = computed(() =>
   category.value === 'all' ? filtered.value.filter((row) => row.dir) : [],
@@ -205,8 +224,35 @@ const folders = computed(() =>
 const roots = computed(() => [...folders.value, ...files.value].sort(compare));
 const tree = useTree(() => roots.value.slice(0, page.value * pageSize), compare);
 const treeRows = tree.rows;
+drive.attachTree(tree.refreshExpanded);
+watch(entries, (rows, old) => tree.prune(old, rows), { flush: 'sync' });
+let checkTimer: number | undefined;
+let checking = false;
+let lastCheck = 0;
+async function checkFolders() {
+  if (
+    checking ||
+    document.hidden ||
+    !state.value?.online ||
+    state.value.demo ||
+    modal.value ||
+    busy.value ||
+    tab.value !== 'all' ||
+    Date.now() - lastCheck < 2500
+  )
+    return;
+  checking = true;
+  lastCheck = Date.now();
+  try {
+    await drive.refreshAfterSync();
+  } catch {
+    /* A temporary disconnect should not empty the visible tree. */
+  } finally {
+    checking = false;
+  }
+}
 watch(
-  [entries, layout, query, category, tab, path, () => state.value?.space, () => state.value?.profile],
+  [layout, query, category, tab, path, () => state.value?.space, () => state.value?.profile],
   tree.clear,
   { flush: 'sync' },
 );
@@ -251,6 +297,10 @@ watch([query, path, tab], () => {
 });
 const status = (f: FileItem) =>
   f.stale ? t('旧版副本') : f.pinned ? t('已固定') : f.cached ? t('已缓存') : t('按需读取');
+const statusHelp = (f: FileItem) =>
+  f.stale || (!state.value?.online && !f.cached)
+    ? status(f)
+    : status(f) + ' · ' + (f.pinned ? t('取消固定') : t('固定到本机'));
 function section(s: Section) {
   closeDrawer();
   return navigate({ section: s, path: '/' });
@@ -304,10 +354,16 @@ watch(modal, async (m) => {
 });
 onMounted(() => {
   init();
+  checkTimer = window.setInterval(checkFolders, 20000);
+  window.addEventListener('focus', checkFolders);
+  document.addEventListener('visibilitychange', checkFolders);
   document.addEventListener('keydown', keys);
   compactScreen.addEventListener('change', resize);
 });
 onBeforeUnmount(() => {
+  window.clearInterval(checkTimer);
+  window.removeEventListener('focus', checkFolders);
+  document.removeEventListener('visibilitychange', checkFolders);
   document.removeEventListener('keydown', keys);
   compactScreen.removeEventListener('change', resize);
 });
@@ -337,23 +393,25 @@ onBeforeUnmount(() => {
         <button
           ref="profile"
           class="profile"
-          :title="t('切换空间')"
+          :title="
+            t('切换空间') +
+            ' · ' +
+            (state.demo
+              ? t('本地示例')
+              : !state.online
+                ? t('离线浏览')
+                : writable
+                  ? state.background
+                    ? t('后台 · 读写')
+                    : t('在线 · 读写')
+                  : t('在线 · 只读'))
+          "
           @click.stop="popup($event, 'spaces')"
         >
           <span class="server"><Server /><i :class="{ offline: !state.online }"></i></span>
           <span class="cut"
             ><b>{{ state.profile }}</b
-            ><small>{{
-              state.demo
-                ? t('本地示例')
-                : state.online
-                  ? writable
-                    ? state.background
-                      ? t('后台 · 读写')
-                      : t('在线 · 读写')
-                    : t('在线 · 只读')
-                  : t('离线浏览')
-            }}</small></span
+            ><small>{{ currentSpace || state.profile }}</small></span
           >
           <ChevronsUpDown />
         </button>
@@ -475,7 +533,9 @@ onBeforeUnmount(() => {
         <main @scroll="menu = ''">
           <div class="headline">
             <h1 class="cut" :title="title">{{ title }}</h1>
-            <span v-if="!writable" class="readonly"><LockKeyhole />{{ t('只读') }}</span>
+            <span v-if="!writable" class="readonly" role="img" :title="t('只读')" :aria-label="t('只读')"
+              ><LockKeyhole
+            /></span>
             <div class="spacer"></div>
             <button
               class="btn"
@@ -531,7 +591,12 @@ onBeforeUnmount(() => {
             <div class="empty" v-if="!logs.length"><History />{{ t('没有匹配的活动') }}</div>
           </template>
           <template v-else>
-            <section v-if="filtered.length || category !== 'all'" class="file-section">
+            <section
+              v-if="filtered.length || category !== 'all'"
+              class="file-section"
+              :style="columnStyle"
+              :class="{ resizing: resizing >= 0 }"
+            >
               <div class="toolbar">
                 <h2>
                   <template v-if="folders.length"
@@ -584,17 +649,29 @@ onBeforeUnmount(() => {
                 <Search /><b>{{ t('没有匹配的文件 · {0}', t(categories[category])) }}</b>
                 <button class="btn" @click="category = 'all'">{{ t('显示全部类型') }}</button>
               </div>
-              <div class="row columns" v-if="layout === 'list' && roots.length">
-                <button @click="order('name')">
-                  {{ t('名称') }}<component v-if="sort === 'name'" :is="asc ? ArrowUp : ArrowDown" />
-                </button>
-                <span>{{ t('状态') }}</span><button @click="order('size')">
-                  {{ t('大小') }}<component v-if="sort === 'size'" :is="asc ? ArrowUp : ArrowDown" />
-                </button>
-                <button @click="order('mtime')">
-                  {{ t('修改时间')
-                  }}<component v-if="sort === 'mtime'" :is="asc ? ArrowUp : ArrowDown" /></button
-                ><span></span>
+              <div ref="columnHeader" class="row columns" v-if="layout === 'list' && roots.length">
+                <div class="col-label" v-for="(col, i) in headers" :key="i">
+                  <button v-if="col.key" @click="order(col.key)">
+                    {{ col.label }}<component v-if="sort === col.key" :is="asc ? ArrowUp : ArrowDown" />
+                  </button>
+                  <span v-else>{{ col.label }}</span>
+                  <span
+                    v-if="i < 3"
+                    role="separator"
+                    aria-orientation="vertical"
+                    tabindex="0"
+                    class="resize-handle"
+                    :class="{ dragging: resizing === i }"
+                    :aria-label="t('调整{0}列宽', col.label)"
+                    :aria-valuenow="columnSizes[i]"
+                    :aria-valuemax="columnHeader?.clientWidth"
+                    :title="t('拖动调整列宽，双击恢复默认')"
+                    @pointerdown.prevent="startResize($event, i)"
+                    @dblclick.prevent="resetWidths"
+                    @keydown="resizeKey($event, i)"
+                  ></span>
+                </div>
+                <span></span>
               </div>
               <div
                 class="files"
@@ -681,13 +758,8 @@ onBeforeUnmount(() => {
                     </div>
                     <button
                       :disabled="row.item.stale || (!state.online && !row.item.cached)"
-                      :title="
-                        row.item.stale
-                          ? t('已保留的旧版本')
-                          : row.item.pinned
-                            ? t('取消固定')
-                            : t('固定到本机')
-                      "
+                      :title="statusHelp(row.item)"
+                      :aria-label="row.item.name + ' · ' + statusHelp(row.item)"
                       class="status"
                       :class="{
                         pinned: row.item.pinned,
@@ -706,7 +778,7 @@ onBeforeUnmount(() => {
                                 ? CloudCheck
                                 : Cloud
                         "
-                      />{{ status(row.item) }}
+                      />
                     </button>
                     <span class="size">{{ bytes(row.item.size) }}</span><time
                       :title="stamp(row.item.mtime, true)"

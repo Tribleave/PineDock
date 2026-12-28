@@ -48,8 +48,9 @@ const stats = () => ({
 const copy = (x) => JSON.parse(JSON.stringify(x));
 let epoch = 0;
 let writable = false;
+let spaceId = '1';
 let tasks = [];
-let pollStatus = null;
+let pollStatus = null, pollFolders = null;
 const pair = { local: '/tmp/example', path: '/work' };
 const task = {
   id: 'work',
@@ -82,6 +83,7 @@ const status = () => ({
 const realTimer = window.setInterval.bind(window);
 const realClear = window.clearInterval.bind(window);
 window.setInterval = (fn, ms, ...args) => {
+  if (ms === 20000) { pollFolders = fn; return -200; }
   if (ms !== 4000) return realTimer(fn, ms, ...args);
   if (pollStatus) throw Error('Duplicate status interval');
   pollStatus = fn;
@@ -127,13 +129,17 @@ window.__TAURI_INTERNALS__ = {
         ...status(),
         online: true,
         last: { port: 6690 },
-        space: '1',
+        space: spaceId,
         profile: 'Test',
-        spaces: [{ id: '1', name: 'Bench' }],
+        spaces: [{ id: '1', name: 'Bench' },{ id:'2',name:'Team' }],
         activity: [],
         stats: stats(),
         evictionEpoch: epoch,
       };
+    if(action === 'space') {
+      spaceId = kw.id;
+      return {};
+    }
     if (action === 'list') {
       if (writable && kw.path === '/') {
         return {
@@ -273,6 +279,24 @@ async function exercise() {
   if ($('.headline').innerText.includes('上传文件'))
     throw Error('Writes offered without permission');
   expectCalls('start', ['list', 'state']);
+  const statusIcon = $('.entry .status');
+  if (statusIcon.textContent.trim() || !statusIcon.querySelector('svg') ||
+      !statusIcon.title.includes('按需读取') || !statusIcon.getAttribute('aria-label'))
+    throw Error('File status must be an accessible icon');
+  const grip = $('.resize-handle');
+  const nameWidth = () => $('.col-label').getBoundingClientRect().width;
+  const beforeWidth = nameWidth();
+  grip.dispatchEvent(new PointerEvent('pointerdown', { pointerId:9, clientX:450 }));
+  for (const type of ['pointermove','pointerup'])
+    window.dispatchEvent(new PointerEvent(type,{pointerId:9, clientX:394}));
+  await until(() => nameWidth() < beforeWidth-50,'column drag');
+  if (!localStorage.getItem('list-column-widths') ||
+       Math.abs(nameWidth()-$('.entry .name-cell').getBoundingClientRect().width)>1)
+    throw Error('Misaligned or unsaved columns');
+  grip.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight'}));
+  await until(() => nameWidth() > beforeWidth-50,'keyboard column resize');
+  grip.dispatchEvent(new MouseEvent('dblclick'));
+  await until(() => Math.abs(nameWidth()-beforeWidth)<1,'column reset');
   $('[data-filter="images"]').click();
   await until(
     () => count() === 1 && $('.filename').innerText.includes('高山.JPG'),
@@ -450,6 +474,15 @@ async function transfers() {
   rootToggle.click();
   await until(() => count() === 100 && $('.tree-note button'), 'expand one level');
   expectCalls('treeExpand', ['list']);
+  const oldName = data[0].name;
+  data[0].name='newarrival.cpp';
+  data[0].path='/work/'+data[0].name;
+  await pollFolders();
+  await until(()=>$('.entry .filename')?.innerText.includes('newarrival.cpp'),'refresh nested folder');
+  if (rootToggle.getAttribute('aria-expanded')!=='true') throw Error('refresh closed the folder');
+  expectCalls('automaticFolders',['list','list']);
+  data[0].name=oldName;
+  data[0].path='/'+oldName;
   $('.tree-note button').click();
   await until(() => count() === 200, 'page expanded folder');
   rootToggle.click();
@@ -458,6 +491,16 @@ async function transfers() {
   $('.folder-enter').click();
   await until(() => !$('.folder-row') && count() === 100, 'open folder');
   expectCalls('folder', ['list', 'state']);
+  // Replacing a long navigation history previously left the synchronous
+  // directory-tree observer reading an out-of-bounds entry.
+  $('.profile').click();
+  await until(() => button('.popup','Team'), 'space menu');
+  button('.popup','Team').click();
+  await until(() => spaceId==='2' && $('.folder-enter') && !$('.toast.error'), 'switch from subfolder');
+  expectCalls('switchFromSubfolder',['space','list','state']);
+  $('.folder-enter').click();
+  await until(() => count() === 100, 'enter second space');
+  expectCalls('reenter',['list','state']);
   button('.headline', '上传文件').click();
   await ready(() => button('.transfer', '确认上传'), 'upload confirmation');
   expectCalls('uploadPlan', ['upload_plan']);

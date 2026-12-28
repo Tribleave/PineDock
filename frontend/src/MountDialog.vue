@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { t, locale } from './i18n';
+import LocalFolder from './LocalFolder.vue';
+import { t } from './i18n';
 import { ref, computed } from 'vue';
 import { HardDrive, Trash2, Plus } from '@lucide/vue';
 import { type State, type Link, spaceTitle } from './drive';
@@ -22,8 +23,21 @@ function add() {
   <div class="mapping">
     <div class="medal"><HardDrive /></div>
     <h2 id="modal-title">{{ state.mounted ? t('已挂载到本机') : t('挂载到本机') }}</h2>
-    <code>{{ state.mountpoint }}</code>
-    <template v-if="!state.demo">
+    <div class="mounted-folders" v-if="state.mounted">
+      <div class="mounted-location">
+        <b>{{ t('本地位置') }}</b>
+        <LocalFolder :path="state.mountpoint" />
+      </div>
+      <div class="mounted-location" v-for="link in links" :key="link.name">
+        <b
+          >{{ state.spaces.filter((s) => s.id === link.space).map(spaceTitle)[0]
+          }}{{ link.path === '/' ? '' : ' · ' + link.path }}</b
+        >
+        <LocalFolder :path="state.mountpoint + '/' + link.name" :name="link.name" />
+      </div>
+    </div>
+    <code v-else>{{ state.mountpoint }}</code>
+    <template v-if="!state.demo && !state.mounted">
       <div class="link-table" v-if="links.length">
         <div class="map-row">
           <b>{{ t('空间') }}</b><b>{{ t('远端目录') }}</b
@@ -83,6 +97,19 @@ function add() {
   </div>
 </template>
 <style scoped>
+.mounted-folders {
+  margin: 12px 0 18px;
+}
+.mounted-location {
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.mounted-location b {
+  font-size: 13px;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
 .link-table {
   max-height: 255px;
   overflow: auto;

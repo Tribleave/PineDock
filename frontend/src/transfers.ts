@@ -118,7 +118,7 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
 
   function choose(kind: Kind) {
     if (!writable.value || place.value.section !== 'all' || busy.value) return;
-    return run(kind === 'sync' ? t('正在对比本机与远端目录') : t('正在检查文件和目标目录'), async () => {
+    return run(kind === 'sync' ? t('选择本地文件夹') : t('选择上传文件'), async () => {
       const plan = await command<Plan | { cancelled: true }>(kind + '_plan', { path: place.value.path });
       if ('cancelled' in plan) return;
       panel.value = { kind, local: plan.local, path: plan.path, plan };

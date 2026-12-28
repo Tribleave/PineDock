@@ -4,6 +4,8 @@
 
 PineDock is an independent Synology Drive client for Linux. Browse your personal files and team folders together, mount them on demand, or keep selected folders in sync. The Tauri desktop app and Ratatui terminal share one Rust engine, local cache and settings. Both interfaces support English and Simplified Chinese.
 
+Click a folder to expand it in place. Use the arrow keys to move through the tree. Drag a header divider to resize the columns or double-click to reset. Hover over a status icon for details. The online library checks the current folder and up to three expanded branches in rotation every 20 seconds and when the window regains focus. Press Ctrl R for an immediate refresh of all expanded folders. Select **Mounted** to open each local folder in a file manager or terminal.
+
 ![Choose personal and team folders after signing in to a synthetic server](spaces.png)
 
 ## Start here
@@ -59,7 +61,7 @@ To enable writes, explicitly select **Read/write** under **Access** during sign-
 
 Two-way sync materializes files locally. Keep its folders outside other sync clients, the cache and the mount. Tasks may span multiple spaces and have independent watchers, progress and error states. Local roots must be disjoint. Within a space, remote roots must also be disjoint. The scheduler takes turns among due jobs. A long transfer can delay the next job. Switching browser spaces leaves approved jobs running. Reconnecting or choosing offline mode stops them.
 
-Automatic sync propagates new items and one-sided edits after approval. Moves and recycling still require separate review. Hidden entries such as `.git` and `.env` are skipped. Keep independent backups. Real-device testing has covered a single read-only file. Multi-space access, writes, conflict handling and experimental delta transfer have been tested with synthetic servers. Server-side revision checks and delta compatibility can vary by Drive Server version.
+Automatic sync propagates new items and one-sided edits after approval. Moves and recycling still require separate review. Hidden entries such as `.git` and `.env` are skipped. Keep independent backups. Real-device testing covers reading one file on demand and mounting personal and team folders read-only. Writes, conflict handling and experimental delta transfer have been tested with synthetic servers. Server-side revision checks and delta compatibility can vary by Drive Server version.
 
 ## Terminal shortcuts
 

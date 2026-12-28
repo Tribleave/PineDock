@@ -46,6 +46,33 @@ export function useTree(
       branch.pending = false;
     }
   }
+  function prune(previous: FileItem[], current: FileItem[]) {
+    if (!branches.size) return;
+    const paths = new Set(current.filter((f) => f.dir).map((f) => f.path));
+    for (const row of previous)
+      if (row.dir && branches.has(row.path) && !paths.has(row.path)) collapse(row.path);
+  }
+  let cursor = 0;
+  async function refreshExpanded(valid: () => boolean, all = false) {
+    // Bound the work of a tick even when the user has many directories open.
+    const open = [...branches].filter(([, branch]) => !branch.pending);
+    const n = open.length;
+    for (let j = 0; j < Math.min(n, all ? n : 3); j++) {
+      if (!valid()) return;
+      const [path, branch] = open[(cursor + j) % n];
+      if (branches.get(path) !== branch) continue;
+      try {
+        const next = (await command<{ entries: FileItem[] }>('list', { path, refresh: true })).entries;
+        if (!valid() || branches.get(path) !== branch) continue;
+        prune(branch.children, next);
+        if (!sameListing(branch.children, next)) branch.children = next;
+        branch.error = '';
+      } catch {
+        // Keep the last known children if the network goes away.
+      }
+    }
+    cursor = n ? (cursor + 3) % n : 0;
+  }
   function toggle(path: string) {
     if (branches.has(path)) collapse(path);
     else void expand(path);
@@ -75,5 +102,24 @@ export function useTree(
     visit(roots(), 0);
     return result;
   });
-  return { rows, expand, collapse, toggle, clear };
+  return { rows, expand, collapse, toggle, clear, prune, refreshExpanded };
+}
+
+export function sameListing(a: FileItem[], b: FileItem[]) {
+  return (
+    a.length === b.length &&
+    a.every((item, i) => {
+      const n = b[i];
+      return (
+        item.path === n.path &&
+        item.rev === n.rev &&
+        item.dir === n.dir &&
+        item.mtime === n.mtime &&
+        item.size === n.size &&
+        item.pinned === n.pinned &&
+        item.cached === n.cached &&
+        item.stale === n.stale
+      );
+    })
+  );
 }

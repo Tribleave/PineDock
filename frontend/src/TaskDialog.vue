@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LocalFolder from './LocalFolder.vue';
 import { t, locale } from './i18n';
 import {
   ArrowLeftRight,
@@ -55,7 +56,7 @@ const emit = defineEmits<{ stop: [id?: string]; review: [id: string]; close: [] 
           <Cloud :aria-label="t('远端')" /><bdi>{{ task.spaceName || space }} · {{ task.path }}</bdi>
         </div>
         <div class="location">
-          <HardDrive :aria-label="t('本机')" /><bdi>{{ task.local }}</bdi>
+          <HardDrive :aria-label="t('本机')" /><LocalFolder :path="task.local" :task="task.id" />
         </div>
         <div
           class="summary"

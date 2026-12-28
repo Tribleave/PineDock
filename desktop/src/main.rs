@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The desktop owns all local path selectors and sends commands to one worker.
 //! The renderer can request a plan but cannot supply a local source or destination.
+mod locations;
 use pinedock_core::i18n::tr;
 use pinedock_core::service;
 use serde_json::{Value, json};
@@ -126,10 +127,10 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             kw = transfer_args(&action, &kw, None)?;
             &action
         }
-        "language" | "channels" | "general_settings" | "links_save" | "drive_profiles"
-        | "connection_check" | "authorize" | "choose_spaces" | "cancel_login" | "state"
-        | "space" | "demo" | "offline" | "list" | "cached" | "pin" | "unpin" | "evict"
-        | "preview" | "limit" | "release" | "mount" | "unmount" => &action,
+        "open_location" | "language" | "channels" | "general_settings" | "links_save"
+        | "drive_profiles" | "connection_check" | "authorize" | "choose_spaces"
+        | "cancel_login" | "state" | "space" | "demo" | "offline" | "list" | "cached" | "pin"
+        | "unpin" | "evict" | "preview" | "limit" | "release" | "mount" | "unmount" => &action,
         _ => return Err(tr("不支持的操作").into()),
     };
     let (tx, rx) = oneshot::channel();
@@ -189,7 +190,12 @@ fn run() -> Result<(), String> {
             if action == "quit" {
                 break;
             }
-            let mut result = app.call(&action, kw);
+            let mut result = if action == "open_location" {
+                app.call("state", json!({}))
+                    .and_then(|state| locations::open(&state, &kw))
+            } else {
+                app.call(&action, kw)
+            };
             // Only a fresh setup launched with the explicit desktop flag may
             // request discovery. Keep this one-shot UI hint out of the daemon.
             if action == "state"

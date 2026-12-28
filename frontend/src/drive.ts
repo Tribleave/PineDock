@@ -1,4 +1,5 @@
 import { t } from './i18n';
+import { sameListing } from './tree';
 import { configure } from './i18n';
 import { invoke } from '@tauri-apps/api/core';
 import { computed, ref } from 'vue';
@@ -189,12 +190,22 @@ export function useDrive() {
     await update();
   }
   // A background response must never replace a newer selection, login or file action.
-  async function refreshAfterSync() {
+  let refreshId = 0;
+  let expanded: ((valid: () => boolean, all?: boolean) => Promise<void>) | undefined;
+  function attachTree(callback: NonNullable<typeof expanded>) {
+    expanded = callback;
+  }
+  async function refreshAfterSync(all = false) {
+    const id = ++refreshId;
     const current = generation;
     const { section, path } = place.value;
     if (section === 'all') {
       const result = await command<{ entries: FileItem[] }>('list', { path, refresh: true });
-      if (generation === current) entries.value = result.entries;
+      const valid = () =>
+        generation === current && refreshId === id && place.value.path === path && !modal.value;
+      if (!valid()) return;
+      if (!sameListing(entries.value, result.entries)) entries.value = result.entries;
+      await expanded?.(valid, all);
     } else if (section === 'activity') {
       const result = await command<State>('state');
       if (generation === current && state.value) state.value.activity = result.activity;
@@ -207,8 +218,9 @@ export function useDrive() {
   }
   async function initial() {
     entries.value = [];
-    history.value = [start];
+    // Synchronous tree watchers read the current place during both mutations.
     index.value = 0;
+    history.value = [start];
     resetView();
     try {
       await load();
@@ -231,7 +243,10 @@ export function useDrive() {
   }
   function refresh() {
     return run(t('正在刷新'), async () => {
-      await load(place.value, true);
+      if (place.value.section === 'all') {
+        await refreshAfterSync(true);
+        await update();
+      } else await load(place.value, true);
       notify(t('已刷新'));
     });
   }
@@ -426,5 +441,6 @@ export function useDrive() {
     load,
     update,
     refreshAfterSync,
+    attachTree,
   };
 }

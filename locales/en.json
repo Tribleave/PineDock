@@ -740,5 +740,16 @@
   "离线期间只能读取已经缓存的文件。": "Only cached files are available offline.",
   "进入文件夹": "Open folder",
   "重试": "Retry",
-  "显示更多": "Show more"
+  "显示更多": "Show more",
+  "调整{0}列宽": "Resize the {0} column",
+  "拖动调整列宽，双击恢复默认": "Drag to resize columns. Double-click to reset.",
+  "选择本地文件夹": "Select a local folder",
+  "选择上传文件": "Choose a file to upload",
+  "在文件管理器中打开": "Show in file manager",
+  "在终端中打开": "Open in terminal",
+  "本地目录不可用。": "Local folder unavailable.",
+  "无法打开文件管理器。": "Could not open the file manager.",
+  "未找到可用的终端。": "No supported terminal found.",
+  "正在打开本地目录": "Opening local folder",
+  "本地位置": "Local folders"
 }
