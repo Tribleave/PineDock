@@ -1,6 +1,6 @@
 # PineDock
 
-[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.9.2/PineDock-0.9.2-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
+[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.9.2/PineDock-0.9.2-linux-x86_64.tar.gz) · [Roadmap](../ROADMAP.md) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
 
 PineDock is an independent Synology Drive client for Linux. Browse your personal files and team folders together, mount them on demand, or keep selected folders in sync. The Tauri desktop app and Ratatui terminal share one Rust engine, local cache and settings. Both interfaces support English and Simplified Chinese.
 
@@ -24,7 +24,13 @@ cd PineDock-0.9.2-linux-x86_64
 
 Use `./pinedock-linux --tui` on a headless machine. The launcher selects the terminal automatically if a graphical session is unavailable. Both executables target x86_64 Linux with glibc 2.34 or newer. The desktop needs GTK 3 and WebKitGTK 4.1. File manager mounts additionally require libfuse3 3.12+, `fusermount3` and access to `/dev/fuse`. A working desktop, FUSE and Node.js are all optional for terminal use.
 
-To add a desktop entry and `~/.local/bin/pinedock`, run `./packaging/install.sh` as your regular user. Before upgrading, unmount the library, exit the client and stop any running PineDock service. Run `~/.local/lib/pinedock/packaging/uninstall.sh` and then install the new release. The uninstaller preserves preferences, cached data, downloads and files you modified.
+To add a desktop entry and `~/.local/bin/pinedock`, run `./packaging/install.sh` as your regular user. To uninstall, unmount your folders, exit the client, stop the service and run `~/.local/lib/pinedock/packaging/uninstall.sh`. The uninstaller preserves preferences, cached data, downloads and files you modified.
+
+### In-place upgrades in the 0.10 development build
+
+Run `./packaging/install.sh --upgrade` from the new build as the same user. This requires Python 3 and, for mounted folders, `fuser` from psmisc. Close open files and finish sync jobs first. The installer checks the current installation, keeps the previous files and a preferences backup, and restarts the service if it was running. Mounts briefly disconnect. When upgrading from 0.9.2, sign in once more.
+
+Select [**Stay signed in**](stay-signed-in.en.png) to let PineDock store its session in your Linux Secret Service keyring via `/usr/bin/secret-tool`. Passwords and verification codes are never saved. Toggle this in Preferences or press `Shift+K` in the terminal. Restarting restores eligible on-demand mounts. Expired sessions require a fresh sign-in. Full sync jobs require separate approval.
 
 ### Connect to your NAS
 
@@ -112,7 +118,7 @@ Run `make tui fuse check-mount` on a Linux host with user FUSE access. For KDE, 
 
 The desktop starts or reuses a per-user background service. Close the window to leave your session, mounts and approved jobs running. In the tray menu or under **Local folders** in the sidebar, select a mounted folder to open its local path in your default file manager. Select **Open PineDock** to return to the app. If your desktop has no tray, reopen PineDock from the application launcher.
 
-Select **Quit PineDock** in the tray, space menu or sign-in menu to unmount folders and stop the service. Close any open editors first. You can also run `./pinedock-linux --gui --quit`. Restarting the service requires a new sign-in and approval. For terminal-only use, start `./pinedock-linux --daemon` separately if jobs should outlive the TUI. Use `--status` to inspect the service and `--stop-daemon` to stop it.
+Select **Quit PineDock** in the tray, space menu or sign-in menu to unmount folders and stop the service. Close any open editors first. You can also run `./pinedock-linux --gui --quit`. In 0.9.2, restarting the service requires a new sign-in and approval. For terminal-only use, start `./pinedock-linux --daemon` separately if jobs should outlive the TUI. Use `--status` to inspect the service and `--stop-daemon` to stop it.
 
 Sync attention alerts are enabled by default. Transfer summaries and daily GitHub release checks are opt-in. PineDock uses the current desktop's freedesktop notification service and avoids including file names, server addresses or account names. It never installs updates automatically.
 
@@ -120,6 +126,6 @@ Sync attention alerts are enabled by default. Transfer summaries and daily GitHu
 
 Use Rust 1.89+, a C toolchain and GNU Make. The desktop build also requires Node.js 22.13+, npm, GTK 3 and WebKitGTK 4.1 development libraries. See the [distribution package lists](LINUX.md). Build individual components with `make tui`, `make desktop` or `make fuse`, or run `make all`. The explicit `--demo` flag opens a local fixture for development.
 
-`make test` runs Rust tests. With the terminal built, `make check-connect` exercises new accounts and multiple spaces through a local TLS peer and pseudo-terminal. `make check-sync` checks sync and patch interoperability with `rdiff`. `make check-notifications` uses a private D-Bus session. `make check-mount` needs kernel FUSE support. `make check-background` uses a private tray host, Xvfb and two kernel mounts to test closing, reopening and quitting. None of these tests require NAS credentials.
+`make test` runs Rust tests. With both clients and FUSE built, `make check-resume` exercises a private keyring, restores mounts and tests rollback on a failed upgrade. With the terminal built, `make check-connect` exercises new accounts and multiple spaces through a local TLS peer and pseudo-terminal. `make check-sync` checks sync and patch interoperability with `rdiff`. `make check-notifications` uses a private D-Bus session. `make check-mount` needs kernel FUSE support. `make check-background` uses a private tray host, Xvfb and two kernel mounts to test closing, reopening and quitting. None of these tests require NAS credentials.
 
 PineDock is MIT-licensed and builds on [Drive Native](https://github.com/Austrust/drive-native) and [sproto](https://github.com/m1guelpf/sproto). See [third-party notices](../NOTICE.md) and [private security reporting](../SECURITY.md). This community project uses AI-assisted development and is unaffiliated with Synology.

@@ -68,7 +68,7 @@ nohup ./pinedock-linux --daemon </dev/null >/dev/null 2>&1 &
 ./pinedock-linux --stop-daemon
 ```
 
-如果已经通过 `make install` 安装到用户默认目录，也可选用 [systemd 用户单元](../packaging/pinedock.service)。以下命令在用户登录时启动本地服务。只有在界面里重新登录 NAS 并确认后才开始同步。
+如果已经通过 `make install` 安装到用户默认目录，也可选用 [systemd 用户单元](../packaging/pinedock.service)。以下命令在用户登录时启动本地服务。0.10 开发版可用系统密钥环恢复登录和原有按需挂载。全量任务仍需手动启动。
 
 ```sh
 install -Dm644 packaging/pinedock.service ~/.config/systemd/user/pinedock.service
@@ -76,7 +76,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now pinedock.service
 ```
 
-升级或卸载前先用 `systemctl --user disable --now pinedock.service` 停止该单元。服务持有登录会话和已确认的任务，退出界面本身不会注销。停止服务或重启后不保存密码和自动执行许可。重新配对相同目录时可继续使用先前的基准、冲突记录和事件检查点。
+卸载前先用 `systemctl --user disable --now pinedock.service` 停止该单元。服务持有登录会话和已确认的任务，退出界面本身不会注销。[原地升级](LINUX.md#原地升级)会尝试重新启动原来的用户服务。密码和全量任务的自动执行许可不会保存。重新配对相同目录时可继续使用先前的基准、冲突记录和事件检查点。
 
 ## 如何判断变更
 

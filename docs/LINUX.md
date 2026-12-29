@@ -52,7 +52,7 @@ PineDock 通过用户会话 D-Bus 的 [freedesktop 通知接口](https://specifi
 
 桌面启动时自动运行用户后台。关窗后，支持 StatusNotifierItem 的面板会继续显示松树图标。在 Caelestia 的侧栏将指针停在图标上即可选目录。其他桌面的菜单手势取决于面板。点目录时使用 `xdg-open`，未安装该命令时尝试 `gio open`。文件管理器使用系统对 `inode/directory` 的默认关联，可用 `xdg-mime query default inode/directory` 检查。
 
-没有托盘也能从应用菜单再次打开客户端。登录页点 PineDock 标志，文件库点当前空间，均可选择「退出 PineDock」。升级前先保存并关闭正在编辑的文件，选择退出，确认挂载已释放。桌面端与同一目录的终端程序共同提供后台，请保留完整安装。
+没有托盘也能从应用菜单再次打开客户端。登录页点 PineDock 标志，文件库点当前空间，均可选择「退出 PineDock」。升级前先保存并关闭正在编辑的文件。桌面端与同一目录的终端程序共同提供后台，请保留完整安装。
 
 ### 独立验证
 
@@ -103,6 +103,24 @@ make test
 完整发行包或 `make all` 构建成功后，运行 `./packaging/install.sh`。安装脚本需要 Bash、GNU coreutils 和 findutils，无需 sudo。程序位于 `~/.local/lib/pinedock`，入口位于 `~/.local/bin/pinedock`，桌面菜单和图标遵循 `XDG_DATA_HOME`。已有同名条目时安装会停止。无需修改系统的 Python 或 Node.js 环境。
 
 先退出程序并卸载挂载点，然后用同一个 HOME 和 XDG_DATA_HOME 运行 `~/.local/lib/pinedock/packaging/uninstall.sh`。卸载只尝试删除由安装脚本登记且内容未变的文件，本地缓存、配置、导出副本和另外添加的文件均保留。开发者可运行 `scripts/smoke-install.sh` 在临时目录测试这个过程。
+
+### 原地升级
+
+从 0.10 开发版开始，在新包所在目录执行以下命令。使用原来的 Linux 账号、HOME 和 XDG_DATA_HOME。安装脚本需要 Python 3.9+。有挂载时还需要 psmisc 提供的 `fuser`。终端界面请先退出，后台和桌面窗口可由安装器接管。
+
+```sh
+./packaging/install.sh --upgrade
+~/.local/bin/pinedock --version
+~/.local/bin/pinedock --status
+```
+
+安装器核对清单、应用入口和服务版本。遇到未完成的登录、同步任务、待恢复草稿或挂载文件被占用时，先解决提示的问题再重试。切换期间挂载会短暂断开。此前运行的服务和窗口会重新打开。原本关闭的服务仍然关闭，此时跳过 `--status`。旧版 0.9.0 和 0.9.1 请先退出再升级。直接从解压目录运行的用户应退出旧程序后再从新版目录启动。
+
+**登录恢复**　从 0.9.2 升级后需登录一次。勾选「保持登录」，或登录后到偏好设置中开启。还可在终端按 `Shift+K`。此功能依赖可用的 [Secret Service](https://specifications.freedesktop.org/secret-service/latest-single/) 和 [secret-tool](https://manpages.debian.org/trixie/libsecret-tools/secret-tool.1.en.html)。密钥环未解锁、网络不可用或会话过期时可重新登录。卸载前如需移除保存的会话，先取消保持登录。
+
+**挂载恢复**　只恢复先前启用的按需挂载。若子目录身份改变或本机目录被占用，先核对相应位置。存在未提交草稿时，请先按[恢复说明](SYNC.md)检查内容。全量同步仍需手动启动。
+
+**回退**　安装器输出上一版保留位置，包含 `app/` 和原有的 `preferences.json`（如有）。若切换后新服务启动失败且没有运行中的服务，安装器会尝试切回原程序。若新服务已在运行，先检查状态，避免两套程序同时访问一个数据目录。需要手动回退时，先退出 PineDock，确认挂载释放，将当前数据目录单独备份，再用当前安装的卸载脚本移除程序。用保留的 `app/packaging/install.sh` 安装前一版。旧程序可能需要重新登录。不要用旧偏好或缓存覆盖当前未提交的修改。
 
 ### 升级后重新设置文件夹
 

@@ -1,4 +1,4 @@
-.PHONY: all frontend desktop tui fuse check test check-sync check-connect check-mount check-kio check-background check-notifications install uninstall
+.PHONY: all frontend desktop tui fuse check test check-sync check-connect check-mount check-kio check-background check-notifications check-resume check-version check-release install uninstall
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 
@@ -28,6 +28,15 @@ test:
 check-sync:
 	cargo test --locked -p sproto --lib delta::tests::rdiff_interop -- --ignored --nocapture
 	python3 scripts/check-sync.py
+
+check-version:
+	python3 scripts/check-version.py
+
+check-release:
+	python3 scripts/check-version.py --release
+
+check-resume:
+	python3 scripts/check-resume.py
 
 check-background:
 	GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a dbus-run-session -- /usr/bin/python3 scripts/check-background.py

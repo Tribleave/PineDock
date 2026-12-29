@@ -6,6 +6,10 @@ PineDock 目前专注于 Linux 下的按需访问、条件上传和文件夹双�
 
 先用 `--demo` 尝试复现，说明发行版、桌面与显示协议或终端、PineDock 版本、复现步骤和期望结果。涉及 NAS 时附上 DSM 和 Drive Server 版本。请先清除账号、地址、路径、令牌和设备信息。安全问题请按 [SECURITY.md](SECURITY.md) 私密提交。
 
+## 更新计划
+
+先看[当前目标](ROADMAP.md)，同一问题的代码、测试和迁移说明放在一个 PR。新需求可以单独登记。开发分支与正式下载分别管理。运行 `make check-version` 可检查版本一致性，正式构建另见[发布流程](docs/RELEASING.md)。
+
 ## 开发流程
 
 1. Fork 后从 main 创建主题分支。参考 [Linux 构建指南](docs/LINUX.md) 安装开发包。Rust 和 npm 均使用仓库中的锁文件。
