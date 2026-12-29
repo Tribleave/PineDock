@@ -24,7 +24,7 @@ import moon from './illustrations/moon.svg';
 import LanguageSwitch from './LanguageSwitch.vue';
 import FolderEditor from './FolderEditor.vue';
 import FolderStart from './FolderStart.vue';
-import { initialMappings, issue, writes } from './folders';
+import { initialMappings, issue, isMount, writes } from './folders';
 import { command, type State, type Space, type Link, type Mapping, spaceTitle } from './drive';
 const props = defineProps<{ state: State }>();
 const emit = defineEmits<{ done: []; close: [] }>();
@@ -43,6 +43,8 @@ const saved = ref<RecordItem[]>([]),
 const secret = ref(''),
   otp = ref(''),
   otpRequired = ref(false),
+  manualCode = ref(false),
+  rejected = ref(false),
   otpInput = ref<HTMLInputElement>(),
   build = ref(0);
 const spaces = ref<Space[]>([]),
@@ -50,15 +52,15 @@ const spaces = ref<Space[]>([]),
   previous = ref<Link[]>([]),
   rows = ref<Mapping[]>([]),
   editing = ref(false),
-  started = ref<State>();
+  started = ref(false);
 const selected = computed(() =>
   ids.value.map((id) => spaces.value.find((s) => s.id === id)!).filter(Boolean),
 );
 const invalid = computed(() => issue(rows.value, selected.value, props.state.mountpoint));
 const submitText = computed(() =>
-  rows.value.some((l) => l.mode === 'sync')
-    ? t('预览同步')
-    : rows.value.some((l) => l.mode === 'mount')
+  rows.value.some((l) => l.mode === 'lazy')
+    ? t('按需挂载')
+    : rows.value.some(isMount)
       ? t('挂载并进入')
       : t('进入文件库'),
 );
@@ -137,7 +139,7 @@ function verify(record?: RecordItem) {
       username: checked.username || p.username,
     };
     shown.value = false;
-    otpRequired.value = false;
+    manualCode.value = rejected.value = otpRequired.value = false;
     step.value = 1;
     await nextTick();
     (profile.value.username ? password : user).value?.focus();
@@ -152,7 +154,7 @@ function signIn() {
       checkedAt = performance.now();
     }
     const verifying = otpRequired.value;
-    if (verifying && !otp.value) throw t('请输入动态验证码。');
+    if ((verifying || manualCode.value) && !otp.value) throw t('请输入动态验证码。');
     const task = command<
       | { otpRequired: true; invalidOtp: boolean }
       | { spaces: Space[]; warning?: string; savedFolders?: Link[] }
@@ -163,6 +165,7 @@ function signIn() {
         : {
             username: profile.value.username,
             password: secret.value,
+            ...(manualCode.value ? { otp: otp.value } : {}),
             channels: channels.value,
           },
     );
@@ -170,9 +173,12 @@ function signIn() {
     otp.value = '';
     shown.value = false;
     const result = await task.catch((e) => {
+      rejected.value =
+        !String(e).includes(t('账号或密码不正确')) && /\(Drive 0x[0-9a-f]+\)/i.test(String(e));
       otpRequired.value = false;
       throw e;
     });
+    manualCode.value = rejected.value = false;
     if ('otpRequired' in result) {
       otpRequired.value = true;
       if (result.invalidOtp) error.value = t('验证码不正确');
@@ -206,21 +212,19 @@ function enter() {
       folders: rows.value,
     });
     complete = true;
-    if (!rows.value.some((l) => l.mode === 'sync' || l.mode === 'mount')) {
-      emit('done');
-      return;
-    }
-    try {
-      started.value = await command<State>('state');
-    } catch {
-      emit('done');
-    }
+    if (rows.value.some(isMount)) started.value = true;
+    else emit('done');
   });
 }
 function back() {
   if (busy.value) return;
   secret.value = '';
   otp.value = '';
+  if (manualCode.value) {
+    manualCode.value = false;
+    error.value = '';
+    return;
+  }
   if (otpRequired.value) {
     otpRequired.value = false;
     void verify();
@@ -247,7 +251,7 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div class="app onboarding" :class="{ night }">
-    <FolderStart v-if="started" :rows="rows" :state="started" @done="emit('done')" />
+    <FolderStart v-if="started" @done="emit('done')" />
     <div class="onboarding-bar" :inert="!!started">
       <details class="about" ref="about" @keydown.esc.prevent="closeAbout">
         <summary :title="t('关于 PineDock')" :aria-label="t('关于 PineDock')">
@@ -430,7 +434,19 @@ onBeforeUnmount(() => {
                       <component :is="shown ? EyeOff : Eye" /></button></span
                 ></label>
               </template>
-              <label v-else
+              <button
+                v-if="rejected && !manualCode"
+                type="button"
+                class="manual-code"
+                @click="
+                  manualCode = true;
+                  error = '';
+                  password?.focus();
+                "
+              >
+                {{ t('使用动态验证码登录') }}
+              </button>
+              <label v-if="otpRequired || manualCode"
                 >{{ t('动态验证码') }}
                 <span class="setup-input">
                   <input
@@ -799,6 +815,11 @@ label > span:not(.setup-input) {
 .setup-input input::placeholder {
   font-size: 13px;
   color: var(--dim);
+}
+.manual-code {
+  font-size: 13px;
+  color: var(--accent);
+  align-self: flex-start;
 }
 .setup-actions {
   gap: 11px;

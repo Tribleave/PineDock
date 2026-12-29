@@ -2,7 +2,7 @@
 //! A mapping is bound to a space and a remote prefix, independent of the
 //! current browser tab. Legacy profiles keep the single shared FUSE root.
 use super::*;
-use crate::i18n::tr;
+use crate::{i18n::tr, shared::writeback::Editor};
 use libc::{EISDIR, ENOENT};
 use std::collections::BTreeMap;
 
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     Mount,
+    Lazy,
     Sync,
     Browse,
     Upload,
@@ -33,10 +34,13 @@ impl Link {
         self.mode == Some(Mode::Sync)
     }
     pub fn mount(&self) -> bool {
-        self.mode == Some(Mode::Mount)
+        matches!(self.mode, Some(Mode::Mount | Mode::Lazy))
+    }
+    pub fn lazy(&self) -> bool {
+        self.mode == Some(Mode::Lazy)
     }
     pub fn writes(&self) -> bool {
-        matches!(self.mode, Some(Mode::Sync | Mode::Upload))
+        matches!(self.mode, Some(Mode::Sync | Mode::Lazy | Mode::Upload))
     }
     pub fn destination(&self, point: &Path) -> PathBuf {
         self.local.clone().unwrap_or_else(|| point.join(&self.name))
@@ -121,9 +125,11 @@ pub fn validate_modes(
         if l.writes() && !can_write(&l.space) {
             return Err(tr("当前空间不支持写入。请连接可写的 Drive 空间。").into());
         }
-        if l.sync()
+        if (l.sync() || l.lazy())
             && links[..i].iter().any(|a| {
-                a.sync() && a.space == l.space && overlaps(Path::new(&a.path), Path::new(&l.path))
+                (a.sync() || a.lazy())
+                    && a.space == l.space
+                    && overlaps(Path::new(&a.path), Path::new(&l.path))
             })
         {
             return Err(tr("双向同步的远端目录不能重叠。").into());
@@ -284,8 +290,19 @@ impl mount::Source for Library {
 struct Subtree {
     source: Shared,
     prefix: String,
+    editor: Option<Editor>,
 }
 impl Subtree {
+    fn create(shared: &Shared, link: &Link) -> Result<Arc<Self>> {
+        let source = shared.bind(&link.space);
+        let editor = link.lazy().then(|| Editor::new(shared, link)).transpose()?;
+        source.ensure_index(&link.path, false)?;
+        Ok(Arc::new(Self {
+            source,
+            prefix: link.path.clone(),
+            editor,
+        }))
+    }
     fn resolve(&self, path: &str) -> std::result::Result<String, i32> {
         check_path(path).map_err(|_| libc::EINVAL)?;
         if path == "/" {
@@ -296,12 +313,22 @@ impl Subtree {
     }
 }
 impl mount::Source for Subtree {
+    fn editor(&self) -> Option<&Editor> {
+        self.editor.as_ref()
+    }
     fn list(&self, path: &str) -> std::result::Result<Vec<Value>, i32> {
-        self.source.list(&self.resolve(path)?)
+        let mut rows = self.source.list(&self.resolve(path)?)?;
+        if let Some(editor) = &self.editor {
+            editor.include_pending(path, &mut rows)?;
+        }
+        Ok(rows)
     }
     fn open(&self, path: &str) -> std::result::Result<File, i32> {
         if path == "/" {
             return Err(EISDIR);
+        }
+        if let Some(editor) = &self.editor {
+            return editor.open_reader(path, &self.resolve(path)?);
         }
         self.source.open(&self.resolve(path)?)
     }
@@ -343,16 +370,8 @@ impl Mounts {
             return Err(tr("请先卸载当前目录。").into());
         }
         validate_locations(std::slice::from_ref(link), root, point)?;
-        let source = shared.bind(&link.space);
-        source.ensure_index(&link.path, false)?;
         let mut session = Mount::new();
-        session.start(
-            &dir,
-            Arc::new(Subtree {
-                source,
-                prefix: link.path.clone(),
-            }),
-        )?;
+        session.start(&dir, Subtree::create(shared, link)?)?;
         self.0.retain(|(_, m)| m.running());
         self.0.push((dir, session));
         Ok(())
@@ -383,15 +402,7 @@ impl Mounts {
             if scoped(&s.links) {
                 validate_locations(&s.links, root, point)?;
                 for l in s.links.iter().filter(|l| l.mount()) {
-                    let source = shared.bind(&l.space);
-                    source.ensure_index(&l.path, false)?;
-                    sources.push((
-                        l.destination(point),
-                        Arc::new(Subtree {
-                            source,
-                            prefix: l.path.clone(),
-                        }),
-                    ));
+                    sources.push((l.destination(point), Subtree::create(shared, l)?));
                 }
                 if sources.is_empty() {
                     return Err(tr("没有按需挂载的文件夹。").into());

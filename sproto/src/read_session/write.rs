@@ -16,7 +16,11 @@ use crate::{
 };
 use md4::Md4;
 use sha2::{Digest, Sha256};
-use std::{fs::File, time::Duration};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 mod rename;
@@ -145,6 +149,7 @@ struct Snapshot {
     size: u64,
     hash: String,
     sha256: [u8; 32],
+    readback: Option<PathBuf>,
 }
 
 impl Snapshot {
@@ -180,7 +185,11 @@ impl Snapshot {
             size,
             hash: format!("{:x}", md4.finalize()),
             sha256: sha256.finalize().into(),
+            readback: None,
         })
+    }
+    fn digest(&self) -> String {
+        self.sha256.iter().map(|b| format!("{b:02x}")).collect()
     }
     async fn matches(
         &self,
@@ -192,21 +201,21 @@ impl Snapshot {
         if self.size != remote.size || self.hash != remote.hash {
             return Ok(false);
         }
-        let tmp = tempfile::tempdir()?;
-        let path = tmp.path().join("verify");
+        let tmp;
+        let path = match &self.readback {
+            Some(target) => target.clone(),
+            None => {
+                tmp = tempfile::tempdir()?;
+                tmp.path().join("verify")
+            }
+        };
         let verified = match basis.filter(|_| session.allow_basis(view)) {
             Some(base) => session.client.download_update(remote, &path, base).await?,
             None => session.client.download_checked(remote, &path).await?,
         };
         // Wire checksums are insufficient. Verify the complete readback
         // against the original immutable local snapshot, even for a patch.
-        if verified.sha256
-            != self
-                .sha256
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        {
+        if verified.sha256 != self.digest() {
             return Ok(false);
         }
         session.observe(view, &verified);
@@ -433,6 +442,26 @@ impl ReadSession {
         self.commit(root, path, expected, Some(body), parent, basis)
             .await
     }
+    /// Leave the verified copy in a private staging directory supplied by
+    /// the mount. Only a successful commit makes it eligible for caching.
+    pub async fn upload_for_mount(
+        &self,
+        root: &WriteRoot,
+        path: &str,
+        expected: Option<(&str, &str)>,
+        staged: File,
+        parent: Option<&str>,
+        readback: &Path,
+    ) -> Result<(NodeInfo, String)> {
+        let mut body = Snapshot::prepare(staged).await?;
+        body.readback = Some(readback.to_owned());
+        let digest = body.digest();
+        let node = self
+            .commit(root, path, expected, Some(body), parent, None)
+            .await?;
+        Ok((node, digest))
+    }
+
     pub async fn mkdir_at(
         &self,
         root: &WriteRoot,
@@ -456,13 +485,7 @@ impl ReadSession {
         let mut patch = match (body.as_mut(), basis.as_ref(), self.layout(view)) {
             (Some(snapshot), Some(base), Some(layout)) => {
                 let check = Snapshot::prepare(base.file.try_clone()?).await?;
-                if check
-                    .sha256
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
-                    != base.sha256
-                {
+                if check.digest() != base.sha256 {
                     return Err(Error::StaleFile);
                 }
                 prepare_patch(snapshot, base, layout).await?

@@ -413,6 +413,28 @@ kbd {
   background: var(--base);
   border: 1px solid var(--line);
 }
+.folder-scan {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  background: var(--bar);
+  color: var(--secondary);
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.folder-scan svg {
+  flex: 0 0 16px;
+  width: 16px;
+  color: var(--accent);
+}
+.folder-scan .btn {
+  margin-left: auto;
+  flex: none;
+  padding: 5px 9px;
+}
 main {
   overflow: auto;
   flex: 1;

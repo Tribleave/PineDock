@@ -12,11 +12,18 @@ const MAX_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 pub(super) struct Region {
+    pub(super) progress: Option<std::sync::Arc<scan::Progress>>,
     pub(super) full: bool,
     dirs: BTreeSet<String>,
     route: BTreeSet<String>,
 }
 impl Region {
+    pub(super) fn check(&self) -> Result<()> {
+        if let Some(progress) = &self.progress {
+            progress.check()?;
+        }
+        Ok(())
+    }
     pub(super) fn all() -> Self {
         Self {
             full: true,
@@ -40,6 +47,7 @@ impl Region {
         }
         Self {
             full: false,
+            progress: None,
             dirs,
             route,
         }
@@ -169,13 +177,7 @@ impl Job {
                "uploaded":self.uploaded,"downloaded":self.downloaded,"conflicts":self.issues.len(),"issues":issues})
     }
     pub(super) fn overlaps(&self, p: &Pair) -> bool {
-        let a = Path::new(&self.pair.path);
-        let b = Path::new(&p.path);
-        self.pair.local.starts_with(&p.local)
-            || p.local.starts_with(&self.pair.local)
-            || self.pair.device == p.device
-            || (self.pair.scope == p.scope
-                && (a.starts_with(b) || b.starts_with(a) || self.pair.remote_root == p.remote_root))
+        self.pair.overlaps(p)
     }
     fn collect(&mut self, now: Instant) {
         if let Some(w) = &mut self.watch {

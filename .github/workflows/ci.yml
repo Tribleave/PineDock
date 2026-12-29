@@ -67,6 +67,6 @@ jobs:
       - name: Verify desktop notification delivery on a private user bus
         timeout-minutes: 2
         run: /usr/bin/python3 scripts/check-notifications.py
-      - name: Verify read-only lazy loading with the kernel FUSE driver
+      - name: Verify on-demand reads, writes and recovery with the kernel FUSE driver
         timeout-minutes: 3
         run: make check-mount

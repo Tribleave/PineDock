@@ -824,19 +824,31 @@ fn configured_sync_uses_saved_scope_and_current_task_without_picker() {
     ]);
     b.path = "/folder/nested".into();
     let job = key(&mut b, Char('y')).unwrap();
-    assert_eq!(job.action, "sync_plan");
+    assert_eq!(job.action, "sync_prepare");
     assert_eq!(job.kw, json!({"folder":1}));
-    let result=job.execute(|a,_| match a {
+    b.complete(job.execute(|_, _| Ok(json!({"scan":"ticket"}))));
+    let progress = b
+        .automatic_job(std::time::Instant::now() + std::time::Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(progress.action, "sync_progress");
+    let result=progress.execute(|a,_| match a {
         "state"=>Ok(b.state.clone()),
-        "sync_plan"=>Ok(json!({"id":"plan","space":"other","path":"/folder","local":"/local/Team","items":[],"conflicts":0,"upload":0,"download":0,"unchanged":0})),
+        "sync_progress"=>Ok(json!({"scan":"ticket","plan":{"id":"plan","space":"other","path":"/folder","local":"/local/Team","items":[],"conflicts":0,"upload":0,"download":0,"unchanged":0}})),
         _=>panic!()
     });
     assert!(result.is_err());
     b.state["tasks"] =
         json!([{"space":"first","path":"/folder","local":"/local/Team","id":"saved"}]);
     let review = key(&mut b, Char('y')).unwrap();
-    assert_eq!(review.action, "sync_review");
+    assert_eq!(review.action, "sync_prepare_review");
     assert_eq!(review.kw, json!({"id":"saved"}));
+    b.complete(review.execute(|_, _| Ok(json!({"scan":"second"}))));
+    assert!(b.scan_label().is_some());
+    let stop = key(&mut b, Esc).unwrap();
+    assert_eq!(stop.action, "sync_cancel");
+    assert_eq!(stop.kw, json!({"scan":"second"}));
+    b.complete(stop.execute(|_, _| Ok(json!({"cancelled":true}))));
+    assert!(b.scan_label().is_none());
     key(&mut b, Char('M'));
     for (w, h) in [(26, 9), (40, 12), (82, 24), (120, 36)] {
         assert!(screen(&mut b, w, h).contains("Team"));

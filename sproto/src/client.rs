@@ -24,22 +24,49 @@ use crate::{
 fn auth_response(result: Result<PObject>, submitted: bool) -> Result<PObject> {
     match result {
         Err(Error::Server { code, reason }) => {
-            let prompt = reason.trim().trim_end_matches('.').to_ascii_lowercase();
-            let challenge = match prompt.as_str() {
-                "otp required"
-                | "otp is required"
-                | "otp_required"
-                | "need otp"
-                | "otp enforced"
-                | "two-factor authentication required" => true,
-                "invalid otp" | "otp_invalid" | "otp invalid" | "incorrect otp" => submitted,
-                "" | "unknown" => code == 0x100d || (submitted && code == 0x100e),
-                _ => false,
-            };
+            // Some builds supply a descriptive sentence or an underscore-
+            // separated identifier instead of a fixed English reason.
+            let words: Vec<_> = reason
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect();
+            let has = |word: &str| words.iter().any(|v| v == word);
+            let otp = has("otp")
+                || has("totp")
+                || has("2fa")
+                || has("mfa")
+                || (has("two") && has("factor"))
+                || (has("one") && has("time") && has("password"));
+            let required = has("required")
+                || has("requires")
+                || has("require")
+                || has("need")
+                || has("needed")
+                || has("enforced")
+                || has("missing");
+            let invalid = has("invalid") || has("incorrect") || has("expired") || has("wrong");
+            // Drive Server 16111 can request a second factor with only 0x1008.
+            // A generic refusal mentioning several possible causes is ambiguous.
+            let password_error = has("password") && invalid && !(has("one") && has("time"));
+            let challenge = !password_error
+                && !has("disabled")
+                && !has("not")
+                && ((code == 0x1008 && !has("privilege") && !has("locked"))
+                    || (otp && (required || invalid))
+                    || has("otprequired")
+                    || has("needotp")
+                    || ((words.is_empty() || has("unknown"))
+                        && (code == 0x100d || (submitted && code == 0x100e))));
             if challenge && (0x1000..=0x1fff).contains(&code) {
-                Err(Error::VerificationRequired)
+                Err(Error::VerificationRequired { code })
             } else {
-                Err(Error::Server { code, reason })
+                let credentials = !otp
+                    && !has("expired")
+                    && !has("locked")
+                    && (has("password") || has("username") || has("credentials"))
+                    && (has("invalid") || has("incorrect") || has("wrong"));
+                Err(Error::AuthenticationRejected { code, credentials })
             }
         }
         Ok(response)
@@ -47,9 +74,11 @@ fn auth_response(result: Result<PObject>, submitted: bool) -> Result<PObject> {
                 .get("session")
                 .and_then(PObject::as_str)
                 .is_none_or(str::is_empty)
-                && response.get("otp_required").and_then(PObject::as_int) == Some(1) =>
+                && ["otp_required", "need_otp"]
+                    .iter()
+                    .any(|key| response.get(key).and_then(PObject::as_int) == Some(1)) =>
         {
-            Err(Error::VerificationRequired)
+            Err(Error::VerificationRequired { code: 0 })
         }
         other => other,
     }
@@ -486,6 +515,22 @@ fn protocol_header() -> PObject {
     }
 }
 
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// Domain-separated digest; not usable to authenticate a connection.
+pub(crate) fn session_fingerprint(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"drive-native-committer-v1\0");
+    hash.update(value.as_bytes());
+    format!("{:x}", hash.finalize())
+}
+
 #[cfg(test)]
 mod auth_regression {
     use super::*;
@@ -504,19 +549,45 @@ mod auth_regression {
                     }),
                     sent
                 ),
-                Err(Error::VerificationRequired)
+                Err(Error::VerificationRequired { .. })
             )
         };
+        assert!(needs_code(0x1008, "unknown", false));
+        assert!(needs_code(0x1008, "Authentication failed", false));
+        assert!(!needs_code(0x1008, "Invalid password", false));
+        assert!(!needs_code(
+            0x1001,
+            "Invalid username or password or OTP",
+            false
+        ));
         assert!(needs_code(0x100d, "unknown", false));
         assert!(needs_code(0x1007, "OTP required", false));
         assert!(needs_code(0x100e, "Invalid otp", true));
-        assert!(!needs_code(0x100e, "Invalid otp", false));
+        assert!(needs_code(0x100e, "Invalid otp", false));
+        assert!(needs_code(
+            0x1010,
+            "The account requires an OTP code.",
+            false
+        ));
+        assert!(needs_code(0x1010, "auth_need_otp", false));
+        assert!(!needs_code(0x1010, "OTP not required", false));
         assert!(!needs_code(0x100d, "User privilege error", false));
         assert!(!needs_code(0x1001, "Invalid password", true));
         assert!(!needs_code(0x9003, "Otp required", false));
+        for (reason, clearly_rejected) in [
+            ("Invalid username or password", true),
+            ("password expired", false),
+            ("Invalid username or password or OTP", false),
+            ("unknown", false),
+        ] {
+            assert!(
+                matches!(auth_response(Err(Error::Server {code:0x1001,reason:reason.into()}),false),
+                Err(Error::AuthenticationRejected{credentials,..}) if credentials==clearly_rejected)
+            );
+        }
         assert!(matches!(
             auth_response(Ok(pmap! { "otp_required" => 1_u64 }), false),
-            Err(Error::VerificationRequired)
+            Err(Error::VerificationRequired { .. })
         ));
         assert!(
             auth_response(
@@ -597,20 +668,4 @@ mod auth_regression {
         assert_eq!(client.restore_identity(), "fixture-restore");
         server.await.unwrap();
     }
-}
-
-fn unix_timestamp() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-}
-
-/// Domain-separated digest; not usable to authenticate a connection.
-pub(crate) fn session_fingerprint(value: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    hash.update(b"drive-native-committer-v1\0");
-    hash.update(value.as_bytes());
-    format!("{:x}", hash.finalize())
 }

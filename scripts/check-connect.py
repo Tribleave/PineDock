@@ -51,7 +51,7 @@ class Peer(fx["Peer"]):
             if self.challenge:
                 code = request.get("otp")
                 if not code:
-                    return dict(error=dict(code=0x100d, reason="Otp required"))
+                    return dict(error=dict(code=0x1008, reason="Authentication failed"))
                 if code != "123452":
                     return dict(error=dict(code=0x100e, reason="Invalid otp"))
         if action == "query_user_info":
@@ -113,10 +113,10 @@ class Peer(fx["Peer"]):
 
 
 @contextmanager
-def setup(importable=False):
+def setup(importable=False, peer_factory=Peer):
     with tempfile.TemporaryDirectory(prefix="pine-connect-") as tmp:
         home = Path(tmp)
-        peer = Peer(home)
+        peer = peer_factory(home)
         data = home / ".SynologyDrive/data"
         sysdb = data / "db/sys.sqlite"
         if importable:
@@ -201,7 +201,8 @@ def first_run(mount):
             call("connection_check", host="127.0.0.1", port=peer.server_address[1], error=True)
             assert not peer.auths
             call("connection_check", host="localhost", port=peer.server_address[1])
-            call("authorize", username="example", password="wrong", error=True)
+            denied = call("authorize", username="example", password="wrong", error=True)
+            assert "Incorrect username or password" in denied and "0x1001" in denied and "Invalid password" not in denied and "wrong" not in denied
             assert not call("state")["hasSaved"]
             peer.challenge = True
             before = peer.auths
@@ -317,6 +318,61 @@ def first_run(mount):
             call("sync_stop")
         print("Clean profile, TLS, sign-in, multiple views, cold and warm reads, offline restart, "
               "connection limits and independent sync jobs verified. Kernel mount:", mount)
+
+
+def cancellable_scan():
+    class Slow(Peer):
+        def __init__(self, directory):
+            super().__init__(directory)
+            self.paused = threading.Event()
+            self.resume = threading.Event()
+            self.returned = threading.Event()
+            self.block = False
+
+        def serve(self, cmd, request):
+            if self.block and request.get("action") == "list" and request["view_id"] == 10:
+                self.paused.set()
+                assert self.resume.wait(timeout=7), "status or stop blocked on the scan"
+                self.block = False
+                self.returned.set()
+                return dict(total_count=1, node_list=[dict(self.items[10].node("/nested"),
+                    name="nested", file_type="dir", file_size=0, file_hash="")])
+            return super().serve(cmd, request)
+
+    with setup(peer_factory=Slow) as (peer, env, _, home), service(env) as call:
+        authenticate(call, peer)
+        links = [dict(space="9", mode="lazy", path="/", name="Personal"),
+                 dict(space="10", mode="sync", path="/", name="Studio")]
+        call("choose_spaces", ids=["9","10"], folders=links, readOnly=False)
+        call("sync_prepare", folder=0, error=True)
+        peer.block = True
+        scan = call("sync_prepare", folder=1)["scan"]
+        try:
+            assert peer.paused.wait(timeout=4)
+            assert call("state")["online"]
+            call("sync_cancel", scan="wrong", error=True)
+            assert call("sync_progress", scan=scan)["remoteCount"] == 0
+            assert call("sync_cancel", scan=scan)["cancelled"]
+        finally:
+            peer.resume.set()
+        assert peer.returned.wait(timeout=4)
+        call("sync_progress", scan=scan, error=True)
+        call("sync_apply", id=scan, auto=True, error=True)
+        assert not call("state")["tasks"] and not peer.transfers
+        scan = call("sync_prepare", folder=1)["scan"]
+        updates = []
+        def complete():
+            updates.append(call("sync_progress",scan=scan))
+            return "plan" in updates[-1]
+        fx["wait_for"](complete)
+        result = updates[-1]
+        assert result["localCount"] == 0 and result["remoteCount"] == result["compared"] == 1
+        plan = result["plan"]
+        assert plan["space"] == "10" and plan["download"] == 1 and plan["id"] != scan
+        assert not os.listdir(home / "PineDock/Studio") and not peer.transfers
+        call("links_save", links=[links[0],dict(links[1],mode="browse")])
+        call("sync_apply", id=plan["id"],auto=False,error=True)
+        print("Explicit full scan stayed responsive, cancelled and rejected late results.")
 
 
 def configure_later(mount):
@@ -579,6 +635,7 @@ if __name__ == "__main__":
         raise RuntimeError("This test requires Python assertions.")
     first_run("--mount" in sys.argv)
     configure_later("--mount" in sys.argv)
+    cancellable_scan()
     per_folder("--mount" in sys.argv)
     push_updates()
     push_sync()

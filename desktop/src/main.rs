@@ -52,9 +52,13 @@ fn transfer_args(action: &str, kw: &Value, picked: Option<&Path>) -> Response {
             }
             Ok(args)
         }
-        "sync_review" | "sync_stop" => match kw.get("id") {
+        "sync_prepare_review" | "sync_review" | "sync_stop" => match kw.get("id") {
             None if action == "sync_stop" => Ok(json!({})),
             Some(Value::String(id)) if !id.is_empty() => Ok(json!({"id":id})),
+            _ => Err(tr("同步任务编号无效。").into()),
+        },
+        "sync_progress" | "sync_cancel" => match kw["scan"].as_str() {
+            Some(scan) if !scan.is_empty() => Ok(json!({"scan":scan})),
             _ => Err(tr("同步任务编号无效。").into()),
         },
         "sync_status" | "sync_tick" => Ok(json!({})),
@@ -128,12 +132,12 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             kw = json!({"local":local_path(dir.path())?});
             "remember_folder"
         }
-        "sync_plan" if kw.get("folder").is_some() => {
+        "sync_plan" | "sync_prepare" if kw.get("folder").is_some() => {
             let index = kw["folder"]
                 .as_u64()
                 .ok_or(tr("请选择已配置的双向同步文件夹。"))?;
             kw = json!({"folder":index});
-            "sync_plan"
+            &action
         }
         "upload_plan" | "sync_plan" => {
             let dialog = rfd::AsyncFileDialog::new();
@@ -154,7 +158,14 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             kw = transfer_args(&action, &kw, Some(picked.path()))?;
             &action
         }
-        "sync_apply" | "sync_review" | "sync_stop" | "sync_tick" | "sync_status" => {
+        "sync_apply"
+        | "sync_review"
+        | "sync_stop"
+        | "sync_tick"
+        | "sync_status"
+        | "sync_progress"
+        | "sync_cancel"
+        | "sync_prepare_review" => {
             kw = transfer_args(&action, &kw, None)?;
             &action
         }

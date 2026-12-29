@@ -24,22 +24,31 @@ pub(crate) struct Downloaded {
     digest: String,
 }
 
+fn stage(objects: &Path, size: u64) -> Result<tempfile::TempDir> {
+    if local(fs2::available_space(objects))? < size.saturating_add(16 * 1024 * 1024) {
+        return Err(tr("可用磁盘空间不足，无法下载文件。").into());
+    }
+    local(
+        tempfile::Builder::new()
+            .prefix("part-")
+            .rand_bytes(24)
+            .tempdir_in(objects),
+    )
+}
+
 impl Transfer {
     pub fn download(self, source: &Source, space: &str) -> Result<Downloaded> {
         if matches!(source, Source::Offline) {
             return Err(tr("离线期间只能读取已经完整缓存的文件。").into());
         }
-        if local(fs2::available_space(&self.objects))? < self.node.size as u64 + 16 * 1024 * 1024 {
-            return Err(tr("可用磁盘空间不足，无法下载文件。").into());
-        }
-        let staging = local(
-            tempfile::Builder::new()
-                .prefix("part-")
-                .rand_bytes(24)
-                .tempdir_in(&self.objects),
-        )?;
+        let staging = stage(&self.objects, self.node.size as u64)?;
         let path = staging.path().join("complete");
         let digest = source.download(space, &self.path, &self.node, &path)?;
+        self.accept(staging, digest)
+    }
+
+    pub fn accept(self, staging: tempfile::TempDir, digest: String) -> Result<Downloaded> {
+        let path = staging.path().join("complete");
         let file = local(
             File::options()
                 .read(true)
@@ -61,6 +70,10 @@ impl Transfer {
 }
 
 impl Cache {
+    pub fn stage_readback(&self, size: u64) -> Result<tempfile::TempDir> {
+        stage(&self.objects, size)
+    }
+
     pub fn prepare(&mut self, e: &Entry, pin: bool) -> Result<Prepared> {
         if e.stale && pin {
             return Err(tr("旧版本只能读取、导出或移除。").into());

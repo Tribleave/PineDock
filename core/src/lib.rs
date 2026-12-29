@@ -175,6 +175,7 @@ pub(crate) struct Engine {
     generation: u64,
     revisions: HashMap<String, u64>,
     activity: VecDeque<Value>,
+    recoveries: HashSet<PathBuf>,
 }
 
 impl Engine {
@@ -296,6 +297,8 @@ impl Engine {
             username: String::new(),
             server_name: String::new(),
         });
+        let pending = self.recoveries.iter().filter(|p| p.is_file()).count();
+        let history = self.root.join("history");
         let spaces = if self.demo() {
             json!([{"id":"home","name":tr("个人空间")}])
         } else {
@@ -303,6 +306,9 @@ impl Engine {
         };
         Ok(json!({
             "language":self.settings.language, "systemLanguage":i18n::system(),
+            "pendingEdits":pending,
+            "recoveryFolder": (pending>0).then(||self.root.join("pending")),
+            "historyFolder": (!history.is_symlink() && history.is_dir()).then_some(history),
             "readOnly":self.settings.read_only,"channels":self.settings.channels,
             "channelPolicy":{"min":MIN_CHANNELS,"max":MAX_CHANNELS,"default":channels_default(),
                "reserved":sproto::client::MaxChannels::METADATA_RESERVE},
@@ -476,9 +482,16 @@ impl App {
             generation: 0,
             revisions: HashMap::new(),
             activity: VecDeque::new(),
+            recoveries: shared::writeback::leftovers(&root),
         };
         if demo || engine.settings.last.is_some() {
             engine.select(source)?;
+        }
+        if !engine.recoveries.is_empty() {
+            engine.log(&trf!(
+                "未提交的改动保存在 {}",
+                root.join("pending").display()
+            ));
         }
         let engine = Arc::new(Mutex::new(engine));
         Ok(Self {
@@ -640,7 +653,10 @@ impl App {
     fn transfer(&mut self, action: &str, mut kw: Value) -> Result<Value> {
         // Account capabilities and the current folder policy are different.
         // A changed policy invalidates previews; no writes outside saved rows.
-        if matches!(action, "sync_apply" | "sync_tick" | "sync_review") {
+        if matches!(
+            action,
+            "sync_apply" | "sync_tick" | "sync_review" | "sync_prepare_review"
+        ) {
             let e = self.lock()?;
             if e.settings.scoped() && e.settings.read_only {
                 return Err(tr("当前连接为只读。").into());
@@ -648,10 +664,13 @@ impl App {
         }
         let mut selected = None;
         let mut scoped = false;
-        if matches!(action, "sync_plan" | "upload_plan") {
+        if matches!(action, "sync_plan" | "sync_prepare" | "upload_plan") {
             let cfg = self.lock()?.settings.clone();
             scoped = cfg.scoped();
-            if scoped && action == "sync_plan" {
+            if !scoped && action == "sync_prepare" {
+                return Err(tr("请选择已配置的双向同步文件夹。").into());
+            }
+            if scoped && matches!(action, "sync_plan" | "sync_prepare") {
                 let link = kw["folder"]
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
@@ -908,8 +927,16 @@ impl App {
                 }
                 Ok(self.notices.status(&self.lock()?.settings.releases))
             }
-            "upload_plan" | "sync_plan" | "sync_review" | "sync_apply" | "sync_tick"
-            | "sync_stop" => {
+            "upload_plan"
+            | "sync_plan"
+            | "sync_review"
+            | "sync_apply"
+            | "sync_tick"
+            | "sync_stop"
+            | "sync_prepare"
+            | "sync_prepare_review"
+            | "sync_progress"
+            | "sync_cancel" => {
                 let result = self.transfer(action, kw);
                 if matches!(action, "sync_apply" | "sync_tick" | "sync_stop") {
                     let prefs = self.lock()?.settings.notifications;

@@ -71,17 +71,15 @@ def exercise():
             assert not peer.transfers and not peer.views
             # Research is read-only. Scan the list and assign two other
             # modes to the first two spaces before entering the library.
-            send(b"jj2")
+            send(b"jj5")
             wait("read-only")
-            send(b"3k2e")
+            send(b"3k5e")
             wait("Local folder name")
             send(b"\t\x15Projects\r")
             wait("Projects")
             send(b"k3\r")
-            wait("Run once")
-            assert not peer.transfers and not (home / "PineDock/Projects/project.txt").exists()
-            send(b"\x1b")
             wait("project.txt")
+            assert not displayed("Run once") and not peer.transfers
             saved = json.loads(prefs.read_text())
             assert len(saved["spaces"]) == 3 and not peer.transfers
             assert [l["mode"] for l in saved["links"]] == ["browse","sync","browse"]
@@ -103,7 +101,12 @@ def exercise():
             send(b"M")
             wait("Folder settings")
             assert not peer.transfers
-            send(b"qq")
+            send(b"jy")
+            wait("Run once")
+            assert not peer.transfers and not (home / "PineDock/Projects/project.txt").exists()
+            send(b"\x1b")
+            wait("project.txt")
+            send(b"q")
             assert child.wait(timeout=6) == 0
         finally:
             if child.poll() is None:

@@ -97,7 +97,7 @@ pub(crate) struct Cache {
     _owner: File,
 }
 
-fn private(path: &Path) -> Result<()> {
+pub(crate) fn private(path: &Path) -> Result<()> {
     if !path.exists() {
         local(fs::create_dir_all(path))?;
     }

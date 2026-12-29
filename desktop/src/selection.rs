@@ -67,7 +67,7 @@ impl Selection {
             let Some(mode) = row["mode"].as_str() else {
                 continue;
             };
-            if !matches!(mode, "mount" | "sync") {
+            if !matches!(mode, "mount" | "lazy" | "sync") {
                 continue;
             }
             let name = row["name"].as_str().ok_or(tr("本地目录不可用。"))?;
@@ -93,7 +93,7 @@ impl Selection {
                 continue;
             }
             if explicit.is_none()
-                && (mode == "mount"
+                && (matches!(mode, "mount" | "lazy")
                     || !dir.try_exists().unwrap_or(true)
                     || (identity(&dir).is_some()
                         && dir.read_dir().is_ok_and(|mut it| it.next().is_none())))

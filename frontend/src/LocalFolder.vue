@@ -4,12 +4,24 @@ import { FolderOpen, Terminal } from '@lucide/vue';
 import { t } from './i18n';
 import { command } from './drive';
 
-const props = defineProps<{ path: string; name?: string; task?: string; folder?: number }>();
+const props = defineProps<{
+  path: string;
+  name?: string;
+  task?: string;
+  folder?: number;
+  area?: 'pending' | 'history';
+}>();
 const error = ref('');
 async function launch(app: 'files' | 'terminal') {
   error.value = '';
   try {
-    await command('open_location', { app, name: props.name, task: props.task, folder: props.folder });
+    await command('open_location', {
+      app,
+      name: props.name,
+      task: props.task,
+      folder: props.folder,
+      area: props.area,
+    });
   } catch (e) {
     error.value = String(e);
   }

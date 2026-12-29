@@ -4,7 +4,14 @@ use super::{Command, Path, PathBuf, Response, Stdio, Value, env, json, tr};
 
 fn target(state: &Value, args: &Value) -> Result<PathBuf, String> {
     let unavailable = tr("本地目录不可用。");
-    let path = if let Some(id) = args["task"].as_str() {
+    let path = if let Some(area) = args["area"].as_str() {
+        let key = match area {
+            "pending" => "recoveryFolder",
+            "history" => "historyFolder",
+            _ => return Err(unavailable.into()),
+        };
+        PathBuf::from(state[key].as_str().ok_or(unavailable)?)
+    } else if let Some(id) = args["task"].as_str() {
         let task = state["tasks"]
             .as_array()
             .and_then(|tasks| tasks.iter().find(|task| task["id"] == id))
@@ -129,6 +136,21 @@ pub(super) fn open(state: &Value, args: &Value) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_locations_are_selected_only_by_the_service() {
+        let state = json!({"recoveryFolder":"/tmp/pending","historyFolder":"/tmp/history"});
+        assert_eq!(
+            target(&state, &json!({"area":"pending","path":"/tmp/wrong"})).unwrap(),
+            Path::new("/tmp/pending")
+        );
+        assert_eq!(
+            target(&state, &json!({"area":"history"})).unwrap(),
+            Path::new("/tmp/history")
+        );
+        assert!(target(&state, &json!({"area":"../wrong"})).is_err());
+        assert!(target(&Value::Null, &json!({"area":"pending"})).is_err());
+    }
+
     #[test]
     fn service_owns_open_locations_and_argv() {
         let mut state = json!({"mounted":true,"mountpoint":"/home/mock/PineDock","links":[{"name":"笔记 $(exit)"}],

@@ -21,6 +21,7 @@ let mounted = false,
   writes = 0,
   opened = [],
   folderCalls = [];
+let scanner, cancelledScans=0;
 let chosen,
   checks = 0,
   auths = 0,
@@ -58,7 +59,7 @@ window.__TAURI_INTERNALS__ = {
         perFolder: !!chosen?.folders,
         locations: (chosen?.folders || []).map((row, index) => ({
           index,
-          mounted: mounted && row.mode === 'mount',
+          mounted: mounted && (row.mode === 'mount' || row.mode === 'lazy'),
           local: row.local || '/home/example/PineDock/' + row.name,
         })),
         links: chosen?.folders || [
@@ -91,6 +92,14 @@ window.__TAURI_INTERNALS__ = {
     }
     if (action === 'authorize') {
       ++auths;
+      if (innerWidth === 501) {
+        if (auths === 1) {
+          expect(!('otp' in kw), 'unexpected OTP field');
+          throw new Error('Sign-in rejected (Drive 0x1002)');
+        }
+        expect(kw.password === 'fixture' && kw.otp === '123452', 'explicit code login');
+        return { spaces };
+      }
       if (innerWidth === 828 && auths > 1) {
         expect(Object.keys(kw).join(',') === 'otp', 'only submit OTP during challenge');
         if (kw.otp === '101010') return {otpRequired:true,invalidOtp:true};
@@ -122,11 +131,24 @@ window.__TAURI_INTERNALS__ = {
       opened.push(kw);
       return {};
     }
-    if (action === 'sync_plan') {
-      plans++;
+    if (action === 'sync_prepare') {
+      scanner=kw.folder;
+      expect(chosen.folders[scanner].mode === 'sync', 'prepared a lazy folder');
       expect(Object.keys(kw).join(',') === 'folder', 'unexpected local source');
-      const row = chosen.folders[kw.folder];
-      return {
+      return {scan:'ticket'};
+    }
+    if (action === 'sync_cancel') {
+      expect(kw.scan === 'ticket', 'wrong scan id');
+      cancelledScans++;
+      return {cancelled:true};
+    }
+    if (action === 'sync_progress') {
+      expect(kw.scan==='ticket','wrong scan');
+      const progress = {scan:'ticket',localCount:1,remoteCount:2785,compared:0};
+      if(innerWidth===840 && !cancelledScans) return progress;
+      plans++;
+      const row=chosen.folders[scanner];
+      return {...progress,plan:{
         id: 'test',
         space: row.space,
         spaceName: 'Studio',
@@ -137,7 +159,7 @@ window.__TAURI_INTERNALS__ = {
         unchanged: 0,
         conflicts: 0,
         items: [{ action: 'upload', path: 'Draft', reason: '' }],
-      };
+      }};
     }
     if (action === 'sync_apply') {
       writes++;
@@ -226,6 +248,19 @@ async function run() {
   field.dispatchEvent(new Event('input'));
   $('.setup-actions .primary').click();
   await frame();
+  if (innerWidth === 501) {
+    expect(!field.value && $('.manual-code') && !document.querySelector('input[autocomplete=one-time-code]'), 'refusal without retry');
+    expect(document.body.innerText.includes('0x1002'), 'missing numeric reply');
+    $('.manual-code').click();
+    await frame();
+    field.value = 'fixture';
+    field.dispatchEvent(new Event('input'));
+    const code = $('input[autocomplete=one-time-code]');
+    code.value = '123452';
+    code.dispatchEvent(new Event('input'));
+    $('.setup-actions .primary').click();
+    await frame();
+  }
   if (innerWidth === 828) {
     for (const code of ['101010','123452']) {
       visibleAction();
@@ -239,7 +274,7 @@ async function run() {
       await frame();
     }
   }
-  expect(auths === (innerWidth===828 ? 3 : 1) && checks === 1 && $('.space-list'), 'one sign in');
+  expect(auths === (innerWidth===828 ? 3 : innerWidth === 501 ? 2 : 1) && checks === 1 && $('.space-list'), 'one sign in');
   testGeometry();
   const [home, studio, archive] = document.querySelectorAll('.space-option input');
   expect(home.checked && !studio.checked, 'initial personal space');
@@ -267,7 +302,15 @@ async function run() {
     await frame();
     expect(chosen.folders[1].mode === 'sync' && !writes && !plans && !mounted, 'save started sync');
     $('.start-folder').click();
+    for (let i=0;i<30 && !$('.folder-scan')?.innerText.includes('2785');i++) await frame();
+    expect($('.folder-scan')?.innerText.includes('2785') && !$('.shell').inert,'scan blocked browsing');
+    $('.folder-scan button').click();
     await frame();
+    expect(cancelledScans === 1 && !$('.folder-scan') && !plans && !writes, 'cancel failed');
+    $('.headline .btn').click();
+    await frame();
+    $('.start-folder').click();
+    for (let i=0;i<40 && !$('.transfer');i++) await frame();
     expect(plans === 1 && !writes && $('.transfer') && auths === 1, 'late review');
     document.title = 'OK browse first, configure later, review in same session';
     return;
@@ -286,6 +329,7 @@ async function run() {
         .map((m) => m.value)
         .join(','),
   );
+  expect(modes()[2].querySelector('[value=lazy]').disabled, 'lazy writes exposed for read-only space');
   expect(modes()[2].querySelector('[value=sync]').disabled, 'write option exposed for read-only space');
   for (const selector of [
     '.setup-card',
@@ -296,7 +340,8 @@ async function run() {
     '.setup-actions',
   ])
     fits(selector);
-  const mixed = innerWidth === 750 || innerWidth === 1220;
+  const full = innerWidth === 1220;
+  const mixed = innerWidth === 750 || full;
   if (mixed) {
     $('.add-folder').click();
     await frame();
@@ -306,7 +351,7 @@ async function run() {
     expect(modes().length === 3 && !$('.folder-picker'), 'cancel left a duplicate entry');
     folderCalls = [];
     const mode = modes()[1];
-    mode.value = 'sync';
+    mode.value = full ? 'sync' : 'lazy';
     mode.dispatchEvent(new Event('change'));
     await frame();
     const selected = document.querySelectorAll('.folder-config')[1];
@@ -326,19 +371,13 @@ async function run() {
   await frame();
   expect(chosen?.readOnly === !mixed && chosen?.ids.join(',') === '1,2,3', 'explicit folder settings');
   if (mixed) {
-    for (let i = 0; i < 40 && !$('.transfer'); i++) await frame();
+    expect(chosen.folders[1].mode === (full ? 'sync' : 'lazy'), 'wrong work mode');
     expect(
       chosen.folders[1].path === '/Reports' && chosen.folders[1].local.endsWith('/资料'),
       'wrong folder',
     );
-    expect(
-      plans === 1 && !writes && mounted && $('.onboarding .transfer') && $('.opt-in input').checked,
-      'review before library',
-    );
-    $('.transfer .actions button').click();
-    await frame();
   }
-  expect(!writes && mounted, 'cancelled preview must not write');
+  expect(!plans && !writes && mounted && !$('.transfer'), 'setup must not run a full scan or write');
   for (let i = 0; i < 40 && !$('.entry'); i++) await frame();
   for (const selector of ['.shell', '.desk', 'header', 'main', '.entry', '.toolbar', '.headline'])
     fits(selector);
@@ -371,10 +410,11 @@ async function run() {
   $('.toggle-folder').click();
   await frame();
   expect(mounted, 'independent remount');
-  if (mixed) {
+  if (mixed && !full) expect(!$('.start-folder'), 'lazy folder offered a full scan');
+  if (full) {
     $('.start-folder').click();
-    await frame();
-    expect(plans === 2 && !writes && $('.transfer'), 'review configured folder without another picker');
+    for (let i=0;i<40 && !$('.transfer');i++) await frame();
+    expect(plans === 1 && !writes && $('.transfer'), 'review configured folder without another picker');
   }
   $('.dialog .close').click();
   await frame();

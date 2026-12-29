@@ -126,8 +126,95 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     if (m !== 'transfer') panel.value = undefined;
   });
 
+  // Only an explicit full-copy request gets a scanner. Keep browsing and
+  // cancellation available while the daemon works on an isolated snapshot.
+  type Scan = { scan: string; localCount: number; remoteCount: number; compared: number };
+  const scan = ref<Scan>();
+  let scanTimer: number | undefined;
+  let generation = 0;
+  function cancelScan() {
+    const ticket = scan.value?.scan;
+    generation++;
+    window.clearTimeout(scanTimer);
+    scan.value = undefined;
+    if (ticket) void command('sync_cancel', { scan: ticket }).catch(() => {});
+  }
+  onScopeDispose(cancelScan);
+  watch(
+    () => state.value?.online,
+    (online) => {
+      if (!online) cancelScan();
+    },
+  );
+  function prepare(args: { folder: number } | { id: string }, expected: Pair) {
+    if (scan.value) {
+      dialog();
+      return;
+    }
+    const epoch = ++generation;
+    const task = 'id' in args;
+    return run(t('正在准备同步'), async () => {
+      const ticket = await command<{ scan: string }>(
+        task ? 'sync_prepare_review' : 'sync_prepare',
+        args,
+      );
+      if (generation !== epoch) {
+        void command('sync_cancel', ticket).catch(() => {});
+        return;
+      }
+      scan.value = { ...ticket, localCount: 0, remoteCount: 0, compared: 0 };
+      dialog();
+      async function pollScan() {
+        if (epoch !== generation) return;
+        try {
+          const progress = await command<Scan & { plan?: Plan }>('sync_progress', ticket);
+          if (epoch !== generation) return;
+          if (progress.scan !== ticket.scan) throw new Error(t('同步任务已变化，请刷新后重新核对。'));
+          const plan = progress.plan;
+          if (!plan) {
+            scan.value = progress;
+            scanTimer = window.setTimeout(pollScan, 400);
+            return;
+          }
+          if (
+            plan.local !== expected.local ||
+            plan.path !== expected.path ||
+            (expected.space && expected.space !== plan.space) ||
+            (task && plan.task !== args.id) ||
+            (!task && plan.task)
+          )
+            throw new Error(t('同步任务已变化，请刷新后重新核对。'));
+          const show = () => {
+            if (epoch !== generation) return;
+            // Never replace an unrelated dialog or interrupt navigation.
+            if (modal.value || busy.value) {
+              scanTimer = window.setTimeout(show, 250);
+              return;
+            }
+            scan.value = undefined;
+            panel.value = {
+              ...expected,
+              kind: 'sync',
+              spaceName: plan.spaceName || expected.spaceName,
+              plan,
+              folder: task ? undefined : args.folder,
+            };
+            dialog('transfer');
+          };
+          show();
+        } catch (e) {
+          if (epoch === generation) {
+            scan.value = undefined;
+            drive.error.value = String(e);
+          }
+        }
+      }
+      window.setTimeout(pollScan, 0);
+    });
+  }
+
   function choose(kind: Kind) {
-    if (!writable.value || place.value.section !== 'all' || busy.value) return;
+    if (scan.value || !writable.value || place.value.section !== 'all' || busy.value) return;
     return run(kind === 'sync' ? t('选择本地文件夹') : t('选择上传文件'), async () => {
       const plan = await command<Plan | { cancelled: true }>(kind + '_plan', { path: place.value.path });
       if ('cancelled' in plan) return;
@@ -144,29 +231,18 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
       (t) => t.space === row.space && t.path === row.path && t.local === s.locations?.[folder].local,
     );
     if (existing) return review(existing.id);
-    return run(t('正在准备同步'), async () => {
-      const plan = await command<Plan>('sync_plan', { folder });
-      if (
-        plan.space !== row.space ||
-        plan.local !== s.locations?.[folder]?.local ||
-        plan.path !== row.path
-      )
-        throw new Error(t('同步任务已变化，请刷新后重新核对。'));
-      panel.value = {
-        kind: 'sync',
-        path: plan.path,
-        local: plan.local,
-        spaceName: plan.spaceName,
-        plan,
-        automatic: row.automatic,
-        folder,
-      };
-      dialog('transfer');
-    });
+    const local = s.locations?.[folder]?.local;
+    if (!local) return;
+    return prepare({ folder }, { local, path: row.path, space: row.space, automatic: row.automatic });
   }
   function review(id: string) {
     const task = tasks.value.find((t) => t.id === id);
     if (!task || busy.value || !state.value?.online) return;
+    if (state.value.perFolder)
+      return prepare(
+        { id },
+        { path: task.path, local: task.local, space: task.space, spaceName: task.spaceName },
+      );
     return run(t('正在重新核对两端的变更'), async () => {
       const plan = await command<Plan>('sync_review', { id });
       if (plan.task !== id || plan.local !== task.local || plan.path !== task.path)
@@ -229,6 +305,8 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
   }
 
   return {
+    scan,
+    cancelScan,
     syncFolder,
     panel,
     writable,

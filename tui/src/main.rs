@@ -211,6 +211,9 @@ fn session(jobs: &Sender<Job>, replies: Receiver<Result<Reply, String>>) -> Resu
                 if tiny && k.code == KeyCode::Char('q') {
                     break;
                 }
+                if browser.busy.is_some() && k.code == KeyCode::Esc {
+                    browser.cancel_scan();
+                }
                 if browser.busy.is_some() && k.code == KeyCode::Char('Y') {
                     browser.stop_after_current();
                 }

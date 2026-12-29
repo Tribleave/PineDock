@@ -70,7 +70,7 @@ export type ReleaseInfo = {
   failed: boolean;
   message: string;
 };
-export type FolderMode = 'mount' | 'sync' | 'upload' | 'browse';
+export type FolderMode = 'mount' | 'lazy' | 'sync' | 'upload' | 'browse';
 export type Link = {
   name: string;
   space: string;
@@ -125,6 +125,9 @@ export type State = SyncStatus & {
     untracked?: number;
   };
   evictionEpoch?: number;
+  pendingEdits?: number;
+  recoveryFolder?: string;
+  historyFolder?: string;
   activity: { time: string; message: string }[];
 };
 type Place = { section: Section; path: string };
@@ -187,6 +190,18 @@ export function useDrive() {
     if (next === 'prefs' && state.value) channels.value = state.value.channels;
     if (next === 'prefs' && state.value) limit.value = state.value.stats.limit / gib;
     if (next !== 'preview') preview.value = undefined;
+    // Saves can happen entirely outside this UI, e.g. from a terminal.
+    const current = state.value;
+    if (next === 'mount' && current?.perFolder) {
+      void command<State>('state')
+        .then((latest) => {
+          if (state.value !== current || modal.value !== 'mount') return;
+          current.pendingEdits = latest.pendingEdits;
+          current.historyFolder = latest.historyFolder;
+          current.recoveryFolder = latest.recoveryFolder;
+        })
+        .catch(() => {});
+    }
   }
   let generation = 0;
   async function run(label: string, task: () => Promise<void>) {

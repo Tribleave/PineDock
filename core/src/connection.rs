@@ -257,6 +257,7 @@ struct Pending {
 }
 #[derive(Default)]
 pub struct Setup {
+    pub(super) auth_code: Option<u32>,
     pending: Option<Pending>,
     endpoint: Option<Endpoint>,
     login: Option<Login>,
@@ -361,7 +362,12 @@ impl Endpoint {
             started: Instant::now(),
         })
     }
-    fn authenticate(&self, pending: &Pending, otp: &str) -> Result<Option<Login>> {
+    fn authenticate(
+        &self,
+        pending: &Pending,
+        otp: &str,
+        auth_code: &mut Option<u32>,
+    ) -> Result<Option<Login>> {
         if self.created.elapsed() > LIFETIME {
             return Err(tr(EXPIRED).into());
         }
@@ -371,6 +377,7 @@ impl Endpoint {
             otp.to_owned(),
             pending.channels,
             self.expected.as_ref(),
+            auth_code,
         )?
         else {
             return Ok(None);
@@ -396,6 +403,7 @@ impl Setup {
             .is_some_and(|s| s.created.elapsed() > LIFETIME)
         {
             self.endpoint = None;
+            self.auth_code = None;
         }
         if self.endpoint.is_none()
             || self
@@ -443,7 +451,8 @@ impl Setup {
             endpoint.credentials(kw, channels)?
         };
         let otp = kw["otp"].as_str().unwrap_or_default().trim();
-        let Some(login) = endpoint.authenticate(&pending, otp)? else {
+        self.auth_code = None;
+        let Some(login) = endpoint.authenticate(&pending, otp, &mut self.auth_code)? else {
             self.pending = Some(pending);
             return Ok(json!({"otpRequired":true, "invalidOtp":!otp.is_empty()}));
         };
@@ -531,7 +540,11 @@ impl Setup {
         let endpoint = Endpoint::manual(kw)?;
         let pending = endpoint.credentials(kw, engine.settings.channels)?;
         let login = endpoint
-            .authenticate(&pending, kw["otp"].as_str().unwrap_or_default().trim())?
+            .authenticate(
+                &pending,
+                kw["otp"].as_str().unwrap_or_default().trim(),
+                &mut self.auth_code,
+            )?
             .ok_or(tr("请输入动态验证码。"))?;
         drop(pending);
         let spaces = login.spaces.clone();

@@ -379,7 +379,9 @@ pub fn draw(f: &mut Frame, b: &mut Browser) {
             put(f, x, last + 1, width, &fit(&detail, width, true), fg(DIM));
         }
     }
-    if let Some(busy) = b.busy {
+    if let Some(label) = b.scan_label() {
+        put(f, x, bottom, width, &fit(label, width, false), strong(MINT));
+    } else if let Some(busy) = b.busy {
         let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         put(
             f,
@@ -844,7 +846,7 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 x,
                 y + 1,
                 width,
-                tr("1 按需只读   2 双向同步   3 仅浏览   4 手动上传"),
+                tr("1 按需只读   2 按需双向   3 仅浏览   4 手动上传   5 全量双向"),
                 fg(SKY),
             );
             for (j, l) in draft.links.iter().enumerate().skip(start).take(cap) {

@@ -60,7 +60,14 @@ fn directory(path: &Path) -> Result<File> {
     )
 }
 
-pub(super) fn digest(path: &Path, mut copy: Option<&mut File>) -> Result<Local> {
+pub(super) fn digest(path: &Path, copy: Option<&mut File>) -> Result<Local> {
+    digest_progress(path, copy, None)
+}
+fn digest_progress(
+    path: &Path,
+    mut copy: Option<&mut File>,
+    progress: Option<&scan::Progress>,
+) -> Result<Local> {
     let mut file = local(no_links().open(path))?;
     let meta = local(file.metadata())?;
     if !meta.is_file() {
@@ -71,6 +78,9 @@ pub(super) fn digest(path: &Path, mut copy: Option<&mut File>) -> Result<Local> 
     let mut buf = vec![0; 128 * 1024];
     let mut size = 0;
     loop {
+        if let Some(p) = progress {
+            p.check()?;
+        }
         let n = local(file.read(&mut buf))?;
         if n == 0 {
             break;
@@ -202,12 +212,12 @@ impl ScanCache {
         self.hashes
     }
 
-    fn read(&mut self, path: &Path) -> Result<Local> {
+    fn read(&mut self, path: &Path, region: &Region) -> Result<Local> {
         #[cfg(test)]
         {
             self.hashes += 1;
         }
-        digest(path, None)
+        digest_progress(path, None, region.progress.as_deref())
     }
 }
 
@@ -363,12 +373,13 @@ impl Tree {
         let mut found = BTreeMap::new();
         if let Some(name) = single {
             let (_parent, path) = self.target(name)?;
-            found.insert(name.into(), cache.read(&path)?);
+            found.insert(name.into(), cache.read(&path, region)?);
             return Ok(found);
         }
         let reuse = trusted_fs(&self.root);
         let mut pending = vec![(String::new(), 0usize)];
         while let Some((prefix, depth)) = pending.pop() {
+            region.check()?;
             let handle = if prefix.is_empty() {
                 local(self.root.try_clone())?
             } else {
@@ -382,6 +393,9 @@ impl Tree {
                 return Err(CHANGED.into());
             }
             for entry in local(fs::read_dir(fd(&handle)))? {
+                if let Some(progress) = &region.progress {
+                    progress.local()?;
+                }
                 let entry = local(entry)?;
                 let name = entry
                     .file_name()
@@ -415,7 +429,7 @@ impl Tree {
                             }) {
                                 hit
                             } else {
-                                let value = cache.read(&entry.path())?;
+                                let value = cache.read(&entry.path(), region)?;
                                 if Stamp::new(&local(entry.path().symlink_metadata())?) != stamp {
                                     return Err(CHANGED.into());
                                 }
@@ -430,7 +444,7 @@ impl Tree {
                         value
                     } else {
                         cache.entries.remove(&rel);
-                        cache.read(&entry.path())?
+                        cache.read(&entry.path(), region)?
                     }
                 } else {
                     Local::Skip

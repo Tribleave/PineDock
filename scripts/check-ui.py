@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Exercise the built Vue app with an isolated WebKitGTK view and synthetic IPC."""
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -42,10 +43,11 @@ def timeout():
     return False
 
 
-for fixture_name, width, height in [
+cases = [
     ("ui-connect.js", 212, 480),
     ("ui-connect.js", 225, 921),
     ("ui-connect.js", 375, 720),
+    ("ui-connect.js", 501, 968),
     ("ui-connect.js", 520, 360),
     ("ui-connect.js", 750, 930),
     ("ui-connect.js", 800, 990),
@@ -55,7 +57,16 @@ for fixture_name, width, height in [
     ("ui-connect.js", 1220, 820),
     ("ui-check.js", 1220, 820),
     ("ui-pdf.js", 820, 660),
-]:
+]
+# Each WebKitGTK process owns an ephemeral context. Reusing a single GTK
+# main loop for many independent contexts can stall later web processes.
+if len(sys.argv) == 1:
+    for index in range(len(cases)):
+        subprocess.run([sys.executable, "-B", __file__, str(index)], check=True, timeout=60)
+    sys.exit(0)
+
+for fixture_name, width, height in [cases[int(sys.argv[1])]]:
+    print(f"Running {fixture_name} {width} × {height}", flush=True)
     passed = False
     fixture = (scripts / fixture_name).read_text()
     reader = fixture_name == "ui-pdf.js"
@@ -74,6 +85,10 @@ for fixture_name, width, height in [
     window.add(view)
     window.show_all()
     view.connect("notify::title", changed)
+    def terminated(_view, reason):
+        print("WebKitGTK process terminated:", reason.value_nick, file=sys.stderr)
+        Gtk.main_quit()
+    view.connect("web-process-terminated", terminated)
     if reader:
         view.get_settings().set_allow_file_access_from_file_urls(True)
     view.load_html(html, (dist.parent if reader else dist).as_uri() + "/")
@@ -83,3 +98,4 @@ for fixture_name, width, height in [
         sys.exit(1)
     GLib.source_remove(timer)
     window.destroy()
+    del view, window

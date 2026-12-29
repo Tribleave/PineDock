@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-//! Linux-only, optional read-only FUSE bridge. No FUSE link dependency for the UI.
-use crate::i18n::tr;
+//! Linux-only, optional on-demand FUSE bridge. No FUSE link dependency for the UI.
+use crate::{i18n::tr, shared::writeback::Editor};
 
 use libc::{EINVAL, EIO, EISDIR, ENOENT, ENOMEM, EOVERFLOW};
 use libloading::Library;
@@ -58,7 +58,7 @@ impl Bridge {
         unsafe {
             let lib = Library::new(path)?;
             Ok(Self {
-                mount: *lib.get(b"pd_mount_v3")?,
+                mount: *lib.get(b"pd_mount_v4")?,
                 serve: *lib.get(b"pd_loop")?,
                 stop: *lib.get(b"pd_stop")?,
                 close: *lib.get(b"pd_close")?,
@@ -131,9 +131,20 @@ struct Callbacks {
     open: unsafe extern "C" fn(Context, u64) -> c_int,
     read: unsafe extern "C" fn(Context, *const c_char, u64, Handle, usize, i64) -> c_int,
     release: unsafe extern "C" fn(Context, u64) -> c_int,
+    writable: c_int,
+    begin: unsafe extern "C" fn(Context, *const c_char, u64, c_int, c_int) -> c_int,
+    write: unsafe extern "C" fn(Context, u64, Context, usize, i64) -> c_int,
+    truncate: unsafe extern "C" fn(Context, u64, i64) -> c_int,
+    flush: unsafe extern "C" fn(Context, u64) -> c_int,
+    mkdir: unsafe extern "C" fn(Context, *const c_char) -> c_int,
+    rename: unsafe extern "C" fn(Context, *const c_char, *const c_char, u32) -> c_int,
+    unlink: unsafe extern "C" fn(Context, *const c_char) -> c_int,
 }
 
 pub(crate) trait Source: Send + Sync {
+    fn editor(&self) -> Option<&Editor> {
+        None
+    }
     fn list(&self, path: &str) -> Result<Vec<Value>, c_int>;
     fn open(&self, path: &str) -> Result<File, c_int>;
 }
@@ -236,6 +247,7 @@ struct Registration {
     ready: mpsc::Sender<bool>,
     directories: Mutex<Directories>,
     files: Mutex<HashMap<u64, OpenFile>>,
+    namespace: Mutex<()>,
     stopping: AtomicBool,
 }
 
@@ -249,14 +261,35 @@ impl Registration {
                 open: register,
                 read,
                 release,
+                writable: i32::from(source.editor().is_some()),
+                begin,
+                write,
+                truncate,
+                flush,
+                mkdir,
+                rename,
+                unlink,
             },
             source,
             emit,
             ready,
             directories: Mutex::default(),
+            namespace: Mutex::new(()),
             stopping: AtomicBool::new(false),
             files: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn editor(&self) -> Result<&Editor, c_int> {
+        self.active()?;
+        self.source.editor().ok_or(libc::EROFS)
+    }
+
+    fn change(&self, f: impl FnOnce(&Editor) -> Result<(), c_int>) -> Result<c_int, c_int> {
+        let _namespace = lock(&self.namespace)?;
+        let result = f(self.editor()?);
+        *lock(&self.directories)? = Directories::default();
+        result.map(|_| 0)
     }
 
     fn active(&self) -> Result<(), c_int> {
@@ -327,7 +360,19 @@ unsafe extern "C" fn lookup(ctx: Context, raw: *const c_char, out: *mut Metadata
     guard(|| {
         let reg = unsafe { &*ctx.cast::<Registration>() };
         let path = unsafe { path_of(raw) }?;
-        let meta = if path == "/" {
+        let pending = reg
+            .source
+            .editor()
+            .map(|editor| editor.metadata(path))
+            .transpose()?
+            .flatten();
+        let meta = if let Some((size, mtime)) = pending {
+            Metadata {
+                directory: 0,
+                size,
+                mtime,
+            }
+        } else if path == "/" {
             Metadata {
                 directory: 1,
                 ..Default::default()
@@ -392,8 +437,8 @@ unsafe extern "C" fn read(
             return Ok(0);
         }
         reg.active()?;
-        let slot = lock(&reg.files)?.get(&id).cloned().ok_or(libc::EBADF)?;
-        let file = {
+        let slot = lock(&reg.files)?.get(&id).cloned();
+        let file = if let Some(slot) = slot {
             let mut current = lock(&slot)?;
             if let Some(file) = current.as_ref() {
                 file.clone()
@@ -403,6 +448,8 @@ unsafe extern "C" fn read(
                 *current = Some(file.clone());
                 file
             }
+        } else {
+            Arc::new(reg.source.editor().ok_or(libc::EBADF)?.reader(id)?)
         };
         // pread accepts uninitialized output and doesn't share a seek cursor.
         loop {
@@ -423,8 +470,84 @@ unsafe extern "C" fn read(
 unsafe extern "C" fn release(ctx: Context, id: u64) -> c_int {
     guard(|| {
         let reg = unsafe { &*ctx.cast::<Registration>() };
-        lock(&reg.files)?.remove(&id);
+        if lock(&reg.files)?.remove(&id).is_none()
+            && let Some(editor) = reg.source.editor()
+        {
+            editor.release(id)?;
+            *lock(&reg.directories)? = Directories::default();
+        }
         Ok(0)
+    })
+}
+
+unsafe extern "C" fn begin(
+    ctx: Context,
+    raw: *const c_char,
+    id: u64,
+    flags: c_int,
+    create: c_int,
+) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        let path = unsafe { path_of(raw) }?;
+        reg.change(|editor| editor.begin(path, id, flags, create != 0))
+    })
+}
+unsafe extern "C" fn write(ctx: Context, id: u64, buf: Context, len: usize, offset: i64) -> c_int {
+    guard(|| {
+        if buf.is_null() || offset < 0 || len > c_int::MAX as usize {
+            return Err(EINVAL);
+        }
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) };
+        reg.editor()?.write(id, bytes, offset as u64)?;
+        Ok(len as c_int)
+    })
+}
+unsafe extern "C" fn truncate(ctx: Context, id: u64, len: i64) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        reg.editor()?
+            .truncate(id, u64::try_from(len).map_err(|_| EINVAL)?)?;
+        Ok(0)
+    })
+}
+unsafe extern "C" fn flush(ctx: Context, id: u64) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        if lock(&reg.files)?.contains_key(&id) {
+            return Ok(0);
+        }
+        let result = reg.editor()?.flush(id);
+        *lock(&reg.directories)? = Directories::default();
+        result.map(|_| 0)
+    })
+}
+unsafe extern "C" fn mkdir(ctx: Context, raw: *const c_char) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        let path = unsafe { path_of(raw) }?;
+        reg.change(|editor| editor.mkdir(path))
+    })
+}
+unsafe extern "C" fn rename(
+    ctx: Context,
+    from: *const c_char,
+    to: *const c_char,
+    flags: u32,
+) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        let from = unsafe { path_of(from) }?;
+        let to = unsafe { path_of(to) }?;
+        reg.change(|editor| editor.rename(from, to, flags))
+    })
+}
+unsafe extern "C" fn unlink(ctx: Context, raw: *const c_char) -> c_int {
+    guard(|| {
+        let reg = unsafe { &*ctx.cast::<Registration>() };
+        let path = unsafe { path_of(raw) }?;
+        reg.change(|editor| editor.unlink(path))
     })
 }
 
@@ -580,6 +703,22 @@ impl Mount {
     }
 
     pub fn stop(&mut self) -> Result<(), String> {
+        if let Some((session, worker)) = &self.worker
+            && !worker.is_finished()
+            && let Some(editor) = session.registration.source.editor()
+        {
+            // Lock out new writer registrations until the stop flag is visible.
+            let message = tr("请先关闭正在编辑的文件。");
+            let _guard = session
+                .registration
+                .namespace
+                .try_lock()
+                .map_err(|_| message)?;
+            if !editor.idle() {
+                return Err(message.into());
+            }
+            editor.seal();
+        }
         self.stop_with_timeout(Duration::from_secs(2))
     }
 
@@ -624,7 +763,7 @@ impl Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let _ = self.stop_with_timeout(Duration::from_secs(2));
     }
 }
 

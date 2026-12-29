@@ -71,6 +71,11 @@ pub(crate) enum Source {
     Drive(Arc<Drive>),
 }
 
+pub(crate) enum Upload<'a> {
+    Paired(Option<DownloadBasis>),
+    Mounted(&'a Path),
+}
+
 pub(crate) struct Drive {
     session: ReadSession,
     writes: HashMap<String, WriteRoot>,
@@ -151,6 +156,7 @@ impl Drive {
         otp: String,
         channels: usize,
         expected: Option<&sproto::client::KnownServer>,
+        auth_code: &mut Option<u32>,
     ) -> Result<Option<(Self, Vec<Space>)>> {
         let runtime = local(
             tokio::runtime::Builder::new_multi_thread()
@@ -176,7 +182,19 @@ impl Drive {
             expected,
         )) {
             Ok(client) => client,
-            Err(Error::VerificationRequired) => return Ok(None),
+            Err(Error::VerificationRequired { code }) => {
+                *auth_code = Some(code);
+                return Ok(None);
+            }
+            Err(Error::AuthenticationRejected { code, credentials }) => {
+                *auth_code = Some(code);
+                let message = if credentials {
+                    tr("账号或密码不正确")
+                } else {
+                    tr("登录被拒绝")
+                };
+                return Err(format!("{message} (Drive {code:#06x})"));
+            }
             Err(error) => return Err(safe(error).into()),
         };
         let mut observer = Observer::new(client.clone());
@@ -384,8 +402,8 @@ impl Source {
         expected: Option<&Node>,
         staged: &Path,
         parent: Option<&str>,
-        basis: Option<DownloadBasis>,
-    ) -> Result<Node> {
+        mode: Upload<'_>,
+    ) -> Result<(Node, Option<String>)> {
         check_path(path)?;
         let (d, root) = self.write_target(space)?;
         let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
@@ -402,14 +420,29 @@ impl Source {
         if !local(file.metadata())?.is_file() {
             return Err(tr("只能上传普通文件。").into());
         }
-        let n = d
-            .runtime
-            .block_on(
-                d.session
-                    .upload_version_at(root, path, base, file, parent, basis),
-            )
-            .map_err(safe)?;
-        d.node(view, n)
+        let (n, digest) = match mode {
+            Upload::Paired(basis) => {
+                let n = d
+                    .runtime
+                    .block_on(
+                        d.session
+                            .upload_version_at(root, path, base, file, parent, basis),
+                    )
+                    .map_err(safe)?;
+                (n, None)
+            }
+            Upload::Mounted(readback) => {
+                let (n, digest) = d
+                    .runtime
+                    .block_on(
+                        d.session
+                            .upload_for_mount(root, path, base, file, parent, readback),
+                    )
+                    .map_err(safe)?;
+                (n, Some(digest))
+            }
+        };
+        Ok((d.node(view, n)?, digest))
     }
 
     pub fn rename(
@@ -531,7 +564,14 @@ mod tests {
             assert!(source.mkdir("home", "/new", None).is_err());
             assert!(
                 source
-                    .upload("home", "/new", None, Path::new("unused"), None, None)
+                    .upload(
+                        "home",
+                        "/new",
+                        None,
+                        Path::new("unused"),
+                        None,
+                        Upload::Paired(None)
+                    )
                     .is_err()
             );
         }

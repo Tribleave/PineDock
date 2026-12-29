@@ -343,7 +343,10 @@ fn accept(
         Err(tr("客户端与后台服务版本不同，请先停止旧版服务。").into())
     } else {
         match mode {
-            Mode::Stop => return Ok(Some(stream)),
+            Mode::Stop => match app.mount.stop() {
+                Ok(()) => return Ok(Some(stream)),
+                Err(message) => Err(message),
+            },
             Mode::Status => command(app, "sync_status", json!({})).and_then(|mut status| {
                 let state = app.call("state", json!({}))?;
                 for key in [
@@ -355,9 +358,15 @@ fn accept(
                     "mountpoint",
                     "locations",
                     "perFolder",
+                    "pendingEdits",
                     "folderWatch",
                 ] {
                     status[key] = state[key].clone();
+                }
+                // A numeric reply helps diagnose version-specific challenges.
+                // Keep names, secrets and server-supplied reasons out of status.
+                if let Some(code) = app.setup.auth_code {
+                    status["loginCode"] = json!(format!("{code:#06x}"));
                 }
                 status["version"] = json!(VERSION);
                 status["attached"] = json!(ui.is_some());

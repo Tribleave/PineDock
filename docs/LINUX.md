@@ -16,12 +16,12 @@
 
 ### 下载与校验
 
-从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.8.1-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
+从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.9.0-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
 
 ```sh
-grep '  PineDock-0.8.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.8.1-linux-x86_64.tar.gz
-cd PineDock-0.8.1-linux-x86_64
+grep '  PineDock-0.9.0-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.9.0-linux-x86_64.tar.gz
+cd PineDock-0.9.0-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux
 ```
@@ -99,5 +99,7 @@ make test
 ### 升级后重新设置文件夹
 
 连接页会显示当前版本，终端可运行 `pinedock --version` 核对。更新程序会保留已有的目录配置和缓存。若旧配置仍使用共享挂载，先卸载，再进入「文件夹设置」→「重新连接并设置」。登录后按空间选择工作模式和完整本机路径。
+
+0.9 将旧版「双向同步」显示为「全量双向」。登录时不会自动对比。需要按需编辑时，请在「文件夹设置」选择「按需双向」和一个独立的空目录。挂载库和可执行程序必须一同升级。
 
 独立运行的桌面和终端客户端收到 SIGTERM 时会正常退出并释放挂载。连接后台服务的窗口退出时，挂载继续由后台服务维护。强制结束进程（SIGKILL）无法进行退出清理。

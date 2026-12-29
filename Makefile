@@ -39,6 +39,7 @@ check-connect:
 check-mount:
 	python3 scripts/check-connect.py --mount
 	python3 scripts/check-mount.py
+	python3 scripts/check-lazy.py
 
 install:
 	./packaging/install.sh

@@ -28,6 +28,7 @@ mod disk;
 mod events;
 mod jobs;
 mod moves;
+mod scan;
 mod watch;
 use jobs::{Job, Region};
 #[cfg(test)]
@@ -164,7 +165,15 @@ impl Remote for Session {
         basis: Option<DownloadBasis>,
     ) -> Result<Node> {
         self.source
-            .upload(&self.space, path, expected, file, parent, basis)
+            .upload(
+                &self.space,
+                path,
+                expected,
+                file,
+                parent,
+                crate::source::Upload::Paired(basis),
+            )
+            .map(|(node, _)| node)
     }
     fn mkdir(&self, path: &str, parent: Option<&str>) -> Result<Node> {
         self.source.mkdir(&self.space, path, parent)
@@ -181,6 +190,16 @@ struct Pair {
     remote_root: String,
 }
 impl Pair {
+    fn overlaps(&self, p: &Pair) -> bool {
+        let a = Path::new(&self.path);
+        let b = Path::new(&p.path);
+        self.local.starts_with(&p.local)
+            || p.local.starts_with(&self.local)
+            || self.device == p.device
+            || (self.scope == p.scope
+                && (a.starts_with(b) || b.starts_with(a) || self.remote_root == p.remote_root))
+    }
+
     fn dir(&self) -> &Path {
         if self.single {
             self.local.parent().expect("file has parent")
@@ -273,7 +292,11 @@ fn scan_remote(
     let mut pending = vec![(String::new(), 0)];
     let mut ids = HashSet::new();
     while let Some((prefix, depth)) = pending.pop() {
+        region.check()?;
         for n in remote.list(&join(&pair.path, &prefix))? {
+            if let Some(progress) = &region.progress {
+                progress.remote()?;
+            }
             if pair.name().is_some_and(|name| name != n.name) || (!pair.single && hidden(&n.name)) {
                 continue;
             }
@@ -657,10 +680,12 @@ impl Plan {
             journal,
             changes: moves::Changes::default(),
         };
-        plan.classify(remote, root, region.full)?;
+        plan.classify(remote, root, region)?;
         Ok(plan)
     }
-    fn classify(&mut self, remote: &impl Remote, root: &Path, full: bool) -> Result<()> {
+    fn classify(&mut self, remote: &impl Remote, root: &Path, region: &Region) -> Result<()> {
+        region.check()?;
+        let full = region.full;
         use Action::*;
         let mut blocked = HashSet::<String>::new();
         let selected = (!full).then(|| self.disk.keys().chain(self.cloud.keys()).collect());
@@ -673,6 +698,9 @@ impl Plan {
         let excluded = self.discover_moves(&holds, remote, root)?;
         let paths: BTreeSet<_> = self.disk.keys().chain(self.cloud.keys()).collect();
         for rel in paths {
+            if let Some(progress) = &region.progress {
+                progress.compared()?;
+            }
             if excluded.contains_or_below(rel) {
                 continue;
             }
@@ -1003,6 +1031,7 @@ struct Review {
 #[derive(Default)]
 pub(super) struct Coordinator {
     pending: Option<Review>,
+    scan: Option<scan::Scan>,
     tasks: Vec<Job>,
     // One shared transport, with immutable view bindings per approved scope.
     origins: BTreeMap<String, Session>,
@@ -1054,6 +1083,7 @@ impl Coordinator {
         !self.tasks.is_empty()
     }
     pub fn detach(&mut self) {
+        self.scan = None;
         self.pending = None;
     }
     pub fn stop(&mut self) {
@@ -1095,8 +1125,11 @@ impl Coordinator {
         if action == "sync_stop" {
             return self.remove(kw);
         }
+        if matches!(action, "sync_progress" | "sync_cancel") {
+            return self.progress(kw, action == "sync_cancel");
+        }
         let bound = match action {
-            "sync_review" | "sync_tick" => {
+            "sync_review" | "sync_prepare_review" | "sync_tick" => {
                 let id = kw.get("id").and_then(Value::as_str);
                 self.tasks
                     .iter()
@@ -1113,6 +1146,9 @@ impl Coordinator {
             _ => None,
         };
         let origin = bound.unwrap_or(session).clone();
+        if matches!(action, "sync_prepare" | "sync_prepare_review") {
+            return self.prepare(kw, origin, root, mount, action == "sync_prepare_review");
+        }
         let scope = Self::scope(&origin)?;
         self.affected = Some(origin.scope.clone());
         self.origins.insert(scope.clone(), origin.clone());
@@ -1166,6 +1202,25 @@ impl Coordinator {
         };
         self.tasks[index].tick(scope, remote, root, now, false)
     }
+    fn stage_plan(&mut self, plan: Plan, task: Option<String>) -> Result<Value> {
+        self.sequence = self.sequence.wrapping_add(1);
+        let id = hash(&(
+            &plan.fingerprint,
+            self.sequence,
+            std::time::SystemTime::now(),
+        ))?;
+        let mut result = plan.preview(&id);
+        if let Some(task) = &task {
+            result["task"] = json!(task);
+        }
+        self.pending = Some(Review {
+            id,
+            task,
+            created: Instant::now(),
+            plan,
+        });
+        Ok(result)
+    }
     fn handle(
         &mut self,
         action: &str,
@@ -1177,7 +1232,7 @@ impl Coordinator {
         let (root, mount) = dirs;
         match action {
             "upload_plan" | "sync_plan" | "sync_review" => {
-                self.pending = None;
+                self.detach();
                 let (pair, task) = if action == "sync_review" {
                     let id = field(kw, "id")?;
                     let job = self
@@ -1204,23 +1259,7 @@ impl Coordinator {
                     .into());
                 }
                 let plan = Plan::build(pair, remote, root, None, &mut Region::all())?;
-                self.sequence = self.sequence.wrapping_add(1);
-                let id = hash(&(
-                    &plan.fingerprint,
-                    self.sequence,
-                    std::time::SystemTime::now(),
-                ))?;
-                let mut result = plan.preview(&id);
-                if let Some(task) = &task {
-                    result["task"] = json!(task);
-                }
-                self.pending = Some(Review {
-                    id,
-                    task,
-                    created: Instant::now(),
-                    plan,
-                });
-                Ok(result)
+                self.stage_plan(plan, task)
             }
             "sync_apply" => {
                 let mut review = self.pending.take().ok_or(tr(EXPIRED))?;

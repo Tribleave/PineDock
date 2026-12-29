@@ -114,7 +114,9 @@ impl Job {
     pub fn label(&self) -> &'static str {
         match self.action {
             "upload_plan" => tr("正在检查上传目标"),
-            "sync_plan" => tr("正在比较本机与云端目录"),
+            "sync_plan" | "sync_prepare" | "sync_prepare_review" | "sync_progress" => {
+                tr("正在比较本机与云端目录")
+            }
             "sync_review" => tr("正在核对同步任务"),
             "sync_apply" => tr("正在执行传输计划"),
             "sync_status" => tr("正在查询同步状态"),
@@ -133,7 +135,7 @@ impl Job {
     }
 
     pub fn execute(
-        self,
+        mut self,
         mut call: impl FnMut(&str, Value) -> Result<Value, String>,
     ) -> Result<Reply, String> {
         if matches!(self.action, "connect" | "verify_otp") {
@@ -155,6 +157,48 @@ impl Job {
                 view: self.view,
                 operation_error: None,
             });
+        }
+        let mut prepared = None;
+        if matches!(
+            self.action,
+            "sync_prepare" | "sync_prepare_review" | "sync_progress" | "sync_cancel"
+        ) {
+            let mut response = call(
+                self.action,
+                if self.action == "sync_progress" {
+                    json!({"scan":self.kw["scan"]})
+                } else {
+                    self.kw.clone()
+                },
+            )?;
+            if self.action != "sync_cancel"
+                && (text(&response["scan"]).is_empty()
+                    || (self.action == "sync_progress" && self.kw["scan"] != response["scan"]))
+            {
+                return Err(tr("同步任务编号无效。").into());
+            }
+            if self.action == "sync_progress" && response["plan"].is_object() {
+                self.kw = self.kw["target"].take();
+                self.action = if self.kw["folder"].is_u64() {
+                    "sync_plan"
+                } else {
+                    "sync_review"
+                };
+                prepared = Some(response["plan"].take());
+            } else {
+                if matches!(self.action, "sync_prepare" | "sync_prepare_review") {
+                    response["target"] = self.kw;
+                }
+                return Ok(Reply {
+                    action: self.action,
+                    result: response,
+                    state: None,
+                    listing: Ok(Listing::Keep),
+                    path: self.path,
+                    view: self.view,
+                    operation_error: None,
+                });
+            }
         }
         let preview_path = if self.action == "preview" {
             Some(clean(text(&self.kw["path"])))
@@ -183,7 +227,9 @@ impl Job {
         let task = (self.action == "sync_review").then(|| self.kw["id"].clone());
         let transfer = self.action == "sync_apply";
         let mut operation_error = None;
-        let mut result = if self.action.is_empty() || self.action == "activity" {
+        let mut result = if let Some(plan) = prepared {
+            plan
+        } else if self.action.is_empty() || self.action == "activity" {
             Value::Null
         } else {
             match call(self.action, if signal { json!({}) } else { self.kw }) {
@@ -530,13 +576,23 @@ pub enum Dialog {
     },
 }
 
+struct Scan {
+    id: String,
+    target: Value,
+    next: Instant,
+    polling: bool,
+    cancel: bool,
+    label: String,
+}
+
 pub struct Browser {
+    scan: Option<Scan>,
     next_status: Option<Instant>,
     next_signal: Option<Instant>,
     last_list: Instant,
     revision: u64,
     pub draft: Draft,
-    startup: std::collections::VecDeque<Option<usize>>,
+    mount_after_login: bool,
     stop_pending: bool,
     pub state: Value,
     pub entries: Vec<Value>,
@@ -559,12 +615,13 @@ pub struct Browser {
 impl Default for Browser {
     fn default() -> Self {
         Self {
+            scan: None,
             next_status: None,
             next_signal: None,
             last_list: Instant::now(),
             revision: 0,
             draft: Draft::default(),
-            startup: Default::default(),
+            mount_after_login: false,
             stop_pending: false,
             state: Value::Null,
             entries: vec![],
@@ -598,9 +655,9 @@ impl Browser {
                 && row["path"] == t["path"]
                 && t["local"] == self.state["locations"][i]["local"]
         }) {
-            return self.job("sync_review", json!({"id":task["id"]}));
+            return self.job("sync_prepare_review", json!({"id":task["id"]}));
         }
-        self.job("sync_plan", json!({"folder":i}))
+        self.job("sync_prepare", json!({"folder":i}))
     }
 
     fn manage(&mut self) {
@@ -625,6 +682,16 @@ impl Browser {
 
     // Scheduling lives in the engine. Read task status only when idle, and
     // never interrupt an unapproved plan or form.
+    pub fn scan_label(&self) -> Option<&str> {
+        self.scan.as_ref().map(|s| s.label.as_str())
+    }
+
+    pub fn cancel_scan(&mut self) {
+        if let Some(scan) = &mut self.scan {
+            scan.cancel = true;
+        }
+    }
+
     pub fn automatic_job(&mut self, now: Instant) -> Option<Job> {
         if self.busy.is_some() {
             return None;
@@ -633,10 +700,20 @@ impl Browser {
             return Some(self.job("sync_stop", json!({})));
         }
         if self.dialog.is_none() {
-            if let Some(row) = self.startup.pop_front() {
-                return Some(
-                    row.map_or_else(|| self.job("mount", json!({})), |i| self.sync_folder(i)),
-                );
+            if let Some(scan) = &mut self.scan {
+                if scan.cancel {
+                    let id = scan.id.clone();
+                    self.scan = None;
+                    return Some(self.job("sync_cancel", json!({"scan":id})));
+                }
+                if scan.next <= now {
+                    scan.polling = true;
+                    let args = json!({"scan":scan.id,"target":scan.target});
+                    return Some(self.job("sync_progress", args));
+                }
+            }
+            if std::mem::take(&mut self.mount_after_login) {
+                return Some(self.job("mount", json!({})));
             }
             if self.view == View::Files && self.next_signal.is_some_and(|due| due <= now) {
                 self.next_signal = Some(now + Duration::from_secs(2));
@@ -748,6 +825,9 @@ impl Browser {
     }
 
     pub fn complete(&mut self, reply: Result<Reply, String>) {
+        if reply.is_err() && self.scan.as_ref().is_some_and(|s| s.polling) {
+            self.scan = None;
+        }
         self.busy = None;
         let mut r = match reply {
             Ok(r) => r,
@@ -756,6 +836,56 @@ impl Browser {
                 return;
             }
         };
+        if r.action == "sync_cancel" {
+            self.scan = None;
+            self.message = tr("扫描已取消").into();
+            return;
+        }
+        if matches!(
+            r.action,
+            "sync_prepare" | "sync_prepare_review" | "sync_progress"
+        ) {
+            let mut scan = self
+                .scan
+                .take()
+                .filter(|s| r.action == "sync_progress" && r.result["scan"] == s.id)
+                .unwrap_or_else(|| Scan {
+                    id: text(&r.result["scan"]).to_owned(),
+                    target: r.result["target"].take(),
+                    cancel: false,
+                    polling: false,
+                    next: Instant::now(),
+                    label: String::new(),
+                });
+            scan.polling = false;
+            scan.label = trf!(
+                "Esc 取消扫描 · 本机 {} · NAS {} · 已核对 {}",
+                num(&r.result["localCount"]),
+                num(&r.result["remoteCount"]),
+                num(&r.result["compared"])
+            );
+            scan.next = Instant::now() + Duration::from_millis(450);
+            self.scan = Some(scan);
+            self.message.clear();
+            return;
+        }
+        if matches!(
+            r.action,
+            "sync_plan"
+                | "sync_review"
+                | "upload_plan"
+                | "links_save"
+                | "space"
+                | "demo"
+                | "offline"
+                | "choose_spaces"
+                | "sync_stop"
+        ) && self.scan.take().is_some_and(|s| s.cancel)
+            && matches!(r.action, "sync_plan" | "sync_review")
+        {
+            self.message = tr("扫描已取消").into();
+            return;
+        }
         let startup = self.state.is_null();
         let reset = r.operation_error.is_none()
             && matches!(r.action, "choose_spaces" | "demo" | "space" | "offline");
@@ -791,7 +921,7 @@ impl Browser {
             self.state["stats"] = r.result["stats"].take();
         }
         if reset {
-            self.startup.clear();
+            self.mount_after_login = false;
             self.revision = 0;
         }
         if !yes(&self.state["online"]) || yes(&self.state["demo"]) || !yes(&self.state["perFolder"])
@@ -1021,17 +1151,8 @@ impl Browser {
             "export" => tr("已另存副本").into(),
             "choose_spaces" => {
                 self.dialog = None;
-                if self.draft.enrolling {
-                    let links = rows(&self.state["links"]);
-                    if links.iter().any(|l| l["mode"] == "mount") {
-                        self.startup.push_back(None);
-                    }
-                    for (i, l) in links.iter().enumerate() {
-                        if l["mode"] == "sync" {
-                            self.startup.push_back(Some(i));
-                        }
-                    }
-                }
+                self.mount_after_login =
+                    self.draft.enrolling && rows(&self.state["links"]).iter().any(folders::mount);
                 self.draft = Draft::default();
                 tr("已成功连接").into()
             }
@@ -1250,6 +1371,10 @@ impl Browser {
         let code = key.code;
         self.message.clear();
         self.error = false;
+        if code == Esc && self.dialog.is_none() && self.scan.is_some() {
+            self.cancel_scan();
+            return self.automatic_job(Instant::now());
+        }
         if let Some(mut dialog) = self.dialog.take() {
             if code == Esc {
                 match dialog {
@@ -1327,7 +1452,7 @@ impl Browser {
                             self.open_form(Purpose::Location(code == Char('a')));
                             return None;
                         }
-                        Char(d @ '1'..='4') if !mounted => {
+                        Char(d @ '1'..='5') if !mounted => {
                             if let Err(e) = self.draft.mode(d, &self.state) {
                                 self.fail(e);
                             }
@@ -1348,7 +1473,7 @@ impl Browser {
                                 self.draft.index = i.min(self.draft.links.len() - 1);
                             }
                         }
-                        Char('m') if live && link["mode"] == "mount" => {
+                        Char('m') if live && folders::mount(link) => {
                             let action = if mounted { "unmount" } else { "mount" };
                             self.dialog = Some(Dialog::Folders);
                             return Some(self.job(action, json!({"folder":i})));
@@ -1471,7 +1596,14 @@ impl Browser {
                             *scroll = 0;
                         }
                         Char('r') if !id.is_empty() && yes(&self.state["online"]) => {
-                            return Some(self.job("sync_review", json!({"id":id})));
+                            return Some(self.job(
+                                if yes(&self.state["perFolder"]) {
+                                    "sync_prepare_review"
+                                } else {
+                                    "sync_review"
+                                },
+                                json!({"id":id}),
+                            ));
                         }
                         Char('x') if !id.is_empty() => {
                             let pair = &tasks[at];
@@ -1821,7 +1953,7 @@ s               切换空间
 o               断开并打开上次连接的离线副本
 Shift+C         设置共享连接数（3–16）
 Shift+L         切换语言（系统、中文、英文）
-Shift+M         设置文件夹。1 按需只读，2 双向同步，3 仅浏览，4 手动上传
+Shift+M         设置文件夹。1 按需只读，2 按需双向，3 仅浏览，4 手动上传，5 全量双向
 e / a / x       在文件夹设置中编辑位置、添加或移除映射
 m               在文件夹设置中挂载或卸载选中目录
 a               查看挂载状态、自动同步目录及冲突记录

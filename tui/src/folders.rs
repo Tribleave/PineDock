@@ -8,8 +8,12 @@ use pinedock_core::i18n::tr;
 use serde_json::{Value, json};
 use std::path::Path;
 
+pub fn mount(link: &Value) -> bool {
+    matches!(text(&link["mode"]), "mount" | "lazy")
+}
+
 pub fn writes(link: &Value) -> bool {
-    matches!(text(&link["mode"]), "sync" | "upload")
+    matches!(text(&link["mode"]), "lazy" | "sync" | "upload")
 }
 
 pub fn contains(link: &Value, state: &Value, path: &str) -> bool {
@@ -19,14 +23,15 @@ pub fn contains(link: &Value, state: &Value, path: &str) -> bool {
 pub fn title(row: &Value) -> &'static str {
     match text(&row["mode"]) {
         "mount" => tr("按需只读"),
-        "sync" => tr("双向同步"),
+        "lazy" => tr("按需双向"),
+        "sync" => tr("全量双向"),
         "upload" => tr("手动上传"),
         _ => tr("仅浏览"),
     }
 }
 
 pub fn destination(row: &Value, state: &Value) -> String {
-    if !matches!(text(&row["mode"]), "mount" | "sync") {
+    if !matches!(text(&row["mode"]), "mount" | "lazy" | "sync") {
         return String::new();
     }
     row["local"]
@@ -54,9 +59,7 @@ impl Draft {
                 if link["mode"].is_null() {
                     link["mode"] = json!("mount");
                 }
-                if (!mountable && link["mode"] == "mount")
-                    || (!yes(&space["writable"]) && writes(&link))
-                {
+                if (!mountable && mount(&link)) || (!yes(&space["writable"]) && writes(&link)) {
                     link["mode"] = json!("browse");
                     link.as_object_mut().unwrap().remove("automatic");
                     link.as_object_mut().unwrap().remove("local");
@@ -120,14 +123,15 @@ impl Draft {
         let link = &mut self.links[self.index];
         let mode = match digit {
             '1' => "mount",
-            '2' => "sync",
+            '2' => "lazy",
+            '5' => "sync",
             '3' => "browse",
             _ => "upload",
         };
-        if mode == "mount" && !text(&state["mountReason"]).is_empty() {
+        if matches!(mode, "mount" | "lazy") && !text(&state["mountReason"]).is_empty() {
             return Err(text(&state["mountReason"]).to_owned());
         }
-        if matches!(mode, "sync" | "upload")
+        if matches!(mode, "lazy" | "sync" | "upload")
             && !self
                 .spaces
                 .iter()
@@ -138,7 +142,7 @@ impl Draft {
         if link["mode"] != mode {
             link["mode"] = json!(mode);
             let fields = link.as_object_mut().unwrap();
-            if !matches!(mode, "sync" | "mount") {
+            if !matches!(mode, "sync" | "lazy" | "mount") {
                 fields.remove("local");
             }
             fields.remove("automatic");
@@ -164,7 +168,7 @@ impl Draft {
         link["path"] = json!(path);
         if dest.starts_with('/') || dest.starts_with("~/") {
             link["local"] = json!(transfers::absolute(dest)?);
-            if !matches!(text(&link["mode"]), "sync" | "mount") {
+            if !matches!(text(&link["mode"]), "sync" | "lazy" | "mount") {
                 link["mode"] = json!("mount");
             }
         } else if !dest.is_empty() && !dest.starts_with('.') && !dest.contains('/') {

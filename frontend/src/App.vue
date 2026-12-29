@@ -94,6 +94,8 @@ const {
   stale,
   choose,
   syncFolder,
+  scan,
+  cancelScan,
   review,
   apply,
   stop,
@@ -580,6 +582,18 @@ onBeforeUnmount(() => {
           >
           <button class="icon" @click="refresh" :title="t('刷新 (Ctrl+R)')"><RefreshCw /></button>
         </header>
+        <div v-if="scan" class="folder-scan">
+          <LoaderCircle class="rotating" />
+          <span role="status">{{
+            t(
+              '全量对比 · 本机 {0} · NAS {1} · 已核对 {2}',
+              scan.localCount,
+              scan.remoteCount,
+              scan.compared,
+            )
+          }}</span>
+          <button type="button" class="btn" @click="cancelScan">{{ t('取消扫描') }}</button>
+        </div>
         <main @scroll="menu = ''">
           <div class="headline">
             <h1 class="cut" :title="title">{{ title }}</h1>

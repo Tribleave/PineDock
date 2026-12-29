@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import {
+  ChevronDown,
   FolderOpen,
   FolderTree,
   Plus,
@@ -38,7 +39,7 @@ const lockedRows = new Set(
   ),
 );
 const adding = ref(false);
-const modes: FolderMode[] = ['mount', 'sync', 'browse', 'upload'];
+const modes: FolderMode[] = ['mount', 'lazy', 'browse', 'upload', 'sync'];
 const spaceFor = (row: Mapping) => props.spaces.find((s) => s.id === row.space)!;
 const local = (row: Mapping) => row.local || props.point + '/' + row.name;
 
@@ -69,7 +70,7 @@ function toggleRemote(index: number) {
 function changeMode(row: Mapping, mode: FolderMode) {
   reset();
   row.mode = mode;
-  if (mode === 'sync') row.automatic = true;
+  if (mode === 'sync') row.automatic = false;
   else delete row.automatic;
   if (!hasLocation(row)) delete row.local;
 }
@@ -126,26 +127,27 @@ async function changeLocation(row: Mapping) {
               <FolderTree /><span class="side">NAS</span
               ><bdi class="cut">{{ row.path === '/' ? t('根目录') : row.path }}</bdi>
             </button>
-            <select
-              class="folder-mode"
-              :disabled="adding"
-              :aria-label="t('工作模式')"
-              :value="row.mode"
-              @change="changeMode(row, ($event.target as HTMLSelectElement).value as FolderMode)"
-            >
-              <option
-                v-for="mode in modes"
-                :value="mode"
-                :key="mode"
-                :disabled="
-                  mode === 'mount'
-                    ? !mountable
-                    : (mode === 'sync' || mode === 'upload') && !space.writable
-                "
+            <div class="mode-select">
+              <select
+                class="folder-mode"
+                :disabled="adding"
+                :aria-label="t('工作模式')"
+                :value="row.mode"
+                @change="changeMode(row, ($event.target as HTMLSelectElement).value as FolderMode)"
               >
-                {{ modeTitle(mode) }}
-              </option>
-            </select>
+                <option
+                  v-for="mode in modes"
+                  :value="mode"
+                  :key="mode"
+                  :disabled="
+                    ((mode === 'mount' || mode === 'lazy') && !mountable) ||
+                    ((mode === 'sync' || mode === 'lazy' || mode === 'upload') && !space.writable)
+                  "
+                >
+                  {{ modeTitle(mode) }}
+                </option></select
+              ><ChevronDown aria-hidden="true" />
+            </div>
             <button
               v-if="rows.filter((l) => l.space === space.id).length > 1"
               type="button"
@@ -269,6 +271,10 @@ async function changeLocation(row: Mapping) {
   height: 15px;
 }
 .folder-config {
+  min-inline-size: 0;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--line);
   padding: 10px 12px;
   min-width: 0;
@@ -336,7 +342,28 @@ async function changeLocation(row: Mapping) {
   width: 28px;
   height: 28px;
 }
+.folder-line > * {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.mode-select {
+  position: relative;
+}
+.mode-select > svg {
+  position: absolute;
+  pointer-events: none;
+  top: 50%;
+  right: 7px;
+  width: 14px;
+  height: 14px;
+  transform: translateY(-50%);
+}
 .folder-mode {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--line);
   background: var(--base);
   color: var(--fg);
@@ -345,7 +372,7 @@ async function changeLocation(row: Mapping) {
   border-radius: 7px;
   height: 32px;
   max-width: 100%;
-  padding: 0 6px;
+  padding: 0 26px 0 8px;
   cursor: pointer;
   min-width: 0;
 }
@@ -397,7 +424,7 @@ async function changeLocation(row: Mapping) {
   .folder-line .folder-path.remote {
     flex-basis: 100%;
   }
-  .folder-mode {
+  .mode-select {
     flex: 1;
   }
   .folder-config {

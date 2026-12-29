@@ -2,6 +2,7 @@
 //! Shared by the application worker and the parallel FUSE callbacks.
 //! No directory request or transfer to the NAS runs under the SQLite mutex.
 use super::*;
+pub(crate) mod writeback;
 use crate::i18n::tr;
 use cache::{Downloaded, Prepared, Transfer};
 use std::sync::Weak;
@@ -202,6 +203,9 @@ impl Shared {
     }
 
     pub(crate) fn open_file(&self, path: &str) -> Result<File> {
+        self.open_version(path).map(|(file, _)| file)
+    }
+    fn open_version(&self, path: &str) -> Result<(File, source::Node)> {
         check_path(path)?;
         let (parent, _) = path.rsplit_once('/').ok_or(tr("文件路径无效。"))?;
         self.ensure_index(if parent.is_empty() { "/" } else { parent }, false)?;
@@ -209,7 +213,8 @@ impl Shared {
             let engine = self.lock()?;
             engine.cache.lookup(&self.scope(&engine), path, None)?
         };
-        self.acquire(&e, false)
+        let file = self.acquire(&e, false)?;
+        Ok((file, e.node))
     }
 }
 impl mount::Source for Shared {

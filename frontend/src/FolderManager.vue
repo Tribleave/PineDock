@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { ArrowLeftRight, Cloud, FolderCog, HardDrive, Pencil, LockKeyhole } from '@lucide/vue';
 import { t } from './i18n';
 import { spaceTitle, type Link, type State, type Mapping } from './drive';
-import { initialMappings, issue, modeTitle } from './folders';
+import { initialMappings, issue, modeTitle, isMount } from './folders';
 import LocalFolder from './LocalFolder.vue';
 import FolderEditor from './FolderEditor.vue';
 const props = defineProps<{ state: State; busy: boolean }>();
@@ -70,14 +70,18 @@ watch(
             <bdi>{{ spaceTitle(byId(link.space)) }}{{ link.path === '/' ? '' : ' · ' + link.path }}</bdi>
             <span class="mode" :class="{ running: location(index)?.mounted || job(index)?.active }">
               <HardDrive v-if="link.mode === 'mount'" />
-              <ArrowLeftRight v-else-if="link.mode === 'sync'" />
+              <ArrowLeftRight v-else-if="link.mode === 'sync' || link.mode === 'lazy'" />
               <Cloud v-else-if="link.mode === 'upload'" /><LockKeyhole v-else />
               {{ modeTitle(link.mode!) }}
             </span>
             <button
               class="btn toggle-folder"
-              v-if="link.mode === 'mount'"
-              :disabled="busy || (!location(index)?.mounted && !!state.mountReason)"
+              v-if="isMount(link)"
+              :disabled="
+                busy ||
+                (!location(index)?.mounted &&
+                  (!!state.mountReason || (link.mode === 'lazy' && !state.online)))
+              "
               @click="emit('toggle', location(index)?.mounted ? 'unmount' : 'mount', index)"
             >
               {{ location(index)?.mounted ? t('卸载') : t('挂载') }}
@@ -100,8 +104,16 @@ watch(
             <bdi class="path" v-else>{{ location(index)?.local }}</bdi>
           </template>
         </div>
+        <div class="mounted-location" v-if="state.recoveryFolder">
+          <strong>{{ t('待恢复的改动 · {0}', state.pendingEdits || 0) }}</strong>
+          <LocalFolder :path="state.recoveryFolder" area="pending" />
+        </div>
+        <div class="mounted-location" v-if="state.historyFolder">
+          <strong>{{ t('覆盖前的版本') }}</strong>
+          <LocalFolder :path="state.historyFolder" area="history" />
+        </div>
       </div>
-      <p v-if="state.mountReason && state.links.some((l) => l.mode === 'mount')">
+      <p v-if="state.mountReason && state.links.some(isMount)">
         {{ state.mountReason }}
       </p>
       <div class="actions">
@@ -128,7 +140,7 @@ watch(
         </button>
         <button
           class="btn"
-          v-else-if="!state.mounted && state.links.filter((l) => l.mode === 'mount').length > 1"
+          v-else-if="!state.mounted && state.links.filter(isMount).length > 1"
           :disabled="busy || !!state.mountReason"
           @click="emit('toggle', 'mount')"
         >

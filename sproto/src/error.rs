@@ -34,7 +34,10 @@ pub enum Error {
 
     /// The password-authentication exchange requests a one-time code.
     #[error("verification code required")]
-    VerificationRequired,
+    VerificationRequired { code: u32 },
+    /// Never include the authentication response in diagnostics.
+    #[error("Drive sign-in refused ({code:#06x})")]
+    AuthenticationRejected { code: u32, credentials: bool },
 
     /// Server error
     #[error("Server error {code:#06x}: {reason}")]

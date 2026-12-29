@@ -1,6 +1,6 @@
 # PineDock
 
-[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.8.1/PineDock-0.8.1-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
+[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.9.0/PineDock-0.9.0-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
 
 PineDock is an independent Synology Drive client for Linux. Browse your personal files and team folders together, mount them on demand, or keep selected folders in sync. The Tauri desktop app and Ratatui terminal share one Rust engine, local cache and settings. Both interfaces support English and Simplified Chinese.
 
@@ -15,9 +15,9 @@ The desktop reader opens PDFs inside PineDock. Use the arrow keys to turn pages,
 Download the Linux archive and `SHA256SUMS` from the same release. Run the commands below from the download directory.
 
 ```sh
-grep '  PineDock-0.8.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.8.1-linux-x86_64.tar.gz
-cd PineDock-0.8.1-linux-x86_64
+grep '  PineDock-0.9.0-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.9.0-linux-x86_64.tar.gz
+cd PineDock-0.9.0-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux --gui
 ```
@@ -33,7 +33,7 @@ On first setup, `./pinedock-linux --gui --import-drive` looks for existing local
 1. Enter a reachable hostname or IP address and the Drive port (default 6690). If the certificate uses a different DNS name, enter that name under Advanced. The TLS chain must be trusted by the system. QuickConnect relay connections are unavailable.
 2. Enter your username and password. PineDock asks for a verification code only when Drive requests one. On the desktop, you can import supported direct TLS connection details from a local Synology Drive installation. The importer checks the recorded server identity and certificate. It does not reuse passwords or login sessions.
 3. Choose your personal space and any number of team folders. The server must allow sync and downloads. Read-only spaces are marked.
-4. To wait until later, choose **Browse first** (terminal key `b`) and use **Folder settings → Edit** in the library. To configure now, open **Set up folders** and choose a remote folder, mode and local destination for each row. New connections start with read-only mounts, or **Browse only** if FUSE is unavailable. The next sign-in to the same account brings back your settings.
+4. To wait until later, choose **Browse first** (terminal key `b`) and use **Folder settings → Edit** in the library. To configure now, open **Set up folders** and choose a remote folder, mode and local destination for each row. New connections start with read-only mounts, or **Browse only** if FUSE is unavailable. The next sign-in to the same account brings back your settings. Signing in never starts a full scan.
 
 ![Read personal files on demand and sync a separate team folder](folders.en.png)
 
@@ -47,12 +47,13 @@ When a narrow tile leaves little room, sign-in switches to one column. In the li
 
 | Mode | Local destination | Behavior |
 | --- | --- | --- |
-| On demand (read-only) | A folder such as `~/PineDock/Personal` | Browse in your file manager or terminal. Reading a file downloads its content. |
-| Two-way sync | A separate folder such as `~/PineDock/Projects` | Keep full copies in a regular local directory. Review changes before starting. |
+| Read-only mount | A folder such as `~/PineDock/Personal` | Browse in your file manager or terminal. Reading a file downloads its content. |
+| On-demand sync | An empty directory such as `~/PineDock/Reports` | Read on demand and save changes directly in the mount. New files and folders are sent to the NAS. |
+| Full sync | A separate folder such as `~/PineDock/Projects` | Keep full copies in a regular local directory. Review changes before starting. |
 | Browse only | None | Read files inside PineDock. |
 | Manual uploads | None | Choose individual files to add to the remote folder. |
 
-Use **Add folder** for several paths in one space. Select the remote folder in the tree. Click the local path to pick a directory, or click the pencil to rename the default folder under `~/PineDock`. Each read-only mount has its own destination. A single remote folder may have several read-only mounts.
+Use **Add folder** for several paths in one space. Select the remote folder in the tree. Click the local path to pick a directory, or click the pencil to rename the default folder under `~/PineDock`. Each mount has its own destination. A single remote folder may have several read-only mounts.
 
 In **Folder settings**, open each location in a file manager or a terminal. To edit an active folder, unmount it or stop its task. You can leave other folders running. Removing a mapping keeps your files. Thumbnails and indexers can trigger downloads. Legacy shared mounts remain available until you configure folders again.
 
@@ -64,7 +65,13 @@ The cache has a shared 2 GiB soft limit by default. Pinned versions can exceed i
 
 ## Upload and two-way sync
 
-Choose **Manual uploads** or **Two-way sync** for the specific remote folder during setup. You can also edit modes while connected. Unmount the target folder before changing it. Other mounts stay active. A sync preview uses the local directory you already chose. It checks existing content to identify differences and conflicts. This can require downloads. Confirm each pair separately. Clear **Automatic sync** for a single run. Only a confirmed automatic task can use a remote notification to bring forward its next incremental check.
+For everyday editing, choose **On-demand sync** on a writable folder. Mount it at an empty local directory. In an existing session, use **Folder settings → Edit**, save your changes, then mount the folder. Open this same location in a file manager, terminal or editor. Listing and opening an existing file without reading or editing it transfers no file content. The first read downloads that file. PineDock writes back a modified file at `fsync` or close.
+
+PineDock checks the file identity and revision before an update. It keeps a copy of the prior version under `history/`. An interrupted save, a conflict or a lost receipt can leave local edits under `pending/`. Open **Folder settings** to find these directories, normally under `~/.local/share/pinedock-v2/`. Each edit contains `data` and an `info.json` with its original path. Save a copy outside the mount and compare it to the latest NAS version before retrying. Cache eviction leaves both directories alone. These copies take extra space and are retained until you remove them.
+
+The writable mount supports file creation, in-place edits, append, truncation, directory creation and renaming to an unused name. GTK's same-directory `.goutputstream-…` saves are staged locally and checked before replacement. Remote deletion, arbitrary rename-over, offline writeback and some editors' save patterns are unsupported.
+
+Use **Manual uploads** to add individual files. Choose **Full sync** for a complete local copy, then start it explicitly in **Folder settings**. You can browse during the comparison and select **Cancel scan**, or press Esc in the terminal. Review the first plan before transferring files. Older two-way pairs keep their full-copy semantics and never become writable mounts on upgrade. The following table describes full sync and manual uploads.
 
 | Change | Action |
 | --- | --- |
@@ -76,7 +83,7 @@ Choose **Manual uploads** or **Two-way sync** for the specific remote folder dur
 | A previously paired file disappears | Keep the other copy by default. An explicitly approved recycle renames the remaining item in its original directory. |
 | Uncertain write result | Reconcile first. Stop if the result cannot be verified. |
 
-Two-way sync materializes files locally. Keep its folders outside other sync clients, the cache and the mount. Tasks may span multiple spaces and have independent watchers, progress and error states. Local roots must be disjoint. Within a space, remote roots must also be disjoint. The scheduler takes turns among due jobs. A long transfer can delay the next job. Switching browser spaces leaves approved jobs running. Reconnecting or choosing offline mode stops them.
+Full sync keeps complete copies in a regular local directory. Keep its folders outside other sync clients, the cache and the mount. Tasks may span multiple spaces and have independent watchers, progress and error states. Local roots must be disjoint. Within a space, remote roots must also be disjoint. The scheduler takes turns among due jobs. A long transfer can delay the next job. Switching browser spaces leaves approved jobs running. Reconnecting or choosing offline mode stops them.
 
 Automatic sync propagates new items and one-sided edits after approval. Moves and recycling still require separate review. Hidden entries such as `.git` and `.env` are skipped. Keep independent backups. Real-device testing covers reading one file on demand and mounting personal and team folders read-only. Writes, conflict handling and experimental delta transfer have been tested with synthetic servers. Server-side revision checks and delta compatibility can vary by Drive Server version.
 
@@ -86,7 +93,7 @@ Automatic sync propagates new items and one-sided edits after approval. Moves an
 | --- | --- |
 | `c`, Tab, Enter | Sign in, move through the form and submit |
 | Space, Enter | Select spaces and set up folders |
-| `1`–`4`, `e`, `a`, `x` | In folder settings, pick a mode, edit paths, add or remove a mapping |
+| `1`–`5`, `e`, `a`, `x` | Choose read-only, on-demand sync, browse, manual uploads or full sync. Edit, add or remove a mapping |
 | `s`, `o` | Switch spaces or disconnect and browse offline |
 | `Shift+L`, `Shift+C` | Change language or shared connection limit |
 | `Shift+M`, `m` | Open folder settings. Use `m` on a row to mount or unmount it |
