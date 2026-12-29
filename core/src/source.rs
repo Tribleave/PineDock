@@ -111,7 +111,7 @@ pub(crate) fn safe(e: Error) -> &'static str {
         Error::Tls(_) | Error::InvalidConfig(_) => tr("请检查证书名称、系统信任链及连接参数"),
         Error::SessionInvalid => tr("会话失效，请重新登录"),
         Error::DownloadPermissionDenied { .. } => tr("服务器拒绝下载该文件"),
-        Error::Server { .. } => tr("服务器拒绝请求，请检查账号、密码及访问权限"),
+        Error::Server { .. } => tr("服务器拒绝了请求"),
         Error::Io(e) if e.kind() == io::ErrorKind::InvalidData => {
             tr("TLS 验证或数据校验失败，请检查证书和服务器地址")
         }
@@ -130,6 +130,15 @@ pub(crate) fn safe(e: Error) -> &'static str {
     }
 }
 
+// A refusal during enumeration is not an authentication result. Preserve
+// explicit session expiry, TLS and transport errors without exposing NAS text.
+fn directory_error(error: Error) -> &'static str {
+    match error {
+        Error::Server { .. } => tr("无法读取此文件夹"),
+        other => safe(other),
+    }
+}
+
 impl Drive {
     pub(crate) fn restrict(&mut self, allowed: &[Space], read_only: bool) {
         self.observer.restrict(allowed);
@@ -144,7 +153,7 @@ impl Drive {
         let nodes = self
             .runtime
             .block_on(self.session.list_dir(view, path))
-            .map_err(safe)?;
+            .map_err(directory_error)?;
         nodes.into_iter().map(|n| self.node(view, n)).collect()
     }
     fn node(&self, view: u64, n: NodeInfo) -> Result<Node> {
@@ -514,7 +523,7 @@ impl Source {
         let rows = d
             .runtime
             .block_on(d.session.list_dir(view, path))
-            .map_err(safe)?;
+            .map_err(directory_error)?;
         Ok(rows
             .into_iter()
             .filter_map(|n| {
@@ -538,7 +547,7 @@ impl Source {
         let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
         d.runtime
             .block_on(d.session.members_at(view, path))
-            .map_err(safe)?
+            .map_err(directory_error)?
             .into_iter()
             .map(|n| match n.file_type {
                 FileType::Symlink => Ok(Member::Link(n.name)),

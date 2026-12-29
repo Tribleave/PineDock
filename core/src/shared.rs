@@ -107,6 +107,9 @@ impl Shared {
             {
                 return Ok(());
             }
+            // A failed refresh must not let an immediate retry treat the old
+            // listing as current. Keep the offline index and other folders.
+            engine.fresh.remove(&key);
             engine.pending.insert(key.clone());
             (
                 engine.source.clone(),
@@ -297,6 +300,33 @@ mod tests {
             }
         });
         assert!(script(shared).pinned);
+    }
+
+    #[test]
+    fn failed_refresh_keeps_the_index_but_invalidates_its_freshness() {
+        let (_tmp, app) = fixture();
+        let shared = &app.shared;
+        let original = script(shared);
+        shared.ensure_index(FOLDER, true).unwrap();
+        shared.ensure_index("/", true).unwrap();
+        let denied = |_: &Source, _: &str, _: &str| Err("refused".to_owned());
+        assert_eq!(
+            shared.fetch_index("/", true, denied).unwrap_err(),
+            "refused"
+        );
+        assert_eq!(script(shared).rev, original.rev);
+        // The first normal lookup must revalidate, even inside the cache TTL.
+        assert_eq!(
+            shared.fetch_index("/", false, denied).unwrap_err(),
+            "refused"
+        );
+        shared
+            .fetch_index(FOLDER, false, |_, _, _| panic!("evicted unrelated folder"))
+            .unwrap();
+        shared.ensure_index("/", false).unwrap();
+        shared
+            .fetch_index("/", false, |_, _, _| panic!("successful retry not cached"))
+            .unwrap();
     }
 
     #[test]
