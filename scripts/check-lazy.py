@@ -38,7 +38,7 @@ class LazyPeer(connect["Peer"]):
             # The subtree represents an arbitrarily large folder. Entering
             # the file library or writing its sibling must never enumerate it.
             assert path != "/codes", "unexpected recursive scan"
-            rows = [dict(n.node(p), name=Path(p).name) for p, n in self.nodes.items()
+            rows = [dict(n.node(p), name=Path(p).name, parent_id="100" if path == "/" else self.dirs[path]["file_id"]) for p, n in self.nodes.items()
                     if str(Path(p).parent) == path]
             rows.extend(n for p, n in self.dirs.items() if str(Path(p).parent) == path)
             return dict(total_count=len(rows), node_list=rows)

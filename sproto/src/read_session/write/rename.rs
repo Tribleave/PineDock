@@ -57,15 +57,8 @@ impl ReadSession {
         if target.directory {
             self.cache()?.0.retain(|d| d.view != view);
         }
-        let src_id = root.parent_id(&self.client, src).await?;
-        let dst_id = if src == dst {
-            src_id.clone()
-        } else {
-            root.parent_id(&self.client, dst).await?
-        };
+        let (src_id, source) = root.listing(&self.client, src).await?;
         check_parent(src, target.source_parent, &src_id)?;
-        check_parent(dst, target.destination_parent, &dst_id)?;
-        let source = self.client.list_dir(view, src).await?;
         let current = unique(&source, old)?.ok_or(Error::StaleFile)?;
         let kind = if target.directory {
             FileType::Dir
@@ -81,12 +74,13 @@ impl ReadSession {
             return Err(Error::StaleFile);
         }
         let other;
-        let dest = if src == dst {
-            &source
+        let (dst_id, dest) = if src == dst {
+            (src_id.as_str(), &source)
         } else {
-            other = self.client.list_dir(view, dst).await?;
-            &other
+            other = root.listing(&self.client, dst).await?;
+            (other.0.as_str(), &other.1)
         };
+        check_parent(dst, target.destination_parent, dst_id)?;
         if unique(dest, new)?.is_some() {
             return Err(Error::StaleFile);
         }
@@ -107,7 +101,7 @@ impl ReadSession {
         let checked = async {
             let ack = parse_node_info(&response)?;
             if response.get("path").and_then(PObject::as_str) != Some(target.to)
-                || response.get("parent_id").and_then(PObject::as_str) != Some(&dst_id)
+                || response.get("parent_id").and_then(PObject::as_str) != Some(dst_id)
                 || response.get("is_removed").and_then(PObject::as_int) != Some(0)
                 || ack.name != new
                 || ack.file_type != kind
@@ -116,19 +110,21 @@ impl ReadSession {
                 || ack.max_id < current.max_id
                 || (!target.directory
                     && (ack.hash != current.hash || ack.file_size != current.file_size))
-                || root.parent_id(&self.client, src).await? != src_id
-                || (src != dst && root.parent_id(&self.client, dst).await? != dst_id)
             {
                 return Err(Error::WriteUnconfirmed);
             }
-            let after = self.client.list_dir(view, src).await?;
-            if unique(&after, old)?.is_some() {
+            let (after_id, after) = root.listing(&self.client, src).await?;
+            if after_id != src_id || unique(&after, old)?.is_some() {
                 return Err(Error::WriteUnconfirmed);
             }
             let after_dest = if src == dst {
                 after
             } else {
-                self.client.list_dir(view, dst).await?
+                let (id, rows) = root.listing(&self.client, dst).await?;
+                if id != dst_id {
+                    return Err(Error::WriteUnconfirmed);
+                }
+                rows
             };
             let visible = unique(&after_dest, new)?.ok_or(Error::WriteUnconfirmed)?;
             if visible.file_type != kind

@@ -64,6 +64,8 @@ struct Nas {
     silent: bool,
     wrote: Arc<Notify>,
     replaced_parent: bool,
+    home_parents: Vec<Option<&'static str>>,
+    home_probes: usize,
 }
 impl Nas {
     fn request(&mut self, r: &PObject, bytes: &[u8]) -> Reply {
@@ -79,18 +81,35 @@ impl Nas {
                     pmap!{"name"=>"team","view_id"=>10u64,"node_id"=>110u64,
                          "privilege"=>"read-write","disable_download"=>0u64}]
             }),
-            "pull_event" => Reply::Object(pmap! {"next_sync_id"=>1u64,
-                "event_list"=>vec![pmap!{"path"=>"/","type"=>"modify","file_id"=>"100","sync_id"=>1u64,
-                    "file"=>pmap!{"parent_id"=>"0","file_type"=>"dir","file_hash"=>"","file_size"=>0u64,
-                                  "is_removed"=>false,"max_id"=>1u64,"mtime"=>1u64}}]
-            }),
+            "pull_event" => {
+                assert_eq!(r["recursive"].as_int(), Some(0));
+                self.home_probes += 1;
+                Reply::Object(pmap! {"next_sync_id"=>1u64,
+                    "event_list"=>vec![pmap!{"path"=>"/","type"=>"modify","file_id"=>"100","sync_id"=>1u64,
+                        "file"=>pmap!{"parent_id"=>"0","file_type"=>"dir","file_hash"=>"","file_size"=>0u64,
+                                      "is_removed"=>false,"mtime"=>1u64}},
+                                      pmap!{"path"=>"/old","type"=>"remove","sync_id"=>1u64,
+                                         "file_id"=>"90","file"=>pmap!{"is_removed"=>true,"file_type"=>"file"}}]
+                })
+            }
             "list" => {
                 let parent = r["path"].as_str().unwrap().trim_end_matches('/');
                 let rows = self
                     .items
                     .iter()
                     .filter(|(p, _)| p.rsplit_once('/').unwrap().0 == parent)
-                    .map(|(p, f)| f.node(p))
+                    .enumerate()
+                    .map(|(i, (p, f))| {
+                        let mut n = f.node(p);
+                        if parent.is_empty()
+                            && let Some(Some(id)) = self.home_parents.get(i)
+                        {
+                            n.as_map_mut()
+                                .unwrap()
+                                .insert("parent_id".into(), (*id).into());
+                        }
+                        n
+                    })
                     .collect::<Vec<_>>();
                 Reply::Object(pmap! {"total_count"=>rows.len() as u64,"node_list"=>rows})
             }
@@ -210,6 +229,37 @@ fn staged(data: &[u8]) -> File {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(data).unwrap();
     file
+}
+
+#[tokio::test]
+async fn use_only_consistent_direct_parent_ids_for_personal_writes() {
+    let (session, root, peer) = setup().await;
+    session.mkdir_at(&root, "/a", None).await.unwrap();
+    session.mkdir_at(&root, "/b", None).await.unwrap();
+    let probes = peer.lock().unwrap().home_probes;
+    assert!(probes > 0);
+    for parents in [
+        vec![Some("100"), Some("900")],
+        vec![Some("100"), None],
+        vec![None, Some("100")],
+        vec![Some("0"); 2],
+        vec![Some("0100"); 2],
+        vec![Some("101"); 2], // A direct child cannot be its own parent.
+    ] {
+        peer.lock().unwrap().home_parents = parents;
+        assert!(matches!(
+            session.mkdir_at(&root, "/c", None).await,
+            Err(Error::WriteRefused)
+        ));
+    }
+    {
+        let mut nas = peer.lock().unwrap();
+        assert_eq!((nas.writes, nas.home_probes), (2, probes));
+        nas.home_parents = vec![Some("100"); 3];
+    }
+    session.mkdir_at(&root, "/c", None).await.unwrap();
+    let nas = peer.lock().unwrap();
+    assert_eq!((nas.writes, nas.home_probes), (3, probes));
 }
 
 #[tokio::test]
