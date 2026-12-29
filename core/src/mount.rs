@@ -683,6 +683,12 @@ impl Mount {
             .is_some_and(|(_, thread)| !thread.is_finished())
     }
 
+    pub fn writable(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|(session, _)| session.registration.source.editor().is_some())
+    }
+
     pub fn reason(&self) -> String {
         if self.running() {
             String::new()
@@ -725,23 +731,39 @@ impl Mount {
         Ok(())
     }
 
-    pub fn stop(&mut self) -> Result<(), String> {
-        if let Some((session, worker)) = &self.worker
-            && !worker.is_finished()
-            && let Some(editor) = session.registration.source.editor()
-        {
-            // Lock out new writer registrations until the stop flag is visible.
-            let message = tr("请先关闭正在编辑的文件。");
-            let _guard = session
-                .registration
-                .namespace
-                .try_lock()
-                .map_err(|_| message)?;
-            if !editor.idle() {
-                return Err(message.into());
+    // Acquire every writable namespace before changing any of them. An open
+    // editor on one mount must not make another mount disappear on a failed quit.
+    pub fn seal_all<'a>(mounts: impl IntoIterator<Item = &'a Self>) -> Result<(), String> {
+        let mut guards = Vec::new();
+        for mount in mounts {
+            if let Some((session, worker)) = &mount.worker
+                && !worker.is_finished()
+                && let Some(editor) = session.registration.source.editor()
+            {
+                let message = tr("请先关闭正在编辑的文件。");
+                let gate = session
+                    .registration
+                    .namespace
+                    .try_lock()
+                    .map_err(|_| message)?;
+                if !editor.idle() {
+                    return Err(message.into());
+                }
+                guards.push((gate, editor));
             }
+        }
+        for (_, editor) in &guards {
             editor.seal();
         }
+        Ok(())
+    }
+
+    pub fn stop(&mut self) -> Result<(), String> {
+        Self::seal_all([&*self])?;
+        self.stop_sealed()
+    }
+
+    pub fn stop_sealed(&mut self) -> Result<(), String> {
         self.stop_with_timeout(Duration::from_secs(2))
     }
 

@@ -19,16 +19,18 @@
 
 ## 快速开始
 
-在 [GitHub Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 **[Linux x86_64 完整包](https://github.com/Tribleave/PineDock/releases/download/v0.9.1/PineDock-0.9.1-linux-x86_64.tar.gz)**，其中包含桌面端、终端端和两个 FUSE 桥接库。解压即可运行，无需管理员权限。可用同页的 `SHA256SUMS` 核对下载。
+在 [GitHub Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 **[Linux x86_64 完整包](https://github.com/Tribleave/PineDock/releases/download/v0.9.2/PineDock-0.9.2-linux-x86_64.tar.gz)**，其中包含桌面端、终端端和两个 FUSE 桥接库。解压即可运行，无需管理员权限。可用同页的 `SHA256SUMS` 核对下载。
 
 ```sh
-tar -xzf PineDock-0.9.1-linux-x86_64.tar.gz
-cd PineDock-0.9.1-linux-x86_64
+tar -xzf PineDock-0.9.2-linux-x86_64.tar.gz
+cd PineDock-0.9.2-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux --gui
 ```
 
 桌面需要 GTK 3 和 WebKitGTK 4.1。终端运行 `./pinedock-linux --tui`，不依赖图形桌面。可选的 `./packaging/install.sh` 会添加应用菜单入口和 `~/.local/bin/pinedock`。升级前退出应用并停止旧版后台服务。详见[发行版依赖、安装和卸载](docs/LINUX.md)。
+
+**关掉窗口，挂载继续。** 日常直接用文件管理器或终端。点系统托盘或侧栏「本机文件夹」里的目录名，默认文件管理器会打开该目录。点松树图标回到 PineDock。要卸载目录并停止服务，选「退出 PineDock」。
 
 ### 第一次连接
 
@@ -105,19 +107,15 @@ make all
 
 <img src="docs/tasks.png" width="760" alt="两组示例任务，显示监听方式、上次检查、传输数量和待核对项">
 
-默认关闭界面后停止同步。需要关闭窗口后继续运行时，先退出原界面，在一个终端启动服务，在另一个终端启动界面并登录。后台功能需要终端版二进制文件。
+桌面端自动启动或接入当前用户的后台服务。关窗后保留登录、挂载和已确认的自动任务。重新打开应用会复用已有窗口或连接同一个后台。系统托盘和应用侧栏都只列出已挂载的目录。挂载超过五处时，托盘将它们收进子菜单。没有任务时不显示任务计数，有草稿待恢复时可直接打开文件夹设置。
 
-```sh
-./pinedock-linux --daemon
-```
+| 操作 | 结果 |
+| --- | --- |
+| 点目录名，例如 `Personal` | 系统文件管理器打开实际的本机路径 |
+| 点「打开 PineDock」或从应用菜单启动 | 进入文件库或登录页 |
+| 点「退出 PineDock」 | 停止后台并释放挂载。仍有文件正在编辑时请先保存并关闭 |
 
-```sh
-./pinedock-linux --gui   # 或 --tui
-./pinedock-linux --status
-./pinedock-linux --stop-daemon
-```
-
-同一 Linux 用户和数据目录下，桌面或终端会自动接入已运行的服务。退出界面后，已批准的任务继续执行。切换浏览空间不会中断其他空间的任务。重新建立连接或切到离线模式会结束全部任务。服务重启后需重新登录并确认任务。见[后台服务与可选 systemd 配置](docs/SYNC.md#后台服务)。
+无系统托盘时，可在应用的空间菜单或登录页的 PineDock 菜单中退出。终端可运行 `./pinedock-linux --status` 查看状态，`./pinedock-linux --gui --quit` 退出。后台重启后需重新登录并确认任务。单独启动终端版时，若没有运行中的服务，退出终端会停止同步。详见[后台服务与可选 systemd 配置](docs/SYNC.md#后台服务)。
 
 ## 桌面通知与版本检查
 

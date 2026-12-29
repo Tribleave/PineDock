@@ -4,6 +4,7 @@ use pinedock_core::trf;
 mod folders;
 mod model;
 mod transfers;
+mod tray;
 mod ui;
 
 use crossterm::{
@@ -107,7 +108,7 @@ fn options() -> Result<Option<Options>, String> {
             }));
         }
         Some(_) if demo => return Err(tr("演示选项不能与服务命令一起使用。").into()),
-        Some("--daemon") => service::run(root, mountpoint)?,
+        Some("--daemon") => tray::run(root, mountpoint)?,
         Some(_) if custom_point => return Err(tr("请在启动服务时设置挂载目录。").into()),
         Some("--status") => println!("{}", service::status(&root)?),
         Some("--stop-daemon") => {

@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Check,
   ExternalLink,
+  Power,
   ChevronRight,
   Server,
   KeyRound,
@@ -262,6 +263,19 @@ onBeforeUnmount(() => {
           <strong>PineDock {{ state.update.current }}</strong>
           <button type="button" @click="releases" :disabled="busy">
             {{ t('GitHub 发布页') }}<ExternalLink />
+          </button>
+          <button
+            v-if="state.background && !state.demo"
+            type="button"
+            :disabled="busy"
+            @click="
+              closeAbout();
+              run(async () => {
+                await command('quit_background');
+              });
+            "
+          >
+            {{ t('退出 PineDock') }}<Power />
           </button>
         </div>
       </details>

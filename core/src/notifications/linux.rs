@@ -18,7 +18,7 @@ use std::{
 const UNAVAILABLE: &str =
     "无法联系桌面通知服务。请检查用户会话、通知守护进程以及 gdbus 或 notify-send。";
 
-const RGBA: &[u8; 64 * 64 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/notification.rgba"));
+use crate::ICON_RGBA as RGBA;
 
 fn image_data() -> String {
     // At most four characters per byte, well below Linux's per-argument

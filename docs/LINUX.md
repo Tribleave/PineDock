@@ -16,12 +16,12 @@
 
 ### 下载与校验
 
-从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.9.1-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
+从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.9.2-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
 
 ```sh
-grep '  PineDock-0.9.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.9.1-linux-x86_64.tar.gz
-cd PineDock-0.9.1-linux-x86_64
+grep '  PineDock-0.9.2-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.9.2-linux-x86_64.tar.gz
+cd PineDock-0.9.2-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux
 ```
@@ -48,9 +48,17 @@ PineDock 通过用户会话 D-Bus 的 [freedesktop 通知接口](https://specifi
 
 检查版本使用 `curl` 匿名访问 [GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)。默认关闭每日检查，手动检查不会改变开关。开启后程序运行期间每 24 小时检查一次，成功通知过的同一版本不会每天再发。只识别正式版号，忽略预发布版和普通提交。网络故障和访问限制不影响同步。点击发布页才通过 `xdg-open` 打开项目的固定网址，更新由用户自行安装。
 
+### 托盘和后台
+
+桌面启动时自动运行用户后台。关窗后，支持 StatusNotifierItem 的面板会继续显示松树图标。在 Caelestia 的侧栏将指针停在图标上即可选目录。其他桌面的菜单手势取决于面板。点目录时使用 `xdg-open`，未安装该命令时尝试 `gio open`。文件管理器使用系统对 `inode/directory` 的默认关联，可用 `xdg-mime query default inode/directory` 检查。
+
+没有托盘也能从应用菜单再次打开客户端。登录页点 PineDock 标志，文件库点当前空间，均可选择「退出 PineDock」。升级前先保存并关闭正在编辑的文件，选择退出，确认挂载已释放。桌面端与同一目录的终端程序共同提供后台，请保留完整安装。
+
 ### 独立验证
 
 先运行 `make tui`。用 `make check-notifications` 在独立用户总线上测试真实进程，包含关闭界面、合并保存、重复冲突、暂停、版本源异常、无桌面以及备用通知命令。需要 Python 3.9+、PyGObject、OpenSSL 3、dbus-daemon、gdbus 和 notify-send。版本源与 NAS 均为本机测试数据，不向当前桌面发送通知。内核挂载另见[挂载测试](../fuse/README.md#验证范围)。
+
+构建全部组件后，`make check-background` 可在 Xvfb 中验证两处挂载、目录菜单、关窗重开及编辑时拒绝退出。需要内核 FUSE、PyGObject、dbus-daemon、Xvfb、xauth、xwininfo 和 xprop。后两项由 Debian 和 Ubuntu 的 `x11-utils` 提供。
 
 ## 开发依赖
 
@@ -102,4 +110,4 @@ make test
 
 0.9 将旧版「双向同步」显示为「全量双向」。登录时不会自动对比。需要按需编辑时，请在「文件夹设置」选择「按需双向」和一个独立的空目录。挂载库和可执行程序必须一同升级。
 
-独立运行的桌面和终端客户端收到 SIGTERM 时会正常退出并释放挂载。连接后台服务的窗口退出时，挂载继续由后台服务维护。强制结束进程（SIGKILL）无法进行退出清理。
+独立运行的终端客户端收到 SIGTERM 时会正常退出并释放挂载。桌面关窗后由后台服务继续维护挂载。强制结束进程（SIGKILL）无法进行退出清理。

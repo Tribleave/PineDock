@@ -151,6 +151,10 @@ impl Job {
         self.error.is_none()
     }
 
+    pub(super) fn needs_review(&self) -> bool {
+        !self.active() || !self.issues.is_empty()
+    }
+
     pub(super) fn attention(&mut self) -> (bool, bool, usize) {
         (
             std::mem::take(&mut self.attention),

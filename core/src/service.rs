@@ -37,7 +37,7 @@ fn uid() -> u32 {
 }
 
 // Both ends check the kernel's peer credentials before sending any secrets.
-fn verify(stream: &UnixStream) -> Result<()> {
+pub fn check_peer(stream: &UnixStream) -> Result<()> {
     let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut len = size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: getsockopt writes at most len bytes into the provided storage.
@@ -87,7 +87,7 @@ fn connect(root: &Path) -> Result<Option<UnixStream>> {
     }
     match UnixStream::connect(&path) {
         Ok(stream) => {
-            verify(&stream)?;
+            check_peer(&stream)?;
             Ok(Some(stream))
         }
         Err(e)
@@ -215,13 +215,23 @@ enum Backend {
 }
 
 impl Client {
-    pub fn new(root: PathBuf, point: PathBuf, demo: bool, custom_point: bool) -> Result<Self> {
-        if !demo && let Some(mut stream) = connect(&root)? {
-            hello(&mut stream, Mode::Attach(custom_point.then_some(point)))?;
+    /// None is reserved for a missing service. Refused connections, occupied
+    /// UI slots and incompatible versions must never start another engine.
+    pub fn attach(root: &Path, point: Option<&Path>) -> Result<Option<Self>> {
+        if let Some(mut stream) = connect(root)? {
+            hello(&mut stream, Mode::Attach(point.map(Path::to_path_buf)))?;
             // A legitimate transfer may take minutes. The service controls the
             // underlying NAS timeouts and will close the stream on failure.
             local(stream.set_read_timeout(None))?;
-            return Ok(Self(Backend::Remote(stream)));
+            return Ok(Some(Self(Backend::Remote(stream))));
+        }
+        Ok(None)
+    }
+
+    pub fn new(root: PathBuf, point: PathBuf, demo: bool, custom_point: bool) -> Result<Self> {
+        if !demo && let Some(client) = Self::attach(&root, custom_point.then_some(point.as_path()))?
+        {
+            return Ok(client);
         }
         let app = App::new(root, point, demo)?;
         Ok(Self(Backend::Local(Box::new(app), Instant::now() + PERIOD)))
@@ -336,7 +346,7 @@ fn accept(
     mut stream: UnixStream,
     ui: &mut Option<UnixStream>,
 ) -> Result<Option<UnixStream>> {
-    verify(&stream)?;
+    check_peer(&stream)?;
     let (version, mode): (String, Mode) = read(&mut stream, MAX_REQUEST)?;
     let mut attach = false;
     let reply: Result<Value> = if version != VERSION {
@@ -440,9 +450,59 @@ pub fn run(root: PathBuf, point: PathBuf) -> Result<()> {
 }
 
 fn host(root: PathBuf, point: PathBuf, shutdown: &AtomicBool) -> Result<()> {
+    serve(root, point, shutdown, None)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountedFolder {
+    pub path: PathBuf,
+    pub writable: bool,
+}
+
+/// Local UI state only. Building it never queries the NAS, enumerates folders,
+/// consumes pending notifications or reserves the interactive client slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Indicator {
+    pub online: bool,
+    pub mounts: Vec<MountedFolder>,
+    pub recoveries: bool,
+    pub review: bool,
+    pub jobs: bool,
+    pub english: bool,
+}
+
+type Sender = std::sync::mpsc::SyncSender<Indicator>;
+
+pub fn run_with_indicator(root: PathBuf, point: PathBuf, tx: Sender) -> Result<()> {
+    serve(root, point, termination_flag()?, Some(tx))
+}
+
+fn report(app: &App, tx: &Sender) {
+    let Ok(engine) = app.engine.try_lock() else {
+        return;
+    };
+    let _ = tx.try_send(Indicator {
+        online: matches!(engine.source, crate::Source::Drive(_)),
+        mounts: app.mount.paths(),
+        recoveries: engine.recoveries.iter().any(|p| p.is_file()),
+        review: app.pairing.needs_review(),
+        jobs: app.pairing.has_jobs(),
+        english: crate::i18n::english(),
+    });
+}
+
+fn serve(
+    root: PathBuf,
+    point: PathBuf,
+    shutdown: &AtomicBool,
+    indicator: Option<Sender>,
+) -> Result<()> {
     let mut app = App::new(root, point, false)?;
     let server = Server::bind(&app.root)?;
     let mut client = None;
+    if let Some(tx) = &indicator {
+        report(&app, tx);
+    }
     let mut deadline = Instant::now() + PERIOD;
     loop {
         let (incoming, ready) = wait(&server, &client, deadline)?;
@@ -481,7 +541,12 @@ fn host(root: PathBuf, point: PathBuf, shutdown: &AtomicBool) -> Result<()> {
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
         }
-        pulse(&mut app, &mut deadline);
+        if Instant::now() >= deadline {
+            pulse(&mut app, &mut deadline);
+            if let Some(tx) = &indicator {
+                report(&app, tx);
+            }
+        }
     }
 }
 

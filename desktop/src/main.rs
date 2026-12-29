@@ -2,6 +2,8 @@
 //! The desktop owns all local path selectors and sends commands to one worker.
 //! The renderer can request a plan but cannot supply a local source or destination.
 mod locations;
+mod resident;
+use resident::{Intent, Window};
 mod selection;
 use pinedock_core::i18n::tr;
 use pinedock_core::service;
@@ -67,7 +69,12 @@ fn transfer_args(action: &str, kw: &Value, picked: Option<&Path>) -> Response {
 }
 
 #[tauri::command]
-async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Response {
+async fn perform(
+    app: tauri::AppHandle,
+    client: State<'_, Client>,
+    action: String,
+    mut kw: Value,
+) -> Response {
     if !kw.is_object() {
         return Err(tr("请求格式无效").into());
     }
@@ -112,7 +119,8 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             });
             return Ok(json!({}));
         }
-        "folder_changes" | "notification_test" | "check_update" | "update_status"
+        "quit_background" | "folder_changes" | "notification_test" | "check_update"
+        | "update_status"
             if kw == json!({}) =>
         {
             &action
@@ -195,7 +203,11 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
         .0
         .send(Job(op.into(), kw, tx))
         .map_err(|_| tr("文件服务已关闭"))?;
-    rx.await.map_err(|_| tr("文件服务未响应"))?
+    let response = rx.await.map_err(|_| tr("文件服务未响应"))?;
+    if op == "quit_background" && response.is_ok() {
+        app.exit(0);
+    }
+    response
 }
 
 fn run() -> Result<(), String> {
@@ -209,9 +221,17 @@ fn run() -> Result<(), String> {
     let mut custom_point = false;
     let mut demo = false;
     let mut import_drive = false;
+    let mut intent = Intent::Show;
     let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some(arg) if Intent::parse(arg).is_some() => {
+                let action = Intent::parse(arg).unwrap();
+                if intent != Intent::Show {
+                    return Err(tr("一次只能选择一个服务命令。").into());
+                }
+                intent = action;
+            }
             Some("--demo") => demo = true,
             Some("--import-drive") => import_drive = true,
             Some("--mountpoint") => {
@@ -226,16 +246,37 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             Some("--help" | "-h") => {
-                println!("pinedock-desktop [--demo | --import-drive] [--mountpoint /path]");
+                println!(
+                    "pinedock-desktop [--demo | --import-drive | --login | --folders | --tasks | --quit] [--mountpoint /path]"
+                );
                 return Ok(());
             }
             _ => return Err(tr("无法识别的参数，请运行 --help").into()),
         }
     }
+    if demo && intent != Intent::Show {
+        return Err(tr("演示选项不能与服务命令一起使用。").into());
+    }
+    let window = if demo {
+        None
+    } else {
+        let Some(window) = Window::claim(&root, intent)? else {
+            return Ok(());
+        };
+        if intent == Intent::Quit {
+            if service::status(&root)?["attached"] == true {
+                return Err(tr("已有客户端连接后台服务，请先关闭另一个界面。").into());
+            }
+            return service::stop(&root);
+        }
+        Some(window)
+    };
+    let control = root.clone();
+    let mut first_view = intent.view();
     let (tx, rx) = mpsc::channel::<Job>();
     let (ready, wait) = mpsc::sync_channel(1);
     let handle = std::thread::spawn(move || {
-        let mut app = match service::Client::new(root, point, demo, custom_point) {
+        let mut app = match resident::connect(root.clone(), point, custom_point, demo) {
             Ok(app) => app,
             Err(error) => {
                 let _ = ready.send(Err(error));
@@ -248,7 +289,9 @@ fn run() -> Result<(), String> {
             if action == "quit" {
                 break;
             }
-            let mut result = if action == "remember_folder" {
+            let mut result = if action == "quit_background" && !demo {
+                service::stop(&root).map(|()| json!({}))
+            } else if action == "remember_folder" {
                 selection.remember(kw)
             } else if matches!(action.as_str(), "choose_spaces" | "links_save") {
                 app.call("state", json!({}))
@@ -261,6 +304,12 @@ fn run() -> Result<(), String> {
                 app.call(&action, kw)
             };
             selection.observe(&action, &result);
+            if action == "state"
+                && let Some(view) = first_view.take()
+                && let Ok(ref mut state) = result
+            {
+                state["openView"] = json!(view);
+            }
             // Only a fresh setup launched with the explicit desktop flag may
             // request discovery. Keep this one-shot UI hint out of the daemon.
             if action == "state"
@@ -279,7 +328,10 @@ fn run() -> Result<(), String> {
     wait.recv().map_err(|_| tr("无法创建文件服务"))??;
     let app = tauri::Builder::default()
         .manage(Client(tx.clone()))
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(window) = window {
+                window.listen(app.handle().clone(), control);
+            }
             // Use the normal Exit path to join the worker and release local
             // mounts. A window attached to a daemon only drops its connection.
             for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -303,17 +355,20 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn show_error(message: &str) {
+    eprintln!("PineDock · {message}");
+    if env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some() {
+        rfd::MessageDialog::new()
+            .set_title("PineDock")
+            .set_description(message)
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+    }
+}
 fn main() {
     pinedock_core::i18n::apply(pinedock_core::i18n::system());
     if let Err(message) = run() {
-        eprintln!("PineDock · {message}");
-        if env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some() {
-            rfd::MessageDialog::new()
-                .set_title("PineDock")
-                .set_description(&message)
-                .set_level(rfd::MessageLevel::Error)
-                .show();
-        }
+        show_error(&message);
         std::process::exit(1);
     }
 }

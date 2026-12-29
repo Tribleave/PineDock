@@ -99,6 +99,7 @@ export type State = SyncStatus & {
   systemLanguage?: string;
   canImport?: boolean;
   importDrive?: boolean;
+  openView?: 'login' | 'mount' | 'tasks';
   reference?: string;
   links: Link[];
   perFolder?: boolean;
@@ -280,6 +281,7 @@ export function useDrive() {
     resetView();
     try {
       await load();
+      if (startup && state.value?.openView) dialog(state.value.openView);
     } catch (e) {
       // A saved offline profile can exist before the first successful listing.
       await update();

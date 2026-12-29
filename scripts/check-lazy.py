@@ -204,6 +204,7 @@ def test_mount():
         assert not root.is_mount() and not read_only.is_mount() and not os.listdir(root)
         assert "/codes" not in peer.lists and not call("state")["tasks"]
         assert call("state")["pendingEdits"] == 2
+        assert call("folder_changes")["pendingEdits"] == 2
         call("release")
         pending = {json.loads(p.read_text())["path"]:p.with_name("data").read_bytes()
                    for p in data.glob("pending/*/info.json")}

@@ -855,5 +855,20 @@
   "排序": "Sort",
   "返回文件夹": "Back to folder",
   "此文件夹的回收区": "Trash in this folder",
-  "回收区为空": "Trash is empty"
+  "回收区为空": "Trash is empty",
+  "打开 PineDock": "Open PineDock",
+  "退出 PineDock": "Quit PineDock",
+  "正在退出": "Quitting PineDock",
+  "已连接": "Connected",
+  "未连接": "Disconnected",
+  "后台运行": "Background",
+  "按需挂载中": "On-demand folders mounted",
+  "后台同步中": "Syncing in background",
+  "有待恢复的修改": "Edits need recovery",
+  "处理同步问题": "Review sync issues",
+  "待恢复的修改": "Recover edits",
+  "本机文件夹": "Local folders",
+  "已挂载的文件夹": "Mounted folders",
+  "无法连接已打开的 PineDock 窗口。": "Could not reach the open PineDock window.",
+  "无法启动后台服务，请检查 PineDock 是否安装完整。": "Could not start the background service. Check the PineDock installation."
 }

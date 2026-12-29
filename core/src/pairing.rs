@@ -1080,6 +1080,9 @@ impl Coordinator {
     pub fn uses(&self, dir: &Path) -> bool {
         self.tasks.iter().any(|job| job.pair.local == dir)
     }
+    pub fn needs_review(&self) -> bool {
+        self.tasks.iter().any(|job| job.needs_review())
+    }
     pub fn has_jobs(&self) -> bool {
         !self.tasks.is_empty()
     }

@@ -1,4 +1,4 @@
-.PHONY: all frontend desktop tui fuse check test check-sync check-connect check-mount check-kio check-notifications install uninstall
+.PHONY: all frontend desktop tui fuse check test check-sync check-connect check-mount check-kio check-background check-notifications install uninstall
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 
@@ -8,7 +8,7 @@ frontend:
 	npm --prefix frontend ci --no-audit --no-fund
 	npm --prefix frontend run build
 
-desktop: frontend
+desktop: frontend tui
 	cargo build --locked --release -p pinedock-desktop
 	install -Dm755 "$(CARGO_TARGET_DIR)/release/pinedock-desktop" bin/pinedock-desktop
 
@@ -28,6 +28,9 @@ test:
 check-sync:
 	cargo test --locked -p sproto --lib delta::tests::rdiff_interop -- --ignored --nocapture
 	python3 scripts/check-sync.py
+
+check-background:
+	GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a dbus-run-session -- /usr/bin/python3 scripts/check-background.py
 
 check-notifications:
 	python3 scripts/check-notifications.py

@@ -527,7 +527,7 @@ def push_updates():
             call("folder_changes")
             fx["wait_for"](lambda: len(peer.observed) == 1, timeout=5)
             status = call("folder_changes")
-            assert status == dict(space="9",revision=1,watching=True), status
+            assert status == dict(space="9",revision=1,watching=True,pendingEdits=0), status
             assert peer.observed == [{9:1,11:1}]
             call("list",path="/")
             call("space",id="11")

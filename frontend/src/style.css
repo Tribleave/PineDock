@@ -240,7 +240,31 @@ aside {
 }
 nav {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 5px;
+}
+.local-folders button,
+nav .recovery-link {
+  min-width: 0;
+  height: 38px;
+  text-align: left;
+}
+.local-folders button > svg:first-child {
+  color: var(--accent);
+}
+.local-folders button > svg:last-child {
+  margin-left: auto;
+  width: 15px;
+  opacity: 0;
+}
+.local-folders button:is(:hover, :focus-visible) > svg:last-child {
+  opacity: 1;
+}
+.collapsed .local-folders button > svg:last-child {
+  display: none;
+}
+nav .recovery-link {
+  color: var(--warn);
 }
 nav button,
 .foot button {

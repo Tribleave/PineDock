@@ -42,7 +42,7 @@ jobs:
       - name: Install Linux libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libfuse3-dev fuse3 desktop-file-utils pkg-config python3-gi gir1.2-webkit2-4.1 xvfb xauth rdiff openssl dbus-daemon libglib2.0-bin libnotify-bin
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libfuse3-dev fuse3 desktop-file-utils pkg-config python3-gi gir1.2-webkit2-4.1 xvfb xauth x11-utils rdiff openssl dbus-daemon libglib2.0-bin libnotify-bin
           rustup default stable
       - name: Build the interface and FUSE bridge
         run: |
@@ -71,3 +71,6 @@ jobs:
       - name: Verify on-demand reads, writes and recovery with the kernel FUSE driver
         timeout-minutes: 3
         run: make check-mount
+      - name: Close and reopen the desktop with two live mounts and a private tray
+        timeout-minutes: 3
+        run: make check-background

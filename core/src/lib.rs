@@ -11,6 +11,9 @@ mod mount;
 mod notifications;
 mod pairing;
 pub mod service;
+/// Shared 64 px, unpremultiplied RGBA app artwork for notifications and the tray.
+pub const ICON_RGBA: &[u8; 64 * 64 * 4] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/notification.rgba"));
 mod shared;
 mod source;
 mod watch;
@@ -827,7 +830,8 @@ impl App {
                 let engine = self.lock()?;
                 let watching = engine.source.observe();
                 Ok(
-                    json!({"space":engine.space(),"revision":engine.source.revision(engine.space()),"watching":watching}),
+                    json!({"space":engine.space(),"revision":engine.source.revision(engine.space()),"watching":watching,
+                    "pendingEdits": engine.recoveries.iter().filter(|p| p.is_file()).count()}),
                 )
             }
             "drive_profiles" => connection::profiles(),

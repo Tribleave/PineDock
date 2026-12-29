@@ -351,6 +351,16 @@ impl Mounts {
             .item_change(kw)
     }
 
+    pub fn paths(&self) -> Vec<crate::service::MountedFolder> {
+        self.0
+            .iter()
+            .filter(|(_, mount)| mount.running())
+            .map(|(p, mount)| crate::service::MountedFolder {
+                path: p.clone(),
+                writable: mount.writable(),
+            })
+            .collect()
+    }
     pub fn running(&self) -> bool {
         self.0.iter().any(|(_, m)| m.running())
     }
@@ -391,9 +401,10 @@ impl Mounts {
         Ok(())
     }
     pub fn stop(&mut self) -> Result<()> {
+        Mount::seal_all(self.0.iter().map(|(_, mount)| mount))?;
         let mut error = None;
         for (_, m) in self.0.iter_mut().rev() {
-            if let Err(e) = m.stop() {
+            if let Err(e) = m.stop_sealed() {
                 error = Some(e);
             }
         }

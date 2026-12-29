@@ -54,14 +54,19 @@
 
 ## 后台服务
 
-未启动服务时，程序退出就停止任务。若希望退出桌面或终端后继续同步，先关闭已有 PineDock 窗口。使用同一个 Linux 用户和数据目录，解压版可以这样启动。
+桌面端默认启动或接入同一用户、同一数据目录下的后台。关闭窗口会释放交互界面，登录、按需挂载和已确认的任务继续运行。再点应用图标可接回该会话。托盘菜单里的本机目录交给默认文件管理器打开。没有托盘时，可以从应用菜单重新打开窗口。
+
+- 查看后台状态用 `./pinedock-linux --status`。其中 `attached` 表示窗口或终端是否占用交互界面，`online` 表示已登录。`locations` 包含各目录的本机位置和挂载状态。
+- 选择「退出 PineDock」或运行 `./pinedock-linux --gui --quit` 可停止后台并释放挂载。任一按需双向目录有打开的写入句柄时，退出请求会被拒绝，关闭编辑器后可重试。
+- 启动 `--tui` 时会接入已有服务，未启动服务时在前台运行。只用终端且需要关掉界面后继续同步时，先单独启动服务。一次只能接入一个界面。`--demo` 仅供独立演示。
 
 ```sh
 nohup ./pinedock-linux --daemon </dev/null >/dev/null 2>&1 &
 ./pinedock-linux --status
+./pinedock-linux --tui
+# 完全退出时执行
+./pinedock-linux --stop-daemon
 ```
-
-待状态显示 `background` 为 true 后，运行 `./pinedock-linux --gui` 或 `./pinedock-linux --tui`。界面自动连接服务，一次只允许一个界面操作。登录 NAS 并确认自动任务后可关闭界面。用 `./pinedock-linux --status` 查看任务，用 `./pinedock-linux --stop-daemon` 等待当前操作结束并关闭服务。`--demo` 不接入后台，共用同一缓存目录时需要先停止服务。
 
 如果已经通过 `make install` 安装到用户默认目录，也可选用 [systemd 用户单元](../packaging/pinedock.service)。以下命令在用户登录时启动本地服务。只有在界面里重新登录 NAS 并确认后才开始同步。
 

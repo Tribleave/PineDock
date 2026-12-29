@@ -18,6 +18,10 @@ import {
   Search,
   Pin,
   PinOff,
+  Power,
+  FolderLock,
+  FolderSync,
+  FileWarning,
   Plus,
   RefreshCw,
   Settings2,
@@ -172,6 +176,40 @@ const currentSpace = computed(() => {
   const space = state.value?.spaces.find((s) => s.id === state.value?.space);
   return space && spaceTitle(space);
 });
+const mounted = computed(() => {
+  const s = state.value;
+  if (!s?.mounted) return [];
+  if (!s.perFolder) return [{ index: undefined, local: s.mountpoint, lazy: false }];
+  return (s.locations ?? []).flatMap(({ index, local, mounted }) =>
+    mounted && local ? [{ index, local, lazy: s.links[index]?.mode === 'lazy' }] : [],
+  );
+});
+function localLabel(path: string) {
+  const name = path.split('/').pop()!;
+  return mounted.value.filter((m) => m.local.split('/').pop() === name).length > 1
+    ? path.split('/').slice(-2).join(' / ')
+    : name;
+}
+async function showLocal(index?: number) {
+  closeDrawer();
+  try {
+    await command('open_location', { folder: index, app: 'files' });
+  } catch (e) {
+    error.value = String(e);
+  }
+}
+function showPanel(event: Event) {
+  if (busy.value || modal.value || !state.value) return;
+  const view = (event as CustomEvent).detail;
+  if (view === 'login' || view === 'tasks' || view === 'mount') dialog(view);
+}
+function quit() {
+  menu.value = '';
+  closeDrawer();
+  return drive.run(t('正在退出'), async () => {
+    await command('quit_background');
+  });
+}
 const crumbs = computed(() => path.value.split('/').filter(Boolean));
 const percent = computed(() =>
   state.value
@@ -277,8 +315,14 @@ async function readSignal() {
   if (readingSignal || !current || !visibleLibrary()) return;
   readingSignal = true;
   try {
-    const next = await command<{ space: string; revision: number; watching: boolean }>('folder_changes');
+    const next = await command<{
+      space: string;
+      revision: number;
+      watching: boolean;
+      pendingEdits?: number;
+    }>('folder_changes');
     if (current !== state.value || next.space !== current.space) return;
+    if (next.pendingEdits !== undefined) current.pendingEdits = next.pendingEdits;
     watching = next.watching;
     lastSignal = Date.now();
     if (revision !== next.revision && (await checkFolders('signal')) && current === state.value)
@@ -500,6 +544,7 @@ watch(modal, async (m) => {
   if (m && m !== 'login' && m !== 'item') document.querySelector<HTMLElement>('.dialog .close')?.focus();
 });
 onMounted(() => {
+  window.addEventListener('pinedock-view', showPanel);
   init();
   signalTimer = window.setInterval(readSignal, 1500);
   checkTimer = window.setInterval(() => checkFolders('timer'), 20000);
@@ -509,6 +554,7 @@ onMounted(() => {
   compactScreen.addEventListener('change', resize);
 });
 onBeforeUnmount(() => {
+  window.removeEventListener('pinedock-view', showPanel);
   window.clearInterval(checkTimer);
   window.clearInterval(signalTimer);
   window.removeEventListener('focus', checkFolders);
@@ -543,6 +589,8 @@ onBeforeUnmount(() => {
           ref="profile"
           class="profile"
           :title="
+            state.profile +
+            ' · ' +
             t('切换空间') +
             ' · ' +
             (state.demo
@@ -559,8 +607,16 @@ onBeforeUnmount(() => {
         >
           <span class="server"><Server /><i :class="{ offline: !state.online }"></i></span>
           <span class="cut"
-            ><b>{{ state.profile }}</b
-            ><small>{{ currentSpace || state.profile }}</small></span
+            ><b>{{ currentSpace || state.profile }}</b>
+            <small>{{
+              state.demo
+                ? t('本地示例')
+                : !state.online
+                  ? t('离线浏览')
+                  : state.background
+                    ? t('后台运行')
+                    : t('已连接')
+            }}</small></span
           >
           <ChevronsUpDown />
         </button>
@@ -576,7 +632,7 @@ onBeforeUnmount(() => {
             <component :is="item.icon" /><span>{{ item.title }}</span>
           </button>
           <button
-            v-if="writable || tasks.length"
+            v-if="tasks.length || stale"
             class="sync-task"
             :class="{ attention: attention || stale }"
             :title="t('查看和管理同步任务')"
@@ -595,9 +651,28 @@ onBeforeUnmount(() => {
               }}</small></span
             >
           </button>
+          <button v-if="state.pendingEdits" class="recovery-link" @click="dialog('mount')">
+            <FileWarning /><span class="cut">{{ t('待恢复的修改') }}</span>
+          </button>
         </nav>
+        <template v-if="mounted.length">
+          <div class="caption">{{ t('本机文件夹') }}</div>
+          <nav class="local-folders" :aria-label="t('本机文件夹')">
+            <button
+              v-for="item in mounted"
+              :key="item.local"
+              :title="item.local + ' · ' + (item.lazy ? t('按需双向') : t('按需只读'))"
+              :aria-label="item.local"
+              @click="showLocal(item.index)"
+            >
+              <component :is="item.lazy ? FolderSync : FolderLock" />
+              <span class="cut">{{ localLabel(item.local) }}</span>
+              <ArrowUpRight />
+            </button>
+          </nav>
+        </template>
         <div class="spacer"></div>
-        <button class="quota" :title="t('缓存设置')" @click="dialog('prefs')">
+        <button v-if="percent >= 85" class="quota" :title="t('缓存设置')" @click="dialog('prefs')">
           <div><Database />{{ t('总缓存') }}<ChevronRight /></div>
           <div class="track">
             <i
@@ -1086,6 +1161,10 @@ onBeforeUnmount(() => {
           <WifiOff />{{ t('浏览离线副本') }}
         </button>
         <button @click="dialog('mount')"><HardDrive />{{ t('管理挂载目录') }}</button>
+        <template v-if="state.background && !state.demo">
+          <hr />
+          <button @click="quit"><Power />{{ t('退出 PineDock') }}</button>
+        </template>
       </template>
     </div>
     <Transition>
