@@ -20,7 +20,7 @@ data[2781].name = '文档.pdf';
 data[2781].path = '/文档.pdf';
 const report = {};
 let notifications = {alerts:true,summary:false,updates:false};
-let release = {current:'0.9.2',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
+let release = {current:'0.10.0-dev.2',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
 const reviewItems = [
   {
     path: 'previous.cpp',
@@ -280,7 +280,7 @@ async function exercise() {
   await until(() => count() === 100, 'initial');
   if ($('.headline').innerText.includes('上传文件'))
     throw Error('Writes offered without permission');
-  expectCalls('start', ['list', 'state']);
+  expectCalls('start', ['state', 'list', 'state']);
   const statusIcon = $('.entry .status');
   if (statusIcon.textContent.trim() || !statusIcon.querySelector('svg') ||
       !statusIcon.title.includes('按需读取') || !statusIcon.getAttribute('aria-label'))

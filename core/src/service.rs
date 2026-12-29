@@ -149,11 +149,41 @@ impl Drop for Server {
     }
 }
 
+/// Optional read-only migration check from a same-user client. No local
+/// filename is opened by the service and no submitted checksum goes to Drive.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Compare {
+    space: String,
+    scope: String,
+    path: String,
+    files: Vec<crate::source::Candidate>,
+}
+impl Compare {
+    fn run(self, app: &App) -> Result<Value> {
+        let source = {
+            let e = app.lock()?;
+            if e.settings.scope_for(&self.space) != self.scope
+                || !e.settings.spaces.iter().any(|s| s.id == self.space)
+                || self.files.is_empty()
+                || self.files.len() > 2048
+            {
+                return Err(tr("操作参数不完整。").into());
+            }
+            e.source.clone()
+        };
+        let matches = source.compare(&self.space, &self.path, self.files)?;
+        Ok(json!({"matches":matches}))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum Mode {
     Attach(Option<PathBuf>),
     Status,
     Stop,
+    Upgrade,
+    Compare(Compare),
 }
 
 // There is exactly one in-flight request per stream. A broken frame closes
@@ -327,6 +357,13 @@ pub fn stop(root: &Path) -> Result<()> {
     hello(&mut stream, Mode::Stop).map(|_| ())
 }
 
+/// An updater may close the service only with a restorable, idle profile.
+pub fn stop_for_upgrade(root: &Path) -> Result<()> {
+    let mut stream = connect(root)?.ok_or(tr(ABSENT))?;
+    local(stream.set_read_timeout(None))?;
+    hello(&mut stream, Mode::Upgrade).map(|_| ())
+}
+
 fn command(app: &mut App, action: &str, args: Value) -> Result<Value> {
     let mut value = app.call(action, args)?;
     if matches!(action, "state" | "sync_status") {
@@ -353,6 +390,11 @@ fn accept(
         Err(tr("客户端与后台服务版本不同，请先停止旧版服务。").into())
     } else {
         match mode {
+            Mode::Compare(batch) => batch.run(app),
+            Mode::Upgrade => match app.prepare_upgrade() {
+                Ok(()) => return Ok(Some(stream)),
+                Err(message) => Err(message),
+            },
             Mode::Stop => match app.mount.stop() {
                 Ok(()) => return Ok(Some(stream)),
                 Err(message) => Err(message),
@@ -361,6 +403,8 @@ fn accept(
                 let state = app.call("state", json!({}))?;
                 for key in [
                     "online",
+                    "remembered",
+                    "restoring",
                     "demo",
                     "mounted",
                     "notifications",
@@ -379,6 +423,12 @@ fn accept(
                     status["loginCode"] = json!(format!("{code:#06x}"));
                 }
                 status["version"] = json!(VERSION);
+                status["upgradeReady"] = json!(
+                    !app.resume.busy()
+                        && !app.setup.busy_for_upgrade()
+                        && !app.pairing.busy_for_upgrade()
+                        && status["pendingEdits"] == 0
+                );
                 status["attached"] = json!(ui.is_some());
                 Ok(status)
             }),

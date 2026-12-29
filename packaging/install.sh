@@ -3,9 +3,16 @@
 set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 source packaging/paths.sh
-for path in "$app" "${links[@]}"; do
-    [[ ! -e $path && ! -L $path ]] || die "目标已存在，未覆盖 $path。更新前请先卸载旧版本。" "Path already exists at $path. Uninstall the previous version before updating."
-done
+upgrade=0
+if (( $# )); then
+    [[ $# == 1 && $1 == --upgrade ]] || die "用法 install.sh [--upgrade]" "Usage install.sh [--upgrade]"
+    command -v python3 >/dev/null || die "原地升级需要 Python 3。" "Upgrading in place needs Python 3."
+    upgrade=1
+else
+    for path in "$app" "${links[@]}"; do
+        [[ ! -e $path && ! -L $path ]] || die "已存在 $path。升级请运行 ./packaging/install.sh --upgrade" "Already exists at $path. Run ./packaging/install.sh --upgrade to update."
+    done
+fi
 # Exec supports double quoting, but desktop launchers also interpret field codes.
 case "$launcher" in
     *[$'\n\r\t"\\`$%=']*) die "主目录中含桌面启动器无法安全识别的字符，请直接运行程序。" "The desktop launcher cannot safely use this home path. Run the program directly." ;;
@@ -43,10 +50,25 @@ while IFS= read -r line; do
 done < "$tree/packaging/pinedock.desktop" > "$tree/pinedock.desktop"
 (
     cd -- "$tree"
+    # This identifies the manifest format shared by 0.9 and newer clients.
     printf 'PineDock-0.9\0%s\0' "$data"
     find . -type f -print0 | xargs -0 -r sha256sum --zero --
 ) > "$stage/manifest"
 mv -- "$stage/manifest" "$tree/.pinedock-files"
+if (( upgrade )); then
+    # Only discard our original staging tree on refusal. After an exchange it
+    # contains the previous installation, even if the restart failed.
+    candidate=$(stat -Lc '%d:%i' -- "$tree")
+    trap - EXIT
+    result=0
+    python3 -I packaging/upgrade.py "$tree" || result=$?
+    if (( result )) && [[ ! -L $tree && -d $tree && ! -e $stage/preferences.json &&
+                          $(stat -Lc '%d:%i' -- "$tree") == "$candidate" ]]; then
+        rm -rf -- "$tree"
+        rmdir -- "$stage" 2>/dev/null || true
+    fi
+    exit "$result"
+fi
 for link in "${links[@]}"; do mkdir -p -- "$(dirname -- "$link")"; done
 mv -T -n -- "$tree" "$app"
 [[ ! -e $tree ]] || die "安装目录已存在，未覆盖 $app。" "Installation directory already exists at $app."

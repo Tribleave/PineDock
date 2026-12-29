@@ -55,6 +55,7 @@ window.__TAURI_INTERNALS__ = {
       return {
         language,
         canImport: true,
+        canRemember: true,
         importDrive: true,
         hasSaved: !!chosen,
         online: !!chosen,
@@ -178,6 +179,7 @@ window.__TAURI_INTERNALS__ = {
       return {};
     }
     if (action === 'choose_spaces') {
+      expect(kw.remember === (innerWidth === 828), 'session preference across OTP');
       chosen = kw;
       return {};
     }
@@ -202,6 +204,30 @@ function visibleAction() {
     'primary action clipped or covered',
   );
 }
+function testRememberChoice() {
+  const label = $('.session-choice');
+  const input = label.querySelector('input');
+  const control = input.getBoundingClientRect();
+  const password = $('input[autocomplete=current-password]').closest('.setup-input').getBoundingClientRect();
+  const text = document.createRange();
+  text.selectNodeContents(label.lastChild);
+  const rect = text.getBoundingClientRect();
+  expect(Math.abs(control.left - password.left) <= 1, 'misaligned remember option');
+  expect(control.width === 16 && control.height === 16, 'stretched checkbox');
+  expect(rect.left - control.right >= 6 && rect.left - control.right <= 10, 'detached checkbox text');
+  expect(Math.abs(rect.top + rect.height / 2 - control.top - control.height / 2) < 2, 'checkbox baseline');
+  expect(label.clientHeight >= 28 && label.control === input, 'small or disconnected target');
+  if (rect.top > 0 && rect.bottom < innerHeight) {
+    const target = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    expect(target === label, 'remember text not clickable');
+    const before = input.checked;
+    target.click();
+    expect(input.checked !== before, 'remember toggle');
+    input.click();
+    expect(input.checked === before, 'remember reset');
+  }
+}
+
 function testGeometry() {
   const box = $('.onboarding');
   const form = $('.onboarding-content').getBoundingClientRect();
@@ -233,6 +259,7 @@ async function run() {
   for (let i = 0; i < 80 && !$('.setup-ok'); i++) await frame();
   expect(checks === 1 && $('input[autocomplete=username]')?.readOnly, 'import not verified');
   testGeometry();
+  testRememberChoice();
   const sel = $('.language select'),
     b = sel.getBoundingClientRect();
   for (const x of [b.left + 17, b.left + b.width / 2, b.right - 16])
@@ -250,8 +277,12 @@ async function run() {
   sel.dispatchEvent(new Event('change'));
   await frame();
   expect(!$('.onboarding.night') && document.documentElement.lang === 'en', 'appearance');
+  testRememberChoice();
   const field = $('input[autocomplete=current-password]');
   expect(!document.querySelector('input[autocomplete=one-time-code]'), 'premature OTP');
+  const remember = $('.session-choice input');
+  expect(remember && !remember.checked, 'unrequested session storage');
+  if (innerWidth === 828) remember.click();
   field.value = 'fixture';
   field.dispatchEvent(new Event('input'));
   $('.setup-actions .primary').click();

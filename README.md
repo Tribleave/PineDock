@@ -6,7 +6,7 @@
   <a href="https://github.com/Tribleave/PineDock/actions/workflows/ci.yml"><img alt="Linux CI" src="https://github.com/Tribleave/PineDock/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-6659df"></a>
   <a href="https://github.com/Tribleave/PineDock/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Tribleave/PineDock"></a>
-  <p><a href="docs/README.en.md">English</a> · <a href="#快速开始">快速开始</a> · <a href="docs/LINUX.md">发行版依赖</a> · <a href="CHANGELOG.md">更新记录</a> · <a href="CONTRIBUTING.md">参与开发</a></p>
+  <p><a href="docs/README.en.md">English</a> · <a href="#快速开始">快速开始</a> · <a href="docs/LINUX.md">发行版依赖</a> · <a href="ROADMAP.md">更新计划</a> · <a href="CHANGELOG.md">更新记录</a> · <a href="CONTRIBUTING.md">参与开发</a></p>
 </div>
 
 <picture>
@@ -15,7 +15,7 @@
 </picture>
 
 > [!IMPORTANT]
-> **首次连接默认只读。** 已在一套真实 NAS 上验证登录、按需读取、个人和团队空间挂载、变更信号及单个空文件的可逆改名。写回、冲突与桌面回收还原主要在本机模拟服务上验证。准备迁移重要目录前，查看[产品缺口与验收清单](docs/READINESS.md)。
+> **首次连接默认只读。** 已在一套真实 NAS 上验证个人与团队挂载、按需读取和变更信号。0.10 开发版还在个人测试目录验证了写回、回收与还原，并完成了带挂载升级。多人并发写入和故障恢复仍需更多设备验证。准备迁移重要目录前，查看[产品缺口与验收清单](docs/READINESS.md)。
 
 ## 快速开始
 
@@ -28,7 +28,7 @@ cd PineDock-0.9.2-linux-x86_64
 ./pinedock-linux --gui
 ```
 
-桌面需要 GTK 3 和 WebKitGTK 4.1。终端运行 `./pinedock-linux --tui`，不依赖图形桌面。可选的 `./packaging/install.sh` 会添加应用菜单入口和 `~/.local/bin/pinedock`。升级前退出应用并停止旧版后台服务。详见[发行版依赖、安装和卸载](docs/LINUX.md)。
+桌面需要 GTK 3 和 WebKitGTK 4.1。终端运行 `./pinedock-linux --tui`，不依赖图形桌面。可选的 `./packaging/install.sh` 会添加应用菜单入口和 `~/.local/bin/pinedock`。0.10 开发版支持带配置原地升级。详见[发行版依赖、安装和卸载](docs/LINUX.md)。
 
 **关掉窗口，挂载继续。** 日常直接用文件管理器或终端。点系统托盘或侧栏「本机文件夹」里的目录名，默认文件管理器会打开该目录。点松树图标回到 PineDock。要卸载目录并停止服务，选「退出 PineDock」。
 
@@ -115,7 +115,7 @@ make all
 | 点「打开 PineDock」或从应用菜单启动 | 进入文件库或登录页 |
 | 点「退出 PineDock」 | 停止后台并释放挂载。仍有文件正在编辑时请先保存并关闭 |
 
-无系统托盘时，可在应用的空间菜单或登录页的 PineDock 菜单中退出。终端可运行 `./pinedock-linux --status` 查看状态，`./pinedock-linux --gui --quit` 退出。后台重启后需重新登录并确认任务。单独启动终端版时，若没有运行中的服务，退出终端会停止同步。详见[后台服务与可选 systemd 配置](docs/SYNC.md#后台服务)。
+无系统托盘时，可在应用的空间菜单或登录页的 PineDock 菜单中退出。终端可运行 `./pinedock-linux --status` 查看状态，`./pinedock-linux --gui --quit` 退出。正式版 0.9.2 重启后台后需重新登录并确认任务。单独启动终端版时，若没有运行中的服务，退出终端会停止同步。详见[后台服务与可选 systemd 配置](docs/SYNC.md#后台服务)。
 
 ## 桌面通知与版本检查
 
@@ -208,6 +208,12 @@ make all
 
 终端按 `?` 查看完整快捷键。桌面支持浅色与深色、列表和网格视图，终端可预览文本，图片可导出后查看。
 
+## 0.10 开发版的升级与恢复
+
+从新构建目录运行 `./packaging/install.sh --upgrade`。程序会检查任务、草稿和打开的文件。切换时挂载会短暂断开，原安装和偏好备份会保留。从 0.9.2 升级后需再登录一次。详见[原地升级](docs/LINUX.md#原地升级)。
+
+勾选[「保持登录」](docs/stay-signed-in.zh.png)后，系统密钥环保存 PineDock 会话。以后重启时会尝试恢复登录和先前启用的按需挂载。使用「偏好设置」或终端 `Shift+K` 可更改这个选项。会话失效时请重新登录。不会自动启动全量同步。
+
 ## 数据边界
 
 - **按需浏览和挂载**首次读取时下载整个文件。文件管理器的缩略图或索引服务也可能触发读取。目录索引默认复用 30 秒，可手动刷新。
@@ -226,7 +232,7 @@ make all
 | [tui](tui/) | Ratatui 与 Crossterm 终端客户端 |
 | [fuse](fuse/) | 可选的 libfuse3 只读桥接层 |
 
-`make test` 使用内置样例、临时目录和本地模拟服务，无需 NAS。测试覆盖目录分页、2,785 个文件的重复刷新、旧版本留存、损坏检测、账号隔离及禁止覆盖导出等场景。执行 `python3 scripts/check-locales.py` 可核对语言包。构建终端后，可用 `make check-connect` 测试首次登录、多空间与离线重启，用 `make check-sync` 运行 [TLS 联调](docs/SYNC-DESIGN.md#大文件差量传输)。用 `make check-notifications` 在独立 D-Bus 上验证提醒，或用 `make check-mount` 在临时目录测试内核挂载。依赖和已测范围见[兼容性说明](docs/LINUX.md)。
+`make test` 使用内置样例、临时目录和本地模拟服务，无需 NAS。测试覆盖目录分页、2,785 个文件的重复刷新、旧版本留存、损坏检测、账号隔离及禁止覆盖导出等场景。执行 `python3 scripts/check-locales.py` 可核对语言包。使用完整构建时，`make check-resume` 测试登录恢复、升级和回退。构建终端后，可用 `make check-connect` 测试首次登录、多空间与离线重启，用 `make check-sync` 运行 [TLS 联调](docs/SYNC-DESIGN.md#大文件差量传输)。用 `make check-notifications` 在独立 D-Bus 上验证提醒，或用 `make check-mount` 在临时目录测试内核挂载。依赖和已测范围见[兼容性说明](docs/LINUX.md)。
 
 欢迎提交 [问题报告](https://github.com/Tribleave/PineDock/issues/new/choose) 或阅读[贡献指南](CONTRIBUTING.md)。涉及凭据或安全问题请使用[私密报告](SECURITY.md)。
 

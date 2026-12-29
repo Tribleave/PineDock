@@ -49,6 +49,16 @@ pub(crate) struct Node {
     pub native: Option<(u64, u64)>,
 }
 
+/// A prior sync record whose contents were also verified on local disk.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Candidate {
+    name: String,
+    id: String,
+    size: u64,
+    checksum: String,
+}
+
 /// A complete directory listing must account for non-transferable names.
 #[derive(Clone)]
 pub(crate) enum Member {
@@ -81,7 +91,8 @@ pub(crate) struct Drive {
     writes: HashMap<String, WriteRoot>,
     pub channels: usize,
     pub discovery_warning: Option<&'static str>,
-    observer: Observer,
+    pub(super) observer: Observer,
+    pub(super) pin: Option<Vec<u8>>,
     runtime: Runtime,
 }
 
@@ -158,6 +169,22 @@ impl Drive {
         expected: Option<&sproto::client::KnownServer>,
         auth_code: &mut Option<u32>,
     ) -> Result<Option<(Self, Vec<Space>)>> {
+        let credentials = Credentials::Password {
+            username: p.username.clone(),
+            password,
+            otp: (!otp.is_empty()).then_some(otp),
+        };
+        Self::open(p, channels, credentials, None, expected, auth_code)
+    }
+
+    pub(super) fn open(
+        p: &Profile,
+        channels: usize,
+        credentials: Credentials,
+        device_uuid: Option<String>,
+        expected: Option<&sproto::client::KnownServer>,
+        auth_code: &mut Option<u32>,
+    ) -> Result<Option<(Self, Vec<Space>)>> {
         let runtime = local(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -171,13 +198,9 @@ impl Drive {
                 tls: TlsMode::Verified,
                 tls_server_name: (!p.server_name.is_empty()).then(|| p.server_name.clone()),
                 trusted_ca_der: vec![],
-                device_uuid: None,
+                device_uuid,
                 max_channels: MaxChannels(channels),
-                credentials: Credentials::Password {
-                    username: p.username.clone(),
-                    password,
-                    otp: (!otp.is_empty()).then_some(otp),
-                },
+                credentials,
             },
             expected,
         )) {
@@ -255,6 +278,7 @@ impl Drive {
             Self {
                 session: ReadSession::new(client),
                 observer,
+                pin: expected.map(|known| known.certificate_signature.clone()),
                 discovery_warning,
                 writes,
                 channels,
@@ -459,6 +483,53 @@ impl Source {
             .block_on(d.session.rename_at(root, target))
             .map_err(safe)?;
         d.node(view, n)
+    }
+
+    /// One current, complete directory from the server. Do not descend into
+    /// children, hydrate bodies or trust an offline cache for space reclamation.
+    pub(super) fn compare(
+        &self,
+        space: &str,
+        path: &str,
+        files: Vec<Candidate>,
+    ) -> Result<HashMap<String, String>> {
+        check_path(path)?;
+        let Self::Drive(d) = self else {
+            return Err(tr("请先连接 NAS。").into());
+        };
+        let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
+        let mut expected = HashMap::new();
+        for file in files {
+            if file.name.is_empty()
+                || file.name.contains('/')
+                || matches!(file.name.as_str(), "." | "..")
+                || file.id.is_empty()
+                || file.checksum.len() != 32
+                || !file.checksum.bytes().all(|v| v.is_ascii_hexdigit())
+                || expected.insert(file.name.clone(), file).is_some()
+            {
+                return Err(tr("操作参数不完整。").into());
+            }
+        }
+        let rows = d
+            .runtime
+            .block_on(d.session.list_dir(view, path))
+            .map_err(safe)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|n| {
+                let known = expected.get(&n.name)?;
+                if n.file_type != FileType::File
+                    || n.file_id != known.id
+                    || n.file_size != known.size
+                    || !n.hash.eq_ignore_ascii_case(&known.checksum)
+                {
+                    return None;
+                }
+                let version = d.session.revision(view, &n);
+                Some((n.name, version))
+            })
+            .collect())
     }
 
     pub fn members(&self, space: &str, path: &str) -> Result<Vec<Member>> {

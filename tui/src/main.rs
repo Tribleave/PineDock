@@ -71,7 +71,7 @@ fn options() -> Result<Option<Options>, String> {
                 return Ok(None);
             }
             Some("--demo") => demo = true,
-            Some(m @ ("--daemon" | "--status" | "--stop-daemon")) => {
+            Some(m @ ("--daemon" | "--status" | "--stop-daemon" | "--quit-for-upgrade")) => {
                 if mode.replace(m.to_owned()).is_some() {
                     return Err(tr("一次只能选择一个服务命令。").into());
                 }
@@ -111,6 +111,7 @@ fn options() -> Result<Option<Options>, String> {
         Some("--daemon") => tray::run(root, mountpoint)?,
         Some(_) if custom_point => return Err(tr("请在启动服务时设置挂载目录。").into()),
         Some("--status") => println!("{}", service::status(&root)?),
+        Some("--quit-for-upgrade") => service::stop_for_upgrade(&root)?,
         Some("--stop-daemon") => {
             service::stop(&root)?;
             println!("{}", tr("PineDock 后台服务已停止。"));
@@ -129,6 +130,12 @@ fn worker(opts: Options, jobs: Receiver<Job>, replies: Sender<Result<Reply, Stri
                 return;
             }
         };
+    while app
+        .call("state", serde_json::json!({}))
+        .is_ok_and(|s| s["restoring"] == true)
+    {
+        std::thread::sleep(Duration::from_millis(250));
+    }
     while let Some(job) = app.receive(&jobs) {
         let result = job.execute(|action, args| app.call(action, args));
         if replies.send(result).is_err() {

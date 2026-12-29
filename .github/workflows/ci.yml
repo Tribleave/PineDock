@@ -24,6 +24,7 @@ jobs:
           persist-credentials: false
       - run: rustup default stable
       - run: cargo fmt --all --check
+      - run: make check-version
       - run: python3 scripts/check-locales.py
       - run: make test
       - run: cargo build --locked -p pinedock-tui && target/debug/pinedock-tui --version
@@ -42,7 +43,7 @@ jobs:
       - name: Install Linux libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libfuse3-dev fuse3 desktop-file-utils pkg-config python3-gi gir1.2-webkit2-4.1 xvfb xauth x11-utils rdiff openssl dbus-daemon libglib2.0-bin libnotify-bin
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev libfuse3-dev fuse3 desktop-file-utils pkg-config python3-gi gir1.2-webkit2-4.1 xvfb xauth x11-utils rdiff openssl dbus-daemon libglib2.0-bin libnotify-bin libsecret-tools gnome-keyring psmisc
           rustup default stable
       - name: Build the interface and FUSE bridge
         run: |
@@ -71,6 +72,9 @@ jobs:
       - name: Verify on-demand reads, writes and recovery with the kernel FUSE driver
         timeout-minutes: 3
         run: make check-mount
+      - name: Verify session recovery, package upgrades and rollback in a private keyring
+        timeout-minutes: 4
+        run: make check-resume
       - name: Close and reopen the desktop with two live mounts and a private tray
         timeout-minutes: 3
         run: make check-background

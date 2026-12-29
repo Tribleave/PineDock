@@ -308,6 +308,7 @@ impl Job {
                 | "links_save"
                 | "cancel_login"
                 | "notification_settings"
+                | "remember_session"
                 | "notification_test"
                 | "check_update"
         ) {
@@ -1099,6 +1100,10 @@ impl Browser {
             "channels" => tr("常规连接数已保存，下次连接生效").into(),
             "language" => tr("语言已更新").into(),
             "notification_settings" => tr("已保存通知与更新设置").into(),
+            "remember_session" if yes(&self.state["remembered"]) => {
+                tr("登录会话保存在系统密钥环").into()
+            }
+            "remember_session" => tr("已取消保持登录").into(),
             "notification_test" => tr("已交给桌面通知服务").into(),
             "check_update" => {
                 self.error = yes(&r.result["failed"]);
@@ -1750,6 +1755,14 @@ impl Browser {
                     ));
                 }
             }
+            Char('K') => {
+                let enabled = !yes(&self.state["remembered"]);
+                if enabled && (!yes(&self.state["online"]) || !yes(&self.state["canRemember"])) {
+                    self.fail(tr("无法使用系统密钥环"));
+                } else {
+                    return Some(self.job("remember_session", json!({"enabled": enabled})));
+                }
+            }
             Char('a') => return Some(self.job("activity", json!({}))),
             Char('t') => {
                 if let Some(task) = rows(&self.state["tasks"]).first() {
@@ -1940,6 +1953,7 @@ e               清除此文件的缓存或删除旧版
 Shift+U         清理当前空间未固定的缓存
 l               设置所有空间的缓存总上限
 n               通知与更新，t 测试通知，u 检查正式版
+Shift+K         开启或取消保持登录
 
 上传与同步
 u               上传本机文件到当前 Drive 目录，跳过同名文件
