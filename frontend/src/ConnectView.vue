@@ -40,7 +40,8 @@ const profile = ref({ ...props.state.last }),
   channels = ref(props.state.channels);
 const policy = props.state.channelPolicy;
 const saved = ref<RecordItem[]>([]),
-  reference = ref(props.state.reference ?? '');
+  reference = ref(props.state.canImport ? (props.state.reference ?? '') : '');
+const remember = ref(!!props.state.remembered && !!props.state.canRemember);
 const secret = ref(''),
   otp = ref(''),
   otpRequired = ref(false),
@@ -115,6 +116,7 @@ async function discover(openSingle = false) {
 }
 function manual() {
   reference.value = '';
+  remember.value = false;
   saved.value = [];
   profile.value = { host: '', port: 6690, username: '', server_name: '' };
   error.value = '';
@@ -130,6 +132,7 @@ function verify(record?: RecordItem) {
       'connection_check',
       target ? { reference: target } : { host: p.host, port: p.port, server_name: p.server_name },
     );
+    if (target !== props.state.reference && target) remember.value = false;
     reference.value = target;
     checkedAt = performance.now();
     build.value = checked.build;
@@ -209,6 +212,7 @@ function enter() {
     await command('choose_spaces', {
       ids: ids.value,
       primary,
+      remember: remember.value,
       readOnly: !rows.value.some(writes),
       folders: rows.value,
     });
@@ -447,6 +451,15 @@ onBeforeUnmount(() => {
                     >
                       <component :is="shown ? EyeOff : Eye" /></button></span
                 ></label>
+                <label
+                  v-if="state.canRemember"
+                  class="session-choice"
+                  :title="t('登录会话保存在系统密钥环')"
+                >
+                  <input v-model="remember" type="checkbox" />
+                  <Check v-if="remember" aria-hidden="true" />
+                  {{ t('保持登录') }}
+                </label>
               </template>
               <button
                 v-if="rejected && !manualCode"
@@ -945,6 +958,46 @@ input[type='checkbox'] {
   margin: 0;
   accent-color: var(--brand);
 }
+.signin-form label.session-choice {
+  position: relative;
+  display: inline-flex;
+  align-self: flex-start;
+  align-items: center;
+  min-height: 28px;
+  margin-block: -4px;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--secondary);
+}
+.session-choice input[type='checkbox'] {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 1.5px solid var(--dim);
+  border-radius: 4px;
+  cursor: inherit;
+}
+.session-choice:hover input {
+  border-color: var(--accent);
+}
+.session-choice input:checked {
+  background: var(--brand);
+  border-color: var(--brand);
+}
+.session-choice input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.session-choice svg {
+  position: absolute;
+  inset-inline-start: 2px;
+  width: 12px;
+  height: 12px;
+  color: white;
+  stroke-width: 3;
+  pointer-events: none;
+}
 .advanced summary {
   margin: 0;
   font-size: 13px;
@@ -1283,14 +1336,21 @@ h2 {
     padding-block: 12px;
     gap: 10px;
   }
-  .signin-form label {
-    display: grid;
-    grid-template-columns: 8.5em minmax(0, 1fr);
-    align-items: center;
-    column-gap: 10px;
+  .signin-form {
+    --label-width: 8.5em;
+    --field-gap: 10px;
   }
-  .signin-form label:lang(zh) {
-    grid-template-columns: 5.5em minmax(0, 1fr);
+  .signin-form:lang(zh) {
+    --label-width: 5.5em;
+  }
+  .signin-form label:not(.session-choice) {
+    display: grid;
+    grid-template-columns: var(--label-width) minmax(0, 1fr);
+    align-items: center;
+    column-gap: var(--field-gap);
+  }
+  .signin-form .session-choice {
+    margin-inline-start: calc(var(--label-width) + var(--field-gap));
   }
   .signin-form .setup-input {
     margin-top: 0;

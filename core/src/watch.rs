@@ -65,6 +65,16 @@ impl Observer {
         });
     }
 
+    pub(super) fn session(&self) -> (&str, &str) {
+        self.client.keyring_session()
+    }
+
+    pub(super) fn roots(&self) -> Vec<(u64, u64)> {
+        let mut roots: Vec<_> = self.roots.iter().map(|w| (w.view_id, w.node_id)).collect();
+        roots.sort_unstable();
+        roots
+    }
+
     pub(crate) fn revision(&self, space: &str) -> u64 {
         space
             .parse()

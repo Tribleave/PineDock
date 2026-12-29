@@ -349,7 +349,14 @@ impl Client {
             Credentials::Session {
                 session,
                 restore_id,
-            } => (session.clone(), Some(restore_id.as_str())),
+            } => {
+                // Check the verified peer before disclosing a bearer credential,
+                // even when an imported certificate pin was never configured.
+                if session.is_empty() || restore_id.is_empty() || *restore_id != initial_restore {
+                    return Err(Error::IdentityChanged);
+                }
+                (session.clone(), Some(restore_id.as_str()))
+            }
         };
 
         let info_req = pmap! {
@@ -364,11 +371,12 @@ impl Client {
         let restore_id = info_resp
             .get("database_restore_id")
             .and_then(|v| v.as_str())
-            .or(supplied_restore_id)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::Decode("missing database_restore_id".into()))?
             .to_string();
-        if expected.is_some_and(|server| server.restore_id != restore_id) {
+        if expected.is_some_and(|server| server.restore_id != restore_id)
+            || supplied_restore_id.is_some_and(|id| id != restore_id)
+        {
             return Err(Error::IdentityChanged);
         }
 
@@ -408,7 +416,19 @@ impl Client {
         })
     }
 
-    /// One-way identity for matching server echoes across reconnects. Never persist the token.
+    /// For explicit OS keyring integration only. This pair is a credential.
+    /// Never put it in a profile, log, IPC response or command line.
+    pub fn keyring_session(&self) -> (&str, &str) {
+        (
+            &self.session,
+            self.agent
+                .get("device_uuid")
+                .and_then(PObject::as_str)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// One-way identity for matching server echoes across reconnects.
     pub fn commit_fingerprint(&self) -> String {
         session_fingerprint(&self.session)
     }

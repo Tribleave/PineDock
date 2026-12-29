@@ -29,6 +29,7 @@ pub enum Intent {
     Folders,
     Tasks,
     Quit,
+    Upgrade,
 }
 impl Intent {
     pub fn view(self) -> Option<&'static str> {
@@ -45,13 +46,14 @@ impl Intent {
             "--folders" => Some(Self::Folders),
             "--tasks" => Some(Self::Tasks),
             "--quit" => Some(Self::Quit),
+            "--quit-for-upgrade" => Some(Self::Upgrade),
             _ => None,
         }
     }
 }
 
 /// Use an abstract address so a crash cannot leave behind a stale lock file.
-/// Only same-user peers can send one of the five argument-free actions.
+/// Only same-user peers can send one of the argument-free actions.
 pub struct Window(UnixListener);
 
 impl Window {
@@ -87,13 +89,19 @@ impl Window {
                     Intent::Folders,
                     Intent::Tasks,
                     Intent::Quit,
+                    Intent::Upgrade,
                 ]
                 .into_iter()
                 .find(|a| *a as u8 == msg[0]) else {
                     continue;
                 };
-                if action == Intent::Quit {
-                    match service::stop(&root) {
+                if matches!(action, Intent::Quit | Intent::Upgrade) {
+                    let stop = if action == Intent::Upgrade {
+                        service::stop_for_upgrade
+                    } else {
+                        service::stop
+                    };
+                    match stop(&root) {
                         Ok(()) => {
                             app.exit(0);
                             break;

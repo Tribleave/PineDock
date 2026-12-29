@@ -1083,6 +1083,9 @@ impl Coordinator {
     pub fn needs_review(&self) -> bool {
         self.tasks.iter().any(|job| job.needs_review())
     }
+    pub fn busy_for_upgrade(&self) -> bool {
+        self.pending.is_some() || self.scan.is_some() || self.has_jobs()
+    }
     pub fn has_jobs(&self) -> bool {
         !self.tasks.is_empty()
     }

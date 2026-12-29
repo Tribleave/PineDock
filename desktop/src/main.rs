@@ -193,9 +193,9 @@ async fn perform(
         }
         "setup_folders" | "folders" | "open_location" | "item_change" | "language" | "channels"
         | "general_settings" | "links_save" | "drive_profiles" | "connection_check"
-        | "authorize" | "choose_spaces" | "cancel_login" | "state" | "space" | "demo"
-        | "offline" | "list" | "cached" | "pin" | "unpin" | "evict" | "preview" | "limit"
-        | "release" | "mount" | "unmount" => &action,
+        | "authorize" | "choose_spaces" | "remember_session" | "cancel_login" | "state"
+        | "space" | "demo" | "offline" | "list" | "cached" | "pin" | "unpin" | "evict"
+        | "preview" | "limit" | "release" | "mount" | "unmount" => &action,
         _ => return Err(tr("不支持的操作").into()),
     };
     let (tx, rx) = oneshot::channel();
@@ -263,11 +263,15 @@ fn run() -> Result<(), String> {
         let Some(window) = Window::claim(&root, intent)? else {
             return Ok(());
         };
-        if intent == Intent::Quit {
+        if matches!(intent, Intent::Quit | Intent::Upgrade) {
             if service::status(&root)?["attached"] == true {
                 return Err(tr("已有客户端连接后台服务，请先关闭另一个界面。").into());
             }
-            return service::stop(&root);
+            return if intent == Intent::Upgrade {
+                service::stop_for_upgrade(&root)
+            } else {
+                service::stop(&root)
+            };
         }
         Some(window)
     };

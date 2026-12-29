@@ -10,6 +10,7 @@ import {
   Palette,
   RefreshCw,
   Settings2,
+  KeyRound,
   ShieldAlert,
   Sun,
 } from '@lucide/vue';
@@ -21,11 +22,15 @@ const props = defineProps<{
   busy: string;
   stats: State['stats'];
   activeChannels?: number;
+  remembered?: boolean;
+  canRemember?: boolean;
+  online?: boolean;
   policy: State['channelPolicy'];
 }>();
 const emit = defineEmits<{
   close: [];
   general: [];
+  remember: [enabled: boolean];
   save: [prefs: Notifications];
   check: [action: 'notification_test' | 'open_releases' | 'check_update'];
   refreshed: [update: ReleaseInfo];
@@ -145,6 +150,25 @@ function checkNow() {
         </template>
         <span v-else class="pool-status">{{ t('常规连接数应在 3 到 16 之间。') }}</span>
       </p>
+      <button
+        v-if="online || remembered"
+        type="button"
+        role="switch"
+        :aria-checked="!!remembered"
+        :aria-label="t('保持登录')"
+        :disabled="!!busy || (!remembered && !canRemember)"
+        class="notice-option"
+        @click="emit('remember', !remembered)"
+      >
+        <KeyRound />
+        <span
+          ><b>{{ t('保持登录') }}</b
+          ><small>{{
+            canRemember ? t('登录会话保存在系统密钥环') : t('请安装 libsecret 的 secret-tool')
+          }}</small></span
+        >
+        <i aria-hidden="true"></i>
+      </button>
       <div class="pref">
         {{ t('语言') }}
         <div class="spacer"></div>

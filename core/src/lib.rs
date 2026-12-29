@@ -10,6 +10,7 @@ mod links;
 mod mount;
 mod notifications;
 mod pairing;
+mod resume;
 pub mod service;
 /// Shared 64 px, unpremultiplied RGBA app artwork for notifications and the tray.
 pub const ICON_RGBA: &[u8; 64 * 64 * 4] =
@@ -77,6 +78,8 @@ struct Settings {
     notifications: notifications::Preferences,
     #[serde(default)]
     releases: notifications::History,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remember: Option<resume::Bookmark>,
     last: Option<Profile>,
     #[serde(default)]
     reference: Option<String>,
@@ -111,6 +114,7 @@ impl Default for Settings {
         Self {
             notifications: notifications::Preferences::default(),
             releases: notifications::History::default(),
+            remember: None,
             last: None,
             language: i18n::Language::default(),
             reference: None,
@@ -455,6 +459,7 @@ fn location(path: &Path) -> Result<PathBuf> {
 
 pub struct App {
     setup: connection::Setup,
+    resume: resume::Restore,
     reader: document::Reader,
     notices: notifications::Center,
     pairing: pairing::Coordinator,
@@ -502,7 +507,8 @@ impl App {
             ));
         }
         let engine = Arc::new(Mutex::new(engine));
-        Ok(Self {
+        let mut app = Self {
+            resume: resume::Restore::default(),
             setup: connection::Setup::default(),
             reader: document::Reader::default(),
             notices: notifications::Center::default(),
@@ -512,7 +518,11 @@ impl App {
             engine,
             mountpoint,
             root,
-        })
+        };
+        if !demo {
+            app.begin_restore()?;
+        }
+        Ok(app)
     }
     fn lock(&self) -> Result<MutexGuard<'_, Engine>> {
         self.engine
@@ -770,6 +780,7 @@ impl App {
     /// Advance at most one automatic job. No polling thread touches SQLite
     /// concurrently with interactive commands.
     pub fn pulse(&mut self) -> Result<()> {
+        self.finish_restore();
         self.setup.expire();
         if let Ok(mut engine) = self.engine.lock() {
             self.notices.pulse(&mut engine);
@@ -815,7 +826,40 @@ impl App {
     }
 
     pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
-        self.dispatch(action, kw).map_err(i18n::error)
+        self.finish_restore();
+        if matches!(
+            action,
+            "connection_check" | "authorize" | "connect" | "demo" | "offline"
+        ) {
+            self.resume.cancel();
+        } else if self.resume.busy()
+            && !matches!(
+                action,
+                "state"
+                    | "sync_status"
+                    | "language"
+                    | "drive_profiles"
+                    | "update_status"
+                    | "remember_session"
+            )
+        {
+            return Err(tr("正在恢复连接").into());
+        }
+        let selecting = matches!(action, "choose_spaces" | "connect");
+        let enable = selecting && kw["remember"] == true;
+        let previous = if selecting {
+            self.lock()?.settings.remember.clone()
+        } else {
+            None
+        };
+        let result = self.dispatch(action, kw).map_err(i18n::error)?;
+        if selecting {
+            self.selected_login(previous, enable);
+        }
+        if matches!(action, "mount" | "unmount" | "links_save") {
+            self.checkpoint_mounts()?;
+        }
+        Ok(result)
     }
     fn dispatch(&mut self, action: &str, mut kw: Value) -> Result<Value> {
         if matches!(
@@ -826,6 +870,10 @@ impl App {
             return Err(tr("请先卸载当前空间，再切换连接。").into());
         }
         match action {
+            "remember_session" => {
+                self.remember_session(kw["enabled"].as_bool().ok_or(tr("操作参数不完整。"))?)?;
+                Ok(json!({}))
+            }
             "folder_changes" => {
                 let engine = self.lock()?;
                 let watching = engine.source.observe();
@@ -1002,6 +1050,11 @@ impl App {
                     );
                     let scoped = !engine.demo() && engine.settings.scoped();
                     value["perFolder"] = json!(scoped);
+                    value["canRemember"] = json!(resume::available() && !engine.demo());
+                    value["remembered"] =
+                        json!(engine.settings.remember.is_some() && !engine.demo());
+                    value["restoring"] = json!(self.resume.busy());
+                    value["loginNotice"] = json!(self.resume.notice.map(i18n::tr));
                     let (watching, received) = engine.source.observation_status();
                     value["folderWatch"] = json!({"watching":watching,"received":received});
                     if !engine.demo() {

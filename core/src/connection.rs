@@ -396,6 +396,9 @@ impl Endpoint {
     }
 }
 impl Setup {
+    pub fn busy_for_upgrade(&self) -> bool {
+        self.pending.is_some() || self.login.is_some()
+    }
     pub fn expire(&mut self) {
         if self
             .endpoint
@@ -578,6 +581,7 @@ impl Login {
         let links = configured
             .unwrap_or_else(|| links::defaults(&spaces, same.then_some(&engine.settings), legacy));
         let pending = Settings {
+            remember: None,
             last: Some(self.endpoint.profile.clone()),
             channels: self.drive.channels,
             reference: self.endpoint.reference.clone(),

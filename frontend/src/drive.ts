@@ -98,6 +98,10 @@ export type State = SyncStatus & {
   language?: string;
   systemLanguage?: string;
   canImport?: boolean;
+  canRemember?: boolean;
+  remembered?: boolean;
+  restoring?: boolean;
+  loginNotice?: string;
   importDrive?: boolean;
   openView?: 'login' | 'mount' | 'tasks';
   reference?: string;
@@ -280,12 +284,28 @@ export function useDrive() {
     history.value = [start];
     resetView();
     try {
+      // Preserve the one-shot window intent across reconnect polling.
+      const first = startup ? await command<State>('state') : undefined;
+      if (first?.restoring) {
+        configure(first.language, first.systemLanguage);
+        busy.value = t('正在恢复连接');
+        while ((await command<State>('state')).restoring)
+          await new Promise((resolve) => window.setTimeout(resolve, 300));
+      }
       await load();
-      if (startup && state.value?.openView) dialog(state.value.openView);
+      if (state.value && first?.importDrive) state.value.importDrive = true;
+      if (first?.openView) dialog(first.openView);
+      else if (startup && state.value?.remembered && !state.value.online) dialog('login');
+      if (state.value?.loginNotice && (startup || state.value.online))
+        error.value = state.value.loginNotice;
     } catch (e) {
       // A saved offline profile can exist before the first successful listing.
       await update();
-      if (startup && state.value?.needsConnection && state.value.hasSaved) {
+      if (
+        startup &&
+        state.value?.hasSaved &&
+        (state.value.needsConnection || (state.value.remembered && !state.value.online))
+      ) {
         dialog('login');
         return;
       }
@@ -455,6 +475,15 @@ export function useDrive() {
       );
     });
   }
+  function rememberSession(enabled: boolean) {
+    return run(t('正在更新'), async () => {
+      try {
+        await command('remember_session', { enabled });
+      } finally {
+        await update();
+      }
+    });
+  }
   function saveNotifications(prefs: Notifications) {
     return run(t('正在保存通知偏好'), async () => {
       const saved = await command<Notifications>('notification_settings', { ...prefs });
@@ -509,6 +538,7 @@ export function useDrive() {
     toggleFolder,
     check,
     saveNotifications,
+    rememberSession,
     run,
     notify,
     load,
