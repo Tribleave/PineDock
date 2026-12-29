@@ -122,20 +122,43 @@ impl Client {
     /// Initial cursor zero is observed to return current nodes including the root;
     /// concurrent snapshot/bootstrap and cursor-reset cases still require validation.
     pub async fn pull_events(&self, watch: &Watch) -> Result<EventBatch> {
+        self.pull_with(watch, true, |r| parse_events(r, watch.cursor))
+            .await
+    }
+
+    /// Identity lookup only. No incremental events are consumed and no
+    /// checkpoint is advanced, even when the server includes other records.
+    pub(crate) async fn personal_file_id(&self, view_id: u64, node_id: u64) -> Result<String> {
+        let root = Watch {
+            view_id,
+            node_id,
+            path: "/".into(),
+            cursor: EventCursor(0),
+        };
+        self.pull_with(&root, false, |r| parse_home_id(r, view_id, node_id))
+            .await
+    }
+
+    async fn pull_with<T>(
+        &self,
+        watch: &Watch,
+        recursive: bool,
+        parse: impl FnOnce(&PObject) -> Result<T>,
+    ) -> Result<T> {
         validate_path(&watch.path)?;
         let req = self.build_request(
             "pull_event",
             pmap! {
                 "view_id" => watch.view_id, "node_id" => watch.node_id,
                 "path" => watch.path.as_str(), "sync_id" => watch.cursor.0,
-                "recursive" => true, "offset" => 0u64,
+                "recursive" => recursive, "offset" => 0u64,
                 "file" => true, "mtime" => true, "execbit" => true,
             },
         );
         let mut guard = self.pool.acquire().await?;
         let result = async {
             let response = guard.channel().request(frame::SCMD_REQUEST, &req).await?;
-            parse_events(&response, watch.cursor)
+            parse(&response)
         }
         .await;
         guard.poison_on_err(result)
@@ -262,6 +285,61 @@ fn parse_notification(r: &PObject, previous_digest: &str) -> Result<Notification
     })
 }
 
+fn recovery_flags(r: &PObject) -> (bool, bool) {
+    let set = |key| !matches!(r.get(key), None | Some(PObject::Integer(0)));
+    (set("rescan_later"), set("merge_mode"))
+}
+
+// Some peers return unrelated historical events with no file.max_id even
+// for non-recursive requests. Never invent a file version for those records.
+// Only the unique active directory at "/" can bind the upload address.
+fn parse_home_id(r: &PObject, view: u64, node: u64) -> Result<String> {
+    if view == 0 || node == 0 || recovery_flags(r) != (false, false) {
+        return Err(Error::WriteRefused);
+    }
+    let next = integer(r, "next_sync_id")?;
+    let rows = r
+        .get("event_list")
+        .and_then(PObject::as_array)
+        .ok_or(Error::WriteRefused)?;
+    let mut found = None;
+    for event in rows {
+        let path = event
+            .get("path")
+            .and_then(PObject::as_str)
+            .ok_or(Error::WriteRefused)?;
+        validate_path(path)?;
+        if event
+            .get("destination")
+            .and_then(|dst| dst.get("path"))
+            .and_then(PObject::as_str)
+            == Some("/")
+        {
+            return Err(Error::WriteRefused);
+        }
+        if path != "/" {
+            continue;
+        }
+        let file = event.get("file").ok_or(Error::WriteRefused)?;
+        let id = identity(event, "file_id")?;
+        if found.is_some()
+            || event.get("type").and_then(PObject::as_str) != Some("modify")
+            || !(1..=next).contains(&integer(event, "sync_id")?)
+            || file.get("file_type").and_then(PObject::as_str) != Some("dir")
+            || integer(file, "is_removed")? != 0
+            || (file.get("file_id").is_some() && identity(file, "file_id")? != id)
+            || [event, file].iter().any(|e| {
+                e.get("view_id").is_some_and(|i| i.as_int() != Some(view))
+                    || e.get("node_id").is_some_and(|i| i.as_int() != Some(node))
+            })
+        {
+            return Err(Error::WriteRefused);
+        }
+        found = Some(id);
+    }
+    found.ok_or(Error::WriteRefused)
+}
+
 fn parse_events(r: &PObject, cursor: EventCursor) -> Result<EventBatch> {
     let next = integer(r, "next_sync_id")?;
     if next < cursor.0 {
@@ -354,8 +432,7 @@ fn parse_events(r: &PObject, cursor: EventCursor) -> Result<EventBatch> {
             removed,
         });
     }
-    let rescan_later = !matches!(r.get("rescan_later"), None | Some(PObject::Integer(0)));
-    let merge_mode = !matches!(r.get("merge_mode"), None | Some(PObject::Integer(0)));
+    let (rescan_later, merge_mode) = recovery_flags(r);
     let batch = EventBatch {
         events,
         next: EventCursor(next),
@@ -374,6 +451,56 @@ fn parse_events(r: &PObject, cursor: EventCursor) -> Result<EventBatch> {
 #[cfg(test)]
 mod pull_diagnostic_tests {
     use super::*;
+    fn home_event() -> PObject {
+        pmap! {"path"=>"/","type"=>"modify","sync_id"=>1u64,"file_id"=>"100",
+        "file"=>pmap!{"file_type"=>"dir","parent_id"=>"0","is_removed"=>false}}
+    }
+
+    #[test]
+    fn root_identity_is_independent_of_unversioned_history_but_replay_stays_strict() {
+        let other = pmap! {"path"=>"/old","type"=>"remove","sync_id"=>2u64,"file_id"=>"200",
+        "file"=>pmap!{"file_type"=>"file","is_removed"=>true}};
+        let page = pmap! {"next_sync_id"=>2u64,"event_list"=>vec![other,home_event()]};
+        assert_eq!(parse_home_id(&page, 9, 99).unwrap(), "100");
+        assert!(
+            matches!(parse_events(&page, EventCursor(0)), Err(Error::Decode(msg)) if msg.ends_with("max_id"))
+        );
+    }
+
+    #[test]
+    fn ambiguous_unbound_or_recovering_root_is_not_an_address() {
+        let root = home_event();
+        let refused = |rows: Vec<PObject>| {
+            let page = pmap! {"next_sync_id"=>2u64,"event_list"=>rows};
+            assert!(parse_home_id(&page, 9, 99).is_err());
+        };
+        refused(vec![]);
+        refused(vec![root.clone(), root.clone()]);
+        for (file, key, value) in [
+            (true, "is_removed", PObject::from(true)),
+            (true, "file_type", PObject::from("file")),
+            (true, "file_id", PObject::from("101")),
+            (true, "node_id", PObject::from(11u64)),
+            (false, "view_id", PObject::from(10u64)),
+            (false, "sync_id", PObject::from(3u64)),
+            (false, "type", PObject::from("move")),
+            (false, "path", PObject::from("/other")),
+        ] {
+            let mut row = root.clone();
+            let mut map = row.as_map_mut().unwrap();
+            if file {
+                map = map.get_mut("file").unwrap().as_map_mut().unwrap();
+            }
+            map.insert(key.into(), value);
+            refused(vec![row]);
+        }
+        for key in ["merge_mode", "rescan_later"] {
+            let mut page = pmap! {"next_sync_id"=>2u64,"event_list"=>vec![root.clone()]};
+            page.as_map_mut().unwrap().insert(key.into(), true.into());
+            assert!(parse_home_id(&page, 9, 99).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn real_parser_observes_stationary_nonempty_and_advancing_empty_responses() {
         let capture = crate::diagnostics::Capture::new();

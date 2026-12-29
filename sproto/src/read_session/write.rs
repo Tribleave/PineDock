@@ -8,7 +8,7 @@ use crate::{
     actions::transfer::{DownloadBasis, Layout},
     actions::{
         list::ShareInfo,
-        native::{EventBatch, EventCursor, EventKind, PersonalRoot, Watch},
+        native::{EventBatch, EventCursor, PersonalRoot, Watch},
         transfer::receipt,
     },
     frame,
@@ -85,50 +85,48 @@ impl WriteRoot {
         }
     }
 
-    // The personal space catalog only gives us a node ID. As in the
-    // upstream folder selector, require an unambiguous live root event.
-    async fn parent_id(&self, client: &Client, parent: &str) -> Result<String> {
+    // Bind the parent to the same fresh, unfiltered inventory used for name
+    // and revision checks. Repeat both checks after a server acknowledgement.
+    async fn listing(&self, client: &Client, parent: &str) -> Result<(String, Vec<NodeInfo>)> {
         self.check(client).await?;
-        let id = if parent != "/" {
+        let known = if parent != "/" {
             let (grand, name) = split(parent)?;
-            let row = client
-                .list_dir(self.view, grand)
-                .await?
-                .into_iter()
-                .find(|n| n.name == name && n.file_type == FileType::Dir && !n.is_removed)
+            let siblings = client.list_dir(self.view, grand).await?;
+            let row = rename::unique(&siblings, name)?
+                .filter(|n| n.file_type == FileType::Dir)
                 .ok_or(Error::StaleFile)?;
-            row.file_id
-        } else if let Some(id) = &self.team_file {
-            id.clone()
+            Some(row.file_id.clone())
         } else {
-            let batch = client
-                .pull_events(&Watch {
-                    view_id: self.view,
-                    node_id: self.node,
-                    path: "/".into(),
-                    cursor: EventCursor(0),
-                })
-                .await?;
-            if batch.recovery_required {
-                return Err(Error::WriteRefused);
-            }
-            let mut roots = batch.events.into_iter().filter(|e| {
-                e.path == "/"
-                    && !e.removed
-                    && e.file_type == FileType::Dir
-                    && matches!(e.kind, EventKind::Modify)
-            });
-            let id = roots.next().ok_or(Error::WriteRefused)?.file_id;
-            if roots.next().is_some() {
-                return Err(Error::WriteRefused);
-            }
-            id
+            self.team_file.clone()
         };
-        if !numeric(&id) {
+        let rows = client.list_dir(self.view, parent).await?;
+        let id = if let Some(id) = known {
+            id
+        } else if let Some(id) = listed_home_id(&rows)? {
+            id.to_owned()
+        } else {
+            // Empty My Drive, or an older peer omitting all parent hints.
+            client.personal_file_id(self.view, self.node).await?
+        };
+        if !numeric(&id) || rows.iter().any(|n| n.file_id == id) {
             return Err(Error::WriteRefused);
         }
-        Ok(id)
+        Ok((id, rows))
     }
+}
+
+// query_user_info supplies a personal node_id, never an upload address.
+// Only a consistent, complete listing of direct children can establish it.
+// Partial or conflicting evidence must never trigger a fallback write.
+fn listed_home_id(rows: &[NodeInfo]) -> Result<Option<&str>> {
+    let hint = rows.first().and_then(|n| n.parent_id.as_deref());
+    if rows
+        .iter()
+        .any(|n| n.is_removed || n.parent_id.as_deref() != hint)
+    {
+        return Err(Error::WriteRefused);
+    }
+    Ok(hint)
 }
 
 fn split(path: &str) -> Result<(&str, &str)> {
@@ -497,12 +495,11 @@ impl ReadSession {
         if parent != "/" && reviewed_parent.is_none() {
             return Err(Error::WriteRefused);
         }
-        let parent_id = root.parent_id(&self.client, parent).await?;
+        let (parent_id, rows) = root.listing(&self.client, parent).await?;
         if reviewed_parent.is_some_and(|id| id != parent_id) {
             return Err(Error::StaleFile);
         }
-        // A fresh, unfiltered listing is essential. A symlink is occupied too.
-        let rows = self.client.list_dir(view, parent).await?;
+        // A symlink is occupied too.
         let current = rename::unique(&rows, name)?.cloned();
         match (expected, &current) {
             (None, None) => {}
@@ -573,10 +570,10 @@ impl ReadSession {
         let accepted = accept(&ack, path, body.as_ref(), current.as_ref())
             .map_err(|_| Error::WriteUnconfirmed)?;
         let checked = async {
-            if root.parent_id(&self.client, parent).await? != parent_id {
+            let (after, rows) = root.listing(&self.client, parent).await?;
+            if after != parent_id {
                 return Err(Error::WriteUnconfirmed);
             }
-            let rows = self.client.list_dir(view, parent).await?;
             let n = rename::unique(&rows, name)?
                 .cloned()
                 .ok_or(Error::WriteUnconfirmed)?;

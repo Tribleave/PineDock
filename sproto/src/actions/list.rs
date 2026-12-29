@@ -36,6 +36,8 @@ pub struct ShareInfo {
 /// Neither synthesized POSIX mode nor ShareInfo.writable proves a node grant.
 #[derive(Debug, Clone)]
 pub struct NodeInfo {
+    /// Live parent file identity when supplied. This is distinct from node_id.
+    pub parent_id: Option<String>,
     /// Server-assigned numeric node identifier.
     pub node_id: u64,
 
@@ -339,6 +341,12 @@ pub(crate) fn parse_node_info(obj: &PObject) -> Result<NodeInfo> {
         ));
     }
     Ok(NodeInfo {
+        parent_id: match map.get("parent_id") {
+            None => None,
+            Some(PObject::Integer(n)) => Some(n.to_string()),
+            Some(PObject::Str(s)) => Some(s.clone()),
+            _ => return Err(Error::Decode("invalid parent identity".into())),
+        },
         name,
         hash: required_str(map, "file_hash")?,
         mtime: required_int(map, "mtime")?,

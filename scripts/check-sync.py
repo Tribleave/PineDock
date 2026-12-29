@@ -177,8 +177,11 @@ class Peer(socketserver.ThreadingTCPServer):
             rows = [n.node(p) for p, n in self.nodes.items()]
             return dict(total_count=len(rows), node_list=rows)
         if action == "pull_event":
-            self.event_reads += 1
-            assert request["view_id"] == 9 and request["node_id"] == 99 and request["recursive"]
+            assert request["view_id"] == 9 and request["node_id"] == 99
+            if request["recursive"]:
+                self.event_reads += 1
+            else:
+                assert request["path"] == "/" and request["sync_id"] == 0
             root = dict(path="/", type="modify", file_id="100", sync_id=1,
                         file=dict(parent_id="0", file_type="dir", file_hash="", file_size=0,
                                   is_removed=False, max_id=1, mtime=1))
