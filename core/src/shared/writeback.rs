@@ -2,9 +2,12 @@
 //! Version-checked, per-file writeback for an explicitly writable FUSE link.
 //! Never walk a subtree or edit an immutable cache object. A draft outlives
 //! the process until its revision has been acknowledged by Drive.
+mod namespace;
+mod trash;
 use super::*;
 use crate::source::{Member, Node, Upload};
 use libc::{EBADF, EBUSY, EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, EPERM, EROFS, ESTALE};
+use namespace::protected;
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
@@ -185,6 +188,7 @@ pub(crate) struct Editor {
     root: PathBuf,
     anchor: Option<String>,
     sealed: AtomicBool,
+    trash: trash::DesktopTrash,
     // Only references are copied under this lock. Each file has its own
     // gate, so a slow fsync doesn't block readers of unrelated files.
     files: Mutex<HashMap<String, Writer>>,
@@ -197,7 +201,8 @@ impl Editor {
         let shared = shared.bind(&link.space);
         let (scope, generation, root, source) = {
             let e = shared.lock()?;
-            if !link.lazy()
+            if protected(&link.path)
+                || !link.lazy()
                 || !e.settings.links.contains(link)
                 || !e.settings.allows(&link.space, Some(&link.path))
                 || !e.source.writable(&link.space)
@@ -214,6 +219,7 @@ impl Editor {
         let mut editor = Self {
             shared,
             link: link.clone(),
+            trash: trash::DesktopTrash::new(&root, &scope, link),
             scope,
             generation,
             root,
@@ -222,6 +228,14 @@ impl Editor {
             files: Mutex::default(),
             seen: Mutex::default(),
         };
+        // Never shadow an existing remote directory with the desktop trash.
+        let remote_trash = format!("{}{}", link.path.trim_end_matches('/'), editor.trash.prefix);
+        editor.trash.enabled = editor
+            .shared
+            .lock()?
+            .cache
+            .live_node(&editor.scope, &remote_trash, None)
+            .is_err();
         if link.path != "/" {
             editor.anchor = Some(
                 editor
@@ -232,9 +246,11 @@ impl Editor {
         Ok(editor)
     }
     pub(crate) fn idle(&self) -> bool {
-        self.files
-            .try_lock()
-            .is_ok_and(|files| files.values().all(|w| w.id.is_none()))
+        self.trash.idle()
+            && self
+                .files
+                .try_lock()
+                .is_ok_and(|files| files.values().all(|w| w.id.is_none()))
     }
     pub(crate) fn seal(&self) {
         self.sealed.store(true, Ordering::Release);
@@ -345,7 +361,14 @@ impl Editor {
 
     // The FUSE namespace gate serializes open-for-write, rename and mkdir.
     pub(crate) fn begin(&self, path: &str, id: u64, flags: i32, create: bool) -> Fs<()> {
+        if let Some(rel) = self.trash.relative(path) {
+            self.source()?;
+            return self.trash.begin(rel, id, flags, create);
+        }
         let remote = self.remote(path)?;
+        if protected(&remote) {
+            return Err(EPERM);
+        }
         let source = self.source()?;
         if self.busy(path)? {
             return Err(if create { EEXIST } else { EBUSY });
@@ -473,11 +496,17 @@ impl Editor {
         Ok(file)
     }
     pub(crate) fn reader(&self, id: u64) -> Fs<File> {
+        if let Some(file) = self.trash.file(id)? {
+            return Ok(file);
+        }
         let slot = self.by_id(id)?;
         let mut draft = lock(&slot)?;
         self.read_snapshot(&mut draft)
     }
     pub(crate) fn open_reader(&self, path: &str, remote: &str) -> Fs<File> {
+        if let Some(rel) = self.trash.relative(path) {
+            return self.trash_reader(rel);
+        }
         if let Some(slot) = self.known(path)? {
             let mut draft = lock(&slot)?;
             return self.read_snapshot(&mut draft);
@@ -486,19 +515,23 @@ impl Editor {
         self.remember(remote, &node)?;
         Ok(file)
     }
-    pub(crate) fn metadata(&self, path: &str) -> Fs<Option<(i64, i64)>> {
+    pub(crate) fn metadata(&self, path: &str) -> Fs<Option<(bool, i64, i64)>> {
+        if let Some(rel) = self.trash.relative(path) {
+            return self.trash_stat(rel).map(Some);
+        }
         let Some(slot) = self.known(path)? else {
             return Ok(None);
         };
         let draft = lock(&slot)?;
         if let Some(stage) = &draft.stage {
             let meta = io(stage.file.metadata())?;
-            return Ok(Some((meta.size() as i64, meta.mtime())));
+            return Ok(Some((false, meta.size() as i64, meta.mtime())));
         }
-        Ok(draft.base.as_ref().map(|n| (n.size, n.mtime)))
+        Ok(draft.base.as_ref().map(|n| (false, n.size, n.mtime)))
     }
     pub(crate) fn include_pending(&self, dir: &str, rows: &mut Vec<Value>) -> Fs<()> {
         let files = lock(&self.files)?;
+        self.include_trash(dir, rows);
         for path in files.keys() {
             let (parent, name) = split(path)?;
             if parent == dir && !rows.iter().any(|r| r["name"] == name) {
@@ -531,6 +564,9 @@ impl Editor {
         result
     }
     pub(crate) fn write(&self, id: u64, bytes: &[u8], offset: u64) -> Fs<()> {
+        if let Some(file) = self.trash.file(id)? {
+            return self.trash.write(&file, bytes, offset);
+        }
         self.mutate(id, false, |file, append| {
             let at = if append {
                 io(file.metadata())?.len()
@@ -544,6 +580,9 @@ impl Editor {
         })
     }
     pub(crate) fn truncate(&self, id: u64, len: u64) -> Fs<()> {
+        if let Some(file) = self.trash.file(id)? {
+            return self.trash.truncate(&file, len);
+        }
         self.mutate(id, len == 0, |file, _| io(file.set_len(len)))
     }
     fn backup(&self, draft: &mut Draft) -> Fs<()> {
@@ -660,11 +699,17 @@ impl Editor {
         result
     }
     pub(crate) fn flush(&self, id: u64) -> Fs<()> {
+        if let Some(file) = self.trash.file(id)? {
+            return io(file.sync_all());
+        }
         let slot = self.by_id(id)?;
         let mut draft = lock(&slot)?;
         self.finish(&mut draft)
     }
     pub(crate) fn release(&self, id: u64) -> Fs<()> {
+        if self.trash.release(id)? {
+            return Ok(());
+        }
         let mut files = lock(&self.files)?;
         let name = files
             .iter()
@@ -687,156 +732,6 @@ impl Editor {
             }
         } else if let Some(stage) = draft.stage.take() {
             stage.remove();
-        }
-        Ok(())
-    }
-
-    pub(crate) fn mkdir(&self, path: &str) -> Fs<()> {
-        let remote = self.remote(path)?;
-        let source = self.source()?;
-        if self.busy(path)? {
-            return Err(EEXIST);
-        }
-        let (dir, name) = split(&remote)?;
-        if scratch(name) {
-            return Err(EPERM);
-        }
-        let parent = self.parent(&source, dir)?;
-        if Self::unique(&self.members(&source, dir)?, name)?.is_some() {
-            return Err(EEXIST);
-        }
-        let result = source.mkdir(&self.link.space, &remote, parent.as_deref());
-        self.invalidate();
-        result.map(|_| ()).map_err(|_| EIO)
-    }
-    pub(crate) fn unlink(&self, path: &str) -> Fs<()> {
-        // Only discard a local-only scratch name. No Drive remove operation.
-        let mut files = lock(&self.files)?;
-        let entry = files.get(path).ok_or(EPERM)?;
-        if entry.id.is_some() {
-            return Err(EBUSY);
-        }
-        let slot = entry.draft.clone();
-        let mut draft = lock(&slot)?;
-        if draft.siblings.is_none() {
-            return Err(EPERM);
-        }
-        files.remove(path);
-        drop(files);
-        if draft.failed.is_none()
-            && let Some(stage) = draft.stage.take()
-        {
-            stage.remove();
-        }
-        Ok(())
-    }
-    fn publish_scratch(
-        &self,
-        from: &str,
-        to: &str,
-        remote: String,
-        target: Option<Node>,
-        parent: Option<String>,
-    ) -> Fs<()> {
-        let mut files = lock(&self.files)?;
-        let entry = files.get(from).ok_or(ENOENT)?;
-        let slot = entry.draft.clone();
-        let mut draft = lock(&slot)?;
-        let siblings = draft.siblings.as_ref().ok_or(EBUSY)?;
-        let (dir, name) = split(&remote)?;
-        if split(&draft.remote)?.0 != dir || parent != draft.parent {
-            return Err(libc::EXDEV);
-        }
-        let present = target.as_ref().map(|n| (n.id.clone(), n.version.clone()));
-        if target.as_ref().is_some_and(|n| n.dir) || siblings.get(name) != present.as_ref() {
-            draft.failed = Some(ESTALE);
-            self.report(&draft);
-            return Err(ESTALE);
-        }
-        if let Some(errno) = draft.failed {
-            return Err(errno);
-        }
-        draft
-            .stage
-            .as_ref()
-            .ok_or(EIO)?
-            .retarget(&remote, target.as_ref())?;
-        draft.siblings = None;
-        draft.remote = remote;
-        draft.base = target;
-        let entry = files.remove(from).ok_or(ENOENT)?;
-        let closed = entry.id.is_none();
-        files.insert(to.into(), entry);
-        drop(files);
-        let result = self.finish(&mut draft);
-        drop(draft);
-        if closed || result.is_err() {
-            let mut files = lock(&self.files)?;
-            if let Some(entry) = files.remove(to) {
-                if !closed {
-                    files.insert(from.into(), entry);
-                } else if result.is_ok()
-                    && let Some(stage) = lock(&slot)?.stage.take()
-                {
-                    stage.remove();
-                }
-            }
-        }
-        result
-    }
-    pub(crate) fn rename(&self, from: &str, to: &str, flags: u32) -> Fs<()> {
-        if flags & !libc::RENAME_NOREPLACE != 0 {
-            return Err(EINVAL);
-        }
-        let old = self.remote(from)?;
-        let new = self.remote(to)?;
-        let source = self.source()?;
-        if from == to {
-            return Ok(());
-        }
-        if self.busy(to)? {
-            return Err(EBUSY);
-        }
-        let (src, old_name) = split(&old)?;
-        let (dst, new_name) = split(&new)?;
-        if scratch(new_name) {
-            return Err(EPERM);
-        }
-        let dp = self.parent(&source, dst)?;
-        let target = Self::unique(&self.members(&source, dst)?, new_name)?;
-        if target.is_some() && flags != 0 {
-            return Err(EEXIST);
-        }
-        if scratch(old_name) {
-            return self.publish_scratch(from, to, new, target, dp);
-        }
-        if target.is_some() {
-            return Err(EEXIST);
-        }
-        if self.busy(from)? {
-            return Err(EBUSY);
-        }
-        let sp = self.parent(&source, src)?;
-        let node = Self::unique(&self.members(&source, src)?, old_name)?.ok_or(ENOENT)?;
-        self.check_seen(&old, Some(&node))?;
-        self.check_seen(&new, None)?;
-        let result = source.rename(
-            &self.link.space,
-            sproto::read_session::RenameTarget {
-                from: &old,
-                to: &new,
-                file_id: &node.id,
-                revision: &node.version,
-                directory: node.dir,
-                source_parent: sp.as_deref(),
-                destination_parent: dp.as_deref(),
-            },
-        );
-        self.invalidate();
-        let after = result.map_err(|_| EIO)?;
-        lock(&self.seen)?.retain(|s, _| !Path::new(s).starts_with(&old));
-        if !after.dir {
-            self.remember(&new, &after)?;
         }
         Ok(())
     }

@@ -16,12 +16,12 @@
 
 ### 下载与校验
 
-从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.9.0-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
+从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.9.1-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
 
 ```sh
-grep '  PineDock-0.9.0-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.9.0-linux-x86_64.tar.gz
-cd PineDock-0.9.0-linux-x86_64
+grep '  PineDock-0.9.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.9.1-linux-x86_64.tar.gz
+cd PineDock-0.9.1-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux
 ```

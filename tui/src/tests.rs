@@ -33,6 +33,26 @@ fn browser() -> Browser {
 }
 
 #[test]
+fn saved_server_without_offline_index_opens_login_once() {
+    let mut b = Browser::default();
+    let job = b.job("", json!({}));
+    let result = job.execute(|action, _| match action {
+        "list" => Err("missing index".to_owned()),
+        "state" => Ok(
+            json!({"hasSaved":true, "online":false, "demo":false, "needsConnection":true,
+            "last":{"host":"test.invalid","port":6690,"username":"example"}}),
+        ),
+        _ => panic!("unexpected action {action}"),
+    });
+    b.complete(result);
+    assert!(matches!(b.dialog, Some(model::Dialog::Form(_))));
+    assert!(!b.error);
+    assert!(screen(&mut b, 105, 34).contains("test.invalid"));
+    key(&mut b, Esc);
+    assert!(b.dialog.is_none());
+}
+
+#[test]
 fn hidden_login_both_secrets_are_masked() {
     let mut b = browser();
     key(&mut b, Char('c'));

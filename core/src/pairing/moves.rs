@@ -132,7 +132,7 @@ impl Excluded {
     }
 }
 
-fn trash_name(path: &str) -> Result<String> {
+pub(crate) fn trash_name(path: &str) -> Result<String> {
     let date = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let nonce = hash(&(path, std::time::SystemTime::now()))?;
     let mut label = name(path).to_owned();

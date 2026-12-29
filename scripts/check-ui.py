@@ -38,12 +38,15 @@ def changed(view, _prop):
 
 
 def timeout():
-    print("WebKitGTK did not finish within 45 seconds.", file=sys.stderr)
+    print("WebKitGTK did not finish within 45 seconds.", view.get_title(), view.get_estimated_load_progress(), file=sys.stderr)
     Gtk.main_quit()
     return False
 
 
 cases = [
+    ("ui-start.js", 760, 700),
+    ("ui-start.js", 780, 700),
+    ("ui-start.js", 800, 700),
     ("ui-connect.js", 212, 480),
     ("ui-connect.js", 225, 921),
     ("ui-connect.js", 375, 720),
@@ -57,6 +60,9 @@ cases = [
     ("ui-connect.js", 1220, 820),
     ("ui-check.js", 1220, 820),
     ("ui-pdf.js", 820, 660),
+    ("ui-actions.js", 750, 930),
+    ("ui-actions.js", 295, 460),
+    ("ui-actions.js", 1220, 820),
 ]
 # Each WebKitGTK process owns an ephemeral context. Reusing a single GTK
 # main loop for many independent contexts can stall later web processes.
@@ -70,12 +76,14 @@ for fixture_name, width, height in [cases[int(sys.argv[1])]]:
     passed = False
     fixture = (scripts / fixture_name).read_text()
     reader = fixture_name == "ui-pdf.js"
-    if reader:
+    if reader or fixture_name in ("ui-start.js","ui-actions.js"):
         fixture = (scripts / "ui-connect.js").read_text().split("function fits(")[0] + fixture
     html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><style>{styles.read_text()}</style></head>
 <body><div id="app"></div>
 <script>window.testViewport = [{width}, {height}];
+window.addEventListener('error', e => {{ document.title='ERROR ' + e.message; }});
+window.addEventListener('unhandledrejection', e => {{ document.title='ERROR ' + String(e.reason); }});
 {fixture}</script>
 <script type="module">{client}</script>
 </body></html>"""

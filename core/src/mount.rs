@@ -58,7 +58,7 @@ impl Bridge {
         unsafe {
             let lib = Library::new(path)?;
             Ok(Self {
-                mount: *lib.get(b"pd_mount_v4")?,
+                mount: *lib.get(b"pd_mount_v5")?,
                 serve: *lib.get(b"pd_loop")?,
                 stop: *lib.get(b"pd_stop")?,
                 close: *lib.get(b"pd_close")?,
@@ -138,7 +138,7 @@ struct Callbacks {
     flush: unsafe extern "C" fn(Context, u64) -> c_int,
     mkdir: unsafe extern "C" fn(Context, *const c_char) -> c_int,
     rename: unsafe extern "C" fn(Context, *const c_char, *const c_char, u32) -> c_int,
-    unlink: unsafe extern "C" fn(Context, *const c_char) -> c_int,
+    unlink: unsafe extern "C" fn(Context, *const c_char, c_int) -> c_int,
 }
 
 pub(crate) trait Source: Send + Sync {
@@ -366,9 +366,9 @@ unsafe extern "C" fn lookup(ctx: Context, raw: *const c_char, out: *mut Metadata
             .map(|editor| editor.metadata(path))
             .transpose()?
             .flatten();
-        let meta = if let Some((size, mtime)) = pending {
+        let meta = if let Some((directory, size, mtime)) = pending {
             Metadata {
-                directory: 0,
+                directory: i64::from(directory),
                 size,
                 mtime,
             }
@@ -543,11 +543,11 @@ unsafe extern "C" fn rename(
         reg.change(|editor| editor.rename(from, to, flags))
     })
 }
-unsafe extern "C" fn unlink(ctx: Context, raw: *const c_char) -> c_int {
+unsafe extern "C" fn unlink(ctx: Context, raw: *const c_char, directory: c_int) -> c_int {
     guard(|| {
         let reg = unsafe { &*ctx.cast::<Registration>() };
         let path = unsafe { path_of(raw) }?;
-        reg.change(|editor| editor.unlink(path))
+        reg.change(|editor| editor.unlink(path, directory != 0))
     })
 }
 
@@ -650,6 +650,29 @@ pub(crate) struct Mount {
 }
 
 impl Mount {
+    pub fn item_change(&self, kw: &Value) -> Result<(), String> {
+        let (session, _) = self
+            .worker
+            .as_ref()
+            .filter(|_| self.running())
+            .ok_or(tr("本地目录不可用。"))?;
+        session
+            .registration
+            .change(|editor| editor.item_change(kw))
+            .map(|_| ())
+            .map_err(|errno| {
+                tr(match errno {
+                    libc::EBUSY => "请先关闭正在编辑的文件。",
+                    libc::EEXIST => "已经有同名文件或文件夹。",
+                    libc::ESTALE | libc::ENOENT => "此版本已变化，请刷新后重试。",
+                    libc::EACCES | libc::EROFS | libc::EPERM => "当前文件夹为只读。",
+                    libc::EINVAL => "名称无效，已停止。",
+                    _ => "未能确认操作结果，请刷新目录核对。",
+                })
+                .to_owned()
+            })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

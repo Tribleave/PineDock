@@ -299,6 +299,10 @@ impl Engine {
         });
         let pending = self.recoveries.iter().filter(|p| p.is_file()).count();
         let history = self.root.join("history");
+        // A saved server is still useful for prefilling login after the
+        // cache was cleared. An indexed, empty root is a valid offline view.
+        let needs_connection = matches!(self.source, Source::Offline)
+            && (self.settings.last.is_none() || !self.cache.indexed(&self.scope(), "/")?);
         let spaces = if self.demo() {
             json!([{"id":"home","name":tr("个人空间")}])
         } else {
@@ -306,6 +310,7 @@ impl Engine {
         };
         Ok(json!({
             "language":self.settings.language, "systemLanguage":i18n::system(),
+            "needsConnection":needs_connection,
             "pendingEdits":pending,
             "recoveryFolder": (pending>0).then(||self.root.join("pending")),
             "historyFolder": (!history.is_symlink() && history.is_dir()).then_some(history),
@@ -836,6 +841,23 @@ impl App {
                 rows.retain(|r| r["dir"] == true);
                 Ok(json!({"entries":rows}))
             }
+            "item_change" => {
+                let folder = {
+                    let e = self.lock()?;
+                    let i = kw["folder"]
+                        .as_u64()
+                        .and_then(|i| usize::try_from(i).ok())
+                        .ok_or(tr("本地目录不可用。"))?;
+                    e.settings
+                        .links
+                        .get(i)
+                        .filter(|l| l.lazy() && l.space == e.space() && kw["space"] == l.space)
+                        .ok_or(tr("当前文件夹为只读。"))?
+                        .destination(&self.mountpoint)
+                };
+                self.mount.item_change(&folder, &kw)?;
+                Ok(json!({}))
+            }
             "links_save" => {
                 let links = links::parse(&kw["links"])?;
                 let cfg = self.lock()?.settings.clone();
@@ -1007,7 +1029,9 @@ impl App {
                     field(&kw, "path")?,
                     kw["refresh"].as_bool().unwrap_or(false),
                 )?;
-                Ok(json!({"entries":entries}))
+                let e = self.lock()?;
+                let rev = e.cache.directory_rev(&e.scope(), field(&kw, "path")?)?;
+                Ok(json!({"entries":entries,"directoryRev":rev}))
             }
             "pdf_read" | "pdf_close" => self.reader.command(action, &kw),
             "pdf_open" | "export" | "preview" | "pin" | "unpin" | "evict" => {

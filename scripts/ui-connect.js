@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Exercise the shipped sign-in view with synthetic IPC. No real profiles accessed.
 const $ = (selector) => document.querySelector(selector);
-const frame = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+// Off-screen GTK views may stop receiving frame callbacks under a virtual
+// compositor. Still wait for Vue and check actual DOM geometry on every step.
+const frame = () => new Promise((done) => {
+  const fallback = setTimeout(done, 120);
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    clearTimeout(fallback);
+    done();
+  }));
+});
 function expect(value, label) {
   if (!value) throw Error(label);
 }

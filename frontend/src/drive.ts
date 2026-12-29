@@ -5,7 +5,7 @@ import { computed, ref } from 'vue';
 
 export type Section = 'all' | 'pins' | 'cache' | 'activity';
 export type Modal =
-  '' | 'login' | 'prefs' | 'preview' | 'clear' | 'mount' | 'evict' | 'transfer' | 'tasks';
+  '' | 'login' | 'prefs' | 'preview' | 'clear' | 'mount' | 'evict' | 'transfer' | 'tasks' | 'item';
 export type FileItem = {
   name: string;
   path: string;
@@ -113,6 +113,7 @@ export type State = SyncStatus & {
   mountpoint: string;
   mountReason?: string;
   hasSaved: boolean;
+  needsConnection?: boolean;
   last: Profile;
   spaces: Space[];
   space: string;
@@ -164,6 +165,7 @@ export function stamp(t: number, full = false) {
 export function useDrive() {
   const state = ref<State>(),
     entries = ref<FileItem[]>([]),
+    directoryRev = ref(''),
     active = ref<FileItem>(),
     preview = ref<Preview>();
   const history = ref<Place[]>([start]),
@@ -225,14 +227,17 @@ export function useDrive() {
   async function load(where = place.value, refresh = false) {
     const { section, path } = where;
     let rows: FileItem[] = [];
+    let dirRev = '';
     if (section !== 'activity') {
-      const r =
+      const r: { entries: FileItem[]; directoryRev?: string } =
         section === 'all'
           ? await command<{ entries: FileItem[] }>('list', { path, refresh })
           : await command<{ entries: FileItem[] }>('cached');
+      dirRev = r.directoryRev || '';
       rows = section === 'pins' ? r.entries.filter((e) => e.pinned) : r.entries;
     }
     entries.value = rows;
+    directoryRev.value = dirRev;
     await update();
   }
   // A background response must never replace a newer selection, login or file action.
@@ -246,10 +251,14 @@ export function useDrive() {
     const current = generation;
     const { section, path } = place.value;
     if (section === 'all') {
-      const result = await command<{ entries: FileItem[] }>('list', { path, refresh: true });
+      const result = await command<{ entries: FileItem[]; directoryRev?: string }>('list', {
+        path,
+        refresh: true,
+      });
       const valid = () =>
         generation === current && refreshId === id && place.value.path === path && !modal.value;
       if (!valid()) return false;
+      directoryRev.value = result.directoryRev || '';
       if (!sameListing(entries.value, result.entries)) entries.value = result.entries;
       await expanded?.(valid, all);
       return valid();
@@ -263,7 +272,7 @@ export function useDrive() {
     page.value = 1;
     document.querySelector('main')?.scrollTo(0, 0);
   }
-  async function initial() {
+  async function initial(startup = false) {
     entries.value = [];
     // Synchronous tree watchers read the current place during both mutations.
     index.value = 0;
@@ -274,6 +283,10 @@ export function useDrive() {
     } catch (e) {
       // A saved offline profile can exist before the first successful listing.
       await update();
+      if (startup && state.value?.needsConnection && state.value.hasSaved) {
+        dialog('login');
+        return;
+      }
       throw e;
     }
   }
@@ -467,6 +480,7 @@ export function useDrive() {
   return {
     state,
     entries,
+    directoryRev,
     history,
     index,
     place,
@@ -482,7 +496,7 @@ export function useDrive() {
     preview,
     query,
     page,
-    init: () => run(t('正在打开文件库'), initial),
+    init: () => run(t('正在打开文件库'), () => initial(true)),
     dialog,
     navigate,
     refresh,

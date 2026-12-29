@@ -28,6 +28,7 @@ mod disk;
 mod events;
 mod jobs;
 mod moves;
+pub(crate) use moves::trash_name;
 mod scan;
 mod watch;
 use jobs::{Job, Region};

@@ -80,6 +80,20 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             "pdf_open"
         }
         "pdf_read" | "pdf_close" => &action,
+        "copy_text" => {
+            let text = kw["text"]
+                .as_str()
+                .filter(|v| !v.is_empty() && v.len() <= 65536 && !v.contains('\0'))
+                .ok_or_else(|| tr("请求格式无效"))?
+                .to_owned();
+            let (tx, rx) = oneshot::channel();
+            glib::MainContext::default().invoke(move || {
+                gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&text);
+                let _ = tx.send(());
+            });
+            rx.await.map_err(|_| tr("无法复制路径。"))?;
+            return Ok(json!({}));
+        }
         "open_releases" => {
             // The renderer cannot choose the destination, a local file or
             // command arguments. Only an explicit button opens a browser.
@@ -169,7 +183,7 @@ async fn perform(client: State<'_, Client>, action: String, mut kw: Value) -> Re
             kw = transfer_args(&action, &kw, None)?;
             &action
         }
-        "setup_folders" | "folders" | "open_location" | "language" | "channels"
+        "setup_folders" | "folders" | "open_location" | "item_change" | "language" | "channels"
         | "general_settings" | "links_save" | "drive_profiles" | "connection_check"
         | "authorize" | "choose_spaces" | "cancel_login" | "state" | "space" | "demo"
         | "offline" | "list" | "cached" | "pin" | "unpin" | "evict" | "preview" | "limit"

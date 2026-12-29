@@ -49,15 +49,15 @@ export type Panel = Pair & {
 
 export function useTransfers(drive: ReturnType<typeof useDrive>) {
   const { state, busy, modal, place, run, load, dialog, update, notify } = drive;
-  const writable = computed(() => {
+  function writableFor(path: string) {
     const s = state.value;
     return !!(
       s?.online &&
       s.writable &&
-      (!s.perFolder ||
-        s.links.some((l) => l.space === s.space && writes(l) && contains(l.path, place.value.path)))
+      (!s.perFolder || s.links.some((l) => l.space === s.space && writes(l) && contains(l.path, path)))
     );
-  });
+  }
+  const writable = computed(() => writableFor(place.value.path));
   const panel = ref<Panel>();
   const tasks = computed(() => state.value?.tasks ?? []);
   const active = computed(() => tasks.value.filter((task) => task.active).length);
@@ -213,10 +213,10 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     });
   }
 
-  function choose(kind: Kind) {
-    if (scan.value || !writable.value || place.value.section !== 'all' || busy.value) return;
+  function choose(kind: Kind, path = place.value.path) {
+    if (scan.value || !writableFor(path) || place.value.section !== 'all' || busy.value) return;
     return run(kind === 'sync' ? t('选择本地文件夹') : t('选择上传文件'), async () => {
-      const plan = await command<Plan | { cancelled: true }>(kind + '_plan', { path: place.value.path });
+      const plan = await command<Plan | { cancelled: true }>(kind + '_plan', { path });
       if ('cancelled' in plan) return;
       panel.value = { kind, local: plan.local, path: plan.path, plan };
       dialog('transfer');
@@ -262,7 +262,7 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     const p = panel.value;
     if (
       !p?.plan ||
-      (!p.plan.task && p.folder === undefined && !writable.value) ||
+      (!p.plan.task && p.folder === undefined && !writableFor(p.path)) ||
       modal.value !== 'transfer' ||
       busy.value
     )
@@ -310,6 +310,7 @@ export function useTransfers(drive: ReturnType<typeof useDrive>) {
     syncFolder,
     panel,
     writable,
+    writableFor,
     tasks,
     activeCount: active,
     attention,

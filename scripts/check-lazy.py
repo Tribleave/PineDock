@@ -44,6 +44,18 @@ class LazyPeer(connect["Peer"]):
             return dict(total_count=len(rows), node_list=rows)
         if action == "download" and request["path"] == "id:102":
             return super().serve(cmd, request)
+        if action == "rename" and request["src_path"] in self.dirs:
+            src, dst = request["src_path"], request["dst_path"]
+            assert view == 9 and dst not in self.dirs and dst not in self.nodes
+            node = self.dirs.pop(src)
+            assert request["sync_id"] == node["sync_id"] and request["max_id"] == node["max_id"]
+            self.renames.append((src, dst))
+            self.dirs[dst] = dict(node, path=dst, name=Path(dst).name,
+                                  sync_id=node["sync_id"] + 1, max_id=node["max_id"] + 1)
+            for path in list(self.nodes):
+                if path.startswith(src + "/"):
+                    self.nodes[dst + path[len(src):]] = self.nodes.pop(path)
+            return self.dirs[dst]
         if action == "upload":
             self.uploads += 1
             if request.get("is_dir"):
@@ -150,10 +162,9 @@ def test_mount():
         assert peer.renames == [("/new.txt", "/renamed.txt")]
         peer.renames.clear()
         fails(lambda: (root / "renamed.txt").rename(original), errno.EEXIST)
-        fails(original.unlink, errno.EPERM)
-        fails((root / "codes").rmdir, errno.EPERM)
+        fails((root / "notes").rmdir, errno.ENOTEMPTY)
         assert peer.nodes["/project.txt"].data == expected and "/codes" not in peer.lists
-        print("OK create, append, truncate, nested create, rename, no remote delete or rename-over")
+        print("OK create, append, truncate, nested create, rename, no rename-over or nonempty rmdir")
         n = peer.uploads
         gio = subprocess.run(["gio", "save", str(original)], input=b"desktop edit",
                              capture_output=True, env=env, timeout=15)
@@ -198,6 +209,153 @@ def test_mount():
                    for p in data.glob("pending/*/info.json")}
         assert pending == {"/project.txt":b"keep this local","/receipt.txt":b"lost receipt"}, pending
         print("OK conflict and lost receipt kept local, no retry, clean unmount, no full scan")
+
+
+def test_recycle():
+    with connect["setup"](peer_factory=LazyPeer) as (peer, env, _, home), connect["service"](env) as call:
+        connect["authenticate"](call, peer)
+        links = [dict(space="9", mode="lazy", path="/", name="Personal"),
+                 dict(space="10", mode="mount", path="/", name="Studio")]
+        call("choose_spaces", ids=["9", "10"], folders=links, readOnly=False)
+        call("mount")
+        root = home / "PineDock/Personal"
+        original = root / "project.txt"
+        ro = home / "PineDock/Studio/project.txt"
+        fails(ro.unlink, errno.EROFS, errno.EACCES)
+        def row(path):
+            return next(x for x in call("list", path="/", refresh=True)["entries"] if x["path"] == path)
+        def request(path, op, name=None):
+            args = dict(folder=0, space="9", path=path, rev=row(path)["rev"], op=op)
+            if name is not None:
+                args["name"] = name
+            return args
+        old = request("/project.txt", "recycle")
+        for changes in (dict(folder=1), dict(space="10"), dict(rev="wrong"), dict(path="/"),
+                        dict(op="rename", name="../bad"), dict(op="restore", name="fake")):
+            call("item_change", error=True, **dict(old, **changes))
+        assert not peer.renames
+        assert original.stat().st_size == len(PAYLOAD)
+        original.unlink()
+        assert not original.exists() and len(peer.renames) == 1
+        src, recovery = peer.renames[-1]
+        assert src == "/project.txt" and recovery.startswith("/.pinedock-recycle-")
+        assert peer.nodes[recovery].data == PAYLOAD and not peer.transfers
+        fails((root / recovery[1:]).unlink, errno.EPERM)
+        call("item_change", **request(recovery, "restore", "project.txt"))
+        assert original.stat().st_size == len(PAYLOAD) and "/project.txt" in peer.nodes
+        call("item_change", error=True, **old)
+        print("OK kernel unlink recycled one file, desktop restored it, no content download")
+        current = request("/project.txt", "recycle")
+        with peer.lock:
+            peer.nodes["/project.txt"].update(b"other device")
+        call("item_change", error=True, **current)
+        assert len(peer.renames) == 2 and peer.nodes["/project.txt"].data == b"other device"
+        assert original.read_bytes() == b"other device"
+        call("item_change", **request("/project.txt", "rename", "notes.txt"))
+        call("item_change", **request("/notes.txt", "recycle"))
+        hidden = peer.renames[-1][1]
+        (root / "notes.txt").write_bytes(b"fresh")
+        restore = request(hidden, "restore", "notes.txt")
+        call("item_change", error=True, **restore)
+        assert peer.nodes["/notes.txt"].data == b"fresh" and peer.nodes[hidden].data == b"other device"
+        call("item_change", **dict(restore, name="recovered.txt"))
+        assert peer.nodes["/recovered.txt"].data == b"other device"
+        print("OK changed revision rejected, restore won't overwrite, new restore name accepted")
+        call("item_change", op="mkdir", path="/", name="empty", folder=0, space="9")
+        empty = root / "empty"
+        assert empty.is_dir()
+        empty.rmdir()
+        assert not empty.exists() and peer.renames[-1][1].endswith("-empty")
+        # Move an intact folder as one item without scanning the subtree.
+        call("item_change", **request("/codes", "recycle"))
+        hidden_dir = peer.renames[-1][1]
+        assert "/codes" not in peer.dirs and hidden_dir in peer.dirs and "/codes" not in peer.lists
+        call("item_change", **request(hidden_dir, "restore", "codes"))
+        assert "/codes" in peer.dirs and "/codes" not in peer.lists
+        print("OK empty rmdir, reversible directory move, no tree scan")
+        # Use the native GIO implementation, with no access to the user's
+        # real trash, desktop bus or network-backed GVFS locations.
+        runtime = home / "gio-runtime"
+        runtime.mkdir(mode=0o700)
+        isolated = dict(env, XDG_RUNTIME_DIR=str(runtime), GIO_USE_VFS="local",
+                        DBUS_SESSION_BUS_ADDRESS="", LC_ALL="C.UTF-8")
+        trash = root / f".Trash-{os.getuid()}"
+        target = root / "notes.txt"
+        alias = trash / "files/notes.txt"
+        info = trash / "info/notes.txt.trashinfo"
+        counts = (len(peer.transfers), peer.uploads, len(peer.renames))
+        subprocess.run(["gio", "trash", str(target)], env=isolated, timeout=15, check=True)
+        assert not target.exists() and alias.is_file() and info.is_file()
+        assert "Path=notes.txt" in info.read_text() and alias.stat().st_size == 5
+        assert (len(peer.transfers), peer.uploads, len(peer.renames)) == (*counts[:2], counts[2]+1)
+        assert not any(".Trash" in p for p in peer.nodes)
+        fails(alias.unlink, errno.EPERM, errno.EACCES)
+        fails(info.unlink, errno.EPERM)
+        fails(lambda: info.write_text("not valid"), errno.EPERM)
+        call("unmount")
+        call("mount")
+        assert alias.read_bytes() == b"fresh"
+        fails(lambda: alias.rename(root / "recovered.txt"), errno.EEXIST)
+        alias.rename(target)
+        assert not alias.exists() and not info.exists()
+        assert target.read_bytes() == b"fresh" and len(peer.renames) == counts[2]+2
+        print("OK gio trash → remount → restore, protected metadata and no hidden uploads")
+        trash_source = peer.renames[-1][0]
+        path = root / "写入测试"
+        path.write_bytes(b"")
+        assert path.is_file() and path.stat().st_size == 0
+        before = len(peer.renames)
+        peer.lose_reply = True
+        fails(path.unlink, errno.EIO)
+        assert len(peer.renames) == before + 1 and peer.nodes[peer.renames[-1][1]].data == b""
+        assert not path.exists()
+        call("unmount")
+        assert len(peer.renames) == before + 1 and not root.is_mount()
+        assert [Path(src).name for src, _ in peer.renames] == [
+            "project.txt", recovery[1:], "project.txt", "notes.txt", hidden[1:],
+            "empty", "codes", hidden_dir[1:], "notes.txt", trash_source[1:], "写入测试"]
+        peer.renames.clear()
+        print("OK lost recycle receipt kept empty file recoverable without resending")
+
+
+def test_kio(helper):
+    # No desktop bus, clipboard, real profile or NAS. Run this separately
+    # from GIO so KDE must discover a fresh mount on its own.
+    with connect["setup"](peer_factory=LazyPeer) as (peer, env, _, home), connect["service"](env) as call:
+        connect["authenticate"](call, peer)
+        link = dict(space="9", mode="lazy", path="/", name="Personal")
+        call("choose_spaces", ids=["9"], folders=[link], readOnly=False)
+        call("mount")
+        root = home / "PineDock/Personal"
+        runtime = home / "runtime"
+        runtime.mkdir(mode=0o700)
+        for part in ("files", "info"):
+            (home / "data/Trash" / part).mkdir(mode=0o700, parents=True)
+        isolated = dict(env, XDG_RUNTIME_DIR=str(runtime), QT_QPA_PLATFORM="offscreen",
+                        KDE_FORK_SLAVES="1", QT_FORCE_STDERR_LOGGING="1", LC_ALL="C.UTF-8")
+        for name in ("project.txt", "空文件", "新建目录"):
+            path = root / name
+            if name == "空文件":
+                path.write_bytes(b"")
+            elif name == "新建目录":
+                path.mkdir()
+            original = (peer.dirs["/" + name]["file_id"] if name == "新建目录"
+                        else peer.nodes["/" + name])
+            snapshot = len(peer.transfers), peer.uploads
+            assert path.exists()
+            subprocess.run(["dbus-run-session", "--", helper, str(path)], env=isolated, timeout=25, check=True)
+            assert (len(peer.transfers),peer.uploads) == snapshot
+            assert len(peer.renames) == 2 and peer.renames[0][0] == "/" + name
+            assert peer.renames[0][1].startswith("/.pinedock-recycle-")
+            assert peer.renames[1] == peer.renames[0][::-1]
+            assert path.exists()
+            if name == "新建目录":
+                assert path.is_dir() and peer.dirs["/" + name]["file_id"] == original
+            else:
+                assert peer.nodes["/" + name] is original
+            peer.renames.clear()
+        call("unmount")
+        print("OK KDE KIO trash and restore, regular/empty files and a Unicode folder, no body transfers")
 
 
 def interrupted_edit():
@@ -256,9 +414,12 @@ if __name__ == "__main__":
     # writer fd and re-enter FUSE flush on exec. Compute receipts up front.
     payloads = [PAYLOAD, b"Studio projects\n", b"Research notes\n", PAYLOAD[:2]+b"EDIT"+PAYLOAD[6:],
                 b"new", b"new tail", b"new t", b"fresh", b"Fresh", b"FResh", b"hello",
-                b"atomic", b"desktop edit",
+                b"atomic", b"desktop edit", b"",
                 b"another user", b"lost receipt", b"other device"]
     receipts = {body:fx["checksum"](body) for body in payloads}
     with patch.dict(fx["File"].update.__globals__, checksum=receipts.__getitem__):
         test_mount()
+        test_recycle()
+        if helper := os.environ.get("PINEDOCK_KIO_TEST"):
+            test_kio(helper)
         interrupted_edit()

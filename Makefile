@@ -1,4 +1,4 @@
-.PHONY: all frontend desktop tui fuse check test check-sync check-connect check-mount check-notifications install uninstall
+.PHONY: all frontend desktop tui fuse check test check-sync check-connect check-mount check-kio check-notifications install uninstall
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 
@@ -40,6 +40,11 @@ check-mount:
 	python3 scripts/check-connect.py --mount
 	python3 scripts/check-mount.py
 	python3 scripts/check-lazy.py
+
+check-kio:
+	cmake -S scripts/kio -B "$(CARGO_TARGET_DIR)/kio"
+	cmake --build "$(CARGO_TARGET_DIR)/kio"
+	PINEDOCK_KIO_TEST="$(abspath $(CARGO_TARGET_DIR))/kio/kio-recycle" python3 scripts/check-lazy.py
 
 install:
 	./packaging/install.sh

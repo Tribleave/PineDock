@@ -20,7 +20,7 @@ data[2781].name = '文档.pdf';
 data[2781].path = '/文档.pdf';
 const report = {};
 let notifications = {alerts:true,summary:false,updates:false};
-let release = {current:'0.9.0',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
+let release = {current:'0.9.1',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
 const reviewItems = [
   {
     path: 'previous.cpp',
@@ -299,19 +299,9 @@ async function exercise() {
   await until(() => nameWidth() > beforeWidth-50,'keyboard column resize');
   grip.dispatchEvent(new MouseEvent('dblclick'));
   await until(() => Math.abs(nameWidth()-beforeWidth)<1,'column reset');
-  $('[data-filter="images"]').click();
-  await until(
-    () => count() === 1 && $('.filename').innerText.includes('高山.JPG'),
-    'image filter',
-  );
-  $('[data-filter="documents"]').click();
-  await until(
-    () => count() === 1 && $('.filename').innerText.includes('文档.pdf'),
-    'document filter',
-  );
-  $('[data-filter="all"]').click();
-  await until(() => count() === 100, 'reset type filter');
-  expectCalls('categories', []);
+  if ($('.categories, .toolbar h2, [data-filter]') || $('.toolbar').textContent.trim())
+    throw Error('File and category counts must stay out of the library');
+  expectCalls('compactToolbar', []);
   $('.quick-save').focus();
   await sleep(200);
   if (getComputedStyle($('.quick')).opacity !== '1')

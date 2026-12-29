@@ -359,6 +359,33 @@ impl Cache {
         Ok(rows)
     }
 
+    /// Bind a namespace operation to a live file or directory, without
+    /// opening its payload. Stale and pinned historical rows cannot match.
+    pub fn live_node(&self, scope: &str, path: &str, rev: Option<&str>) -> Result<Node> {
+        check_path(path)?;
+        let live = sql(self
+            .db
+            .query_row(
+                "SELECT * FROM entries WHERE scope=?1 AND path=?2 AND stale=0
+             AND (?3 IS NULL OR rev=?3)",
+                params![scope, path, rev],
+                row,
+            )
+            .optional())?;
+        Ok(live.ok_or(tr("此版本已变化，请刷新后重试。"))?.node)
+    }
+
+    pub fn directory_rev(&self, scope: &str, path: &str) -> Result<Option<String>> {
+        sql(self
+            .db
+            .query_row(
+                "SELECT rev FROM entries WHERE scope=?1 AND path=?2 AND dir=1 AND stale=0",
+                params![scope, path],
+                |row| row.get(0),
+            )
+            .optional())
+    }
+
     pub fn lookup(&self, scope: &str, path: &str, rev: Option<&str>) -> Result<Entry> {
         check_path(path)?;
         let mut entry = sql(self

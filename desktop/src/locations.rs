@@ -51,7 +51,37 @@ fn target(state: &Value, args: &Value) -> Result<PathBuf, String> {
     if !path.is_absolute() || path.parent().is_none() {
         return Err(unavailable.into());
     }
-    Ok(path)
+    let Some(remote) = args.get("remote") else {
+        return Ok(path);
+    };
+    if !args["task"].is_null()
+        || !args["area"].is_null()
+        || !args["name"].is_null()
+        || state["perFolder"] != true
+    {
+        return Err(unavailable.into());
+    }
+    let id = args["folder"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(unavailable)?;
+    let link = &state["links"][id];
+    let base = link["path"].as_str().ok_or(unavailable)?;
+    let remote = remote.as_str().ok_or(unavailable)?;
+    if args["space"].as_str().is_none()
+        || args["space"] != link["space"]
+        || args["space"] != state["space"]
+        || !base.starts_with('/')
+        || !remote.starts_with('/')
+        || remote.chars().any(char::is_control)
+        || (remote != "/" && remote[1..].split('/').any(|s| matches!(s, "" | "." | "..")))
+    {
+        return Err(unavailable.into());
+    }
+    let suffix = Path::new(remote)
+        .strip_prefix(base)
+        .map_err(|_| unavailable)?;
+    Ok(path.join(suffix))
 }
 
 fn spawn(mut command: Command) -> bool {
@@ -136,6 +166,43 @@ pub(super) fn open(state: &Value, args: &Value) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opens_only_subdirectories_of_the_selected_mapping() {
+        let state = json!({"perFolder":true,"space":"9","links":[{"space":"9","path":"/Team","mode":"lazy"}],
+            "locations":[{"local":"/tmp/mount","mounted":true}],"historyFolder":"/tmp/history"});
+        let args = |remote: &str| json!({"folder":0,"space":"9","remote":remote});
+        assert_eq!(
+            target(&state, &args("/Team/课程 1")).unwrap(),
+            Path::new("/tmp/mount/课程 1")
+        );
+        assert_eq!(
+            target(&state, &args("/Team")).unwrap(),
+            Path::new("/tmp/mount")
+        );
+        for bad in [
+            "/Teams",
+            "/Team/../../etc",
+            "/Team/./x",
+            "/Team//x",
+            "/Team/",
+            "/Team/\n",
+            "Team",
+        ] {
+            assert!(target(&state, &args(bad)).is_err());
+        }
+        for extra in [
+            json!({"space":"8"}),
+            json!({"area":"history"}),
+            json!({"task":"t"}),
+            json!({"folder":1}),
+        ] {
+            let mut kw = args("/Team");
+            kw.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(target(&state, &kw).is_err());
+        }
+    }
     #[test]
     fn recovery_locations_are_selected_only_by_the_service() {
         let state = json!({"recoveryFolder":"/tmp/pending","historyFolder":"/tmp/history"});

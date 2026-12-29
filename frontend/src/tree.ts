@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { computed, reactive, shallowReactive } from 'vue';
+import { originalName } from './items';
 import { command, sameListing, type FileItem } from './drive';
 
 export const pageSize = 100;
@@ -85,7 +86,7 @@ export function useTree(
         const branch = item.dir ? branches.get(item.path) : undefined;
         result.push({ kind: 'node', item, key, level, branch });
         if (!branch) continue;
-        const children = [...branch.children].sort(compare);
+        const children = branch.children.filter((f) => !originalName(f.name)).sort(compare);
         visit(children.slice(0, branch.limit), level + 1);
         const kind = branch.pending
           ? 'loading'

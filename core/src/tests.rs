@@ -230,6 +230,50 @@ fn seed_offline(app: &App) {
 }
 
 #[test]
+fn cleared_index_reopens_setup_without_erasing_the_saved_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = app_at(&tmp);
+    assert_eq!(
+        app.call("state", json!({})).unwrap()["needsConnection"],
+        true
+    );
+    {
+        let mut engine = app.lock().unwrap();
+        let mut settings = engine.settings.clone();
+        settings.last = Some(Profile {
+            host: "example.invalid".into(),
+            port: 6690,
+            username: "tester".into(),
+            server_name: String::new(),
+        });
+        settings.spaces = vec![Space {
+            id: "1".into(),
+            name: "Home".into(),
+            personal: true,
+        }];
+        settings.space = "1".into();
+        engine.save(settings).unwrap();
+    }
+    drop(app);
+    let mut app = app_at(&tmp);
+    let state = app.call("state", json!({})).unwrap();
+    assert_eq!(state["hasSaved"], true);
+    assert_eq!(state["last"]["host"], "example.invalid");
+    assert_eq!(state["needsConnection"], true);
+    assert!(app.call("list", json!({"path":"/"})).is_err());
+    {
+        let mut engine = app.lock().unwrap();
+        let scope = engine.scope();
+        engine.cache.remember(&scope, "/", Vec::new()).unwrap();
+    }
+    assert_eq!(
+        app.call("state", json!({})).unwrap()["needsConnection"],
+        false
+    );
+    assert!(list(&mut app, "/").is_empty());
+}
+
+#[test]
 fn offline_reopen_and_account_isolation() {
     let (tmp, mut app) = fixture();
     let sample = find(&mut app, PLAN);
@@ -240,6 +284,7 @@ fn offline_reopen_and_account_isolation() {
     assert_eq!(state["profile"], "test.invalid");
     assert_eq!(state["online"], false);
     assert_eq!(state["hasSaved"], true);
+    assert_eq!(state["needsConnection"], false);
     assert!(app.call("preview", kw(&sample)).is_err());
     let plan = find(&mut app, PLAN);
     assert_ne!(plan["rev"], sample["rev"]);

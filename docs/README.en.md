@@ -1,6 +1,6 @@
 # PineDock
 
-[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.9.0/PineDock-0.9.0-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
+[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.9.1/PineDock-0.9.1-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
 
 PineDock is an independent Synology Drive client for Linux. Browse your personal files and team folders together, mount them on demand, or keep selected folders in sync. The Tauri desktop app and Ratatui terminal share one Rust engine, local cache and settings. Both interfaces support English and Simplified Chinese.
 
@@ -15,9 +15,9 @@ The desktop reader opens PDFs inside PineDock. Use the arrow keys to turn pages,
 Download the Linux archive and `SHA256SUMS` from the same release. Run the commands below from the download directory.
 
 ```sh
-grep '  PineDock-0.9.0-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.9.0-linux-x86_64.tar.gz
-cd PineDock-0.9.0-linux-x86_64
+grep '  PineDock-0.9.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.9.1-linux-x86_64.tar.gz
+cd PineDock-0.9.1-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux --gui
 ```
@@ -33,7 +33,7 @@ On first setup, `./pinedock-linux --gui --import-drive` looks for existing local
 1. Enter a reachable hostname or IP address and the Drive port (default 6690). If the certificate uses a different DNS name, enter that name under Advanced. The TLS chain must be trusted by the system. QuickConnect relay connections are unavailable.
 2. Enter your username and password. PineDock asks for a verification code only when Drive requests one. On the desktop, you can import supported direct TLS connection details from a local Synology Drive installation. The importer checks the recorded server identity and certificate. It does not reuse passwords or login sessions.
 3. Choose your personal space and any number of team folders. The server must allow sync and downloads. Read-only spaces are marked.
-4. To wait until later, choose **Browse first** (terminal key `b`) and use **Folder settings → Edit** in the library. To configure now, open **Set up folders** and choose a remote folder, mode and local destination for each row. New connections start with read-only mounts, or **Browse only** if FUSE is unavailable. The next sign-in to the same account brings back your settings. Signing in never starts a full scan.
+4. To wait until later, choose **Browse first** (terminal key `b`) and use **Folder settings → Edit** in the library. To configure now, open **Set up folders** and choose a remote folder, mode and local destination for each row. New connections start with read-only mounts, or **Browse only** if FUSE is unavailable. The next sign-in to the same account brings back your settings. When offline, PineDock opens the local library if its directory index is available. Clearing the index brings you back to the connection page. Signing in never starts a full scan.
 
 ![Read personal files on demand and sync a separate team folder](folders.en.png)
 
@@ -41,7 +41,7 @@ On first setup, `./pinedock-linux --gui --import-drive` looks for existing local
 
 Listing reads metadata. The first preview, pin, export or file read downloads the file. Reopening the same cached version reuses the local copy. On restart, saved metadata and cached files remain available offline. Sign in again to refresh them.
 
-When a narrow tile leaves little room, sign-in switches to one column. In the library, use the top-left button to show the sidebar and press Esc to close it. The menu beside each filename provides preview, pin and save actions.
+When a narrow tile leaves little room, sign-in switches to one column. In the library, use the top-left button to show the sidebar and press Esc to close it. Right-click a file or folder, use the ellipsis or press Shift+F10. Preview, pin, save a copy, copy a path or open the containing folder in a file manager or terminal.
 
 ### Mount several folders
 
@@ -69,7 +69,9 @@ For everyday editing, choose **On-demand sync** on a writable folder. Mount it a
 
 PineDock checks the file identity and revision before an update. It keeps a copy of the prior version under `history/`. An interrupted save, a conflict or a lost receipt can leave local edits under `pending/`. Open **Folder settings** to find these directories, normally under `~/.local/share/pinedock-v2/`. Each edit contains `data` and an `info.json` with its original path. Save a copy outside the mount and compare it to the latest NAS version before retrying. Cache eviction leaves both directories alone. These copies take extra space and are retained until you remove them.
 
-The writable mount supports file creation, in-place edits, append, truncation, directory creation and renaming to an unused name. GTK's same-directory `.goutputstream-…` saves are staged locally and checked before replacement. Remote deletion, arbitrary rename-over, offline writeback and some editors' save patterns are unsupported.
+The writable mount supports file creation, in-place edits, append, truncation, directory creation and renaming to an unused name. GTK's same-directory `.goutputstream-…` saves are staged locally and checked before replacement. Use Ctrl+Shift+N to create a folder, F2 to rename, or Delete to open a move-to-trash confirmation. Open the original parent folder and click the trash icon to restore an item. Existing names cannot be overwritten. Arbitrary rename-over, offline writeback and some editors' save patterns are unsupported.
+
+Trash moves the NAS object to a hidden sibling name. It stays on the NAS, occupies space and affects other users of that folder. It does not use the DSM recycle bin. Names over 184 UTF-8 bytes may be shortened. KDE KIO and GIO can use the local trash index on an active mount. Emptying desktop trash cannot purge the remote objects.
 
 Use **Manual uploads** to add individual files. Choose **Full sync** for a complete local copy, then start it explicitly in **Folder settings**. You can browse during the comparison and select **Cancel scan**, or press Esc in the terminal. Review the first plan before transferring files. Older two-way pairs keep their full-copy semantics and never become writable mounts on upgrade. The following table describes full sync and manual uploads.
 
@@ -85,7 +87,11 @@ Use **Manual uploads** to add individual files. Choose **Full sync** for a compl
 
 Full sync keeps complete copies in a regular local directory. Keep its folders outside other sync clients, the cache and the mount. Tasks may span multiple spaces and have independent watchers, progress and error states. Local roots must be disjoint. Within a space, remote roots must also be disjoint. The scheduler takes turns among due jobs. A long transfer can delay the next job. Switching browser spaces leaves approved jobs running. Reconnecting or choosing offline mode stops them.
 
-Automatic sync propagates new items and one-sided edits after approval. Moves and recycling still require separate review. Hidden entries such as `.git` and `.env` are skipped. Keep independent backups. Real-device testing covers reading one file on demand and mounting personal and team folders read-only. Writes, conflict handling and experimental delta transfer have been tested with synthetic servers. Server-side revision checks and delta compatibility can vary by Drive Server version.
+Automatic sync propagates new items and one-sided edits after approval. Moves and recycling still require separate review. Hidden entries such as `.git` and `.env` are skipped. Keep independent backups. Real-device checks cover on-demand reading, personal and team mounts, change signals and one reversible rename of an empty file. Writeback, desktop trash, conflicts and experimental delta transfer were tested with synthetic servers. See the [readiness checklist (Chinese)](READINESS.md). Server-side revision checks and delta compatibility can vary by Drive Server version.
+
+### Verifying Linux file operations
+
+Run `make tui fuse check-mount` on a Linux host with user FUSE access. For KDE, install CMake and the Qt 6 and KF6 KIO development packages, then run `make check-kio`. The tests operate on temporary directories and a loopback peer.
 
 ## Terminal shortcuts
 

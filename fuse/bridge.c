@@ -28,7 +28,7 @@ struct callbacks {
     int (*flush)(const void *, uint64_t);
     int (*mkdir)(const void *, const char *);
     int (*rename)(const void *, const char *, const char *, unsigned);
-    int (*unlink)(const void *, const char *);
+    int (*unlink)(const void *, const char *, int);
 };
 struct listing {
     void *buf;
@@ -121,6 +121,15 @@ static int resize_file(const char *path, off_t size, struct fuse_file_info *fi) 
     client()->release(client(), id);
     return rc;
 }
+// GIO explicitly applies 0600 to trash metadata. Acknowledge only the
+// exact permissions the mount already enforces, never a real mode change.
+static int same_mode(const char *path, mode_t mode, struct fuse_file_info *fi) {
+    if (!client()->writable) return -EROFS;
+    struct stat st;
+    int rc = attributes(path, &st, fi);
+    if (rc) return rc;
+    return (mode & 07777) == (st.st_mode & 07777) ? 0 : -EPERM;
+}
 static int make_dir(const char *path, mode_t mode) {
     (void)mode;
     return client()->writable ? client()->mkdir(client(), path) : -EROFS;
@@ -129,11 +138,10 @@ static int move_file(const char *from, const char *to, unsigned flags) {
     return client()->writable ? client()->rename(client(), from, to, flags) : -EROFS;
 }
 static int unlink_file(const char *path) {
-    return client()->writable ? client()->unlink(client(), path) : -EROFS;
+    return client()->writable ? client()->unlink(client(), path, 0) : -EROFS;
 }
-static int reject_remove(const char *path) {
-    (void)path;
-    return client()->writable ? -EPERM : -EROFS;
+static int remove_dir(const char *path) {
+    return client()->writable ? client()->unlink(client(), path, 1) : -EROFS;
 }
 static int read_file(const char *path, char *buf, size_t size, off_t off,
                      struct fuse_file_info *fi) {
@@ -149,12 +157,12 @@ static const struct fuse_operations ops = {
     .open = open_file, .read = read_file, .release = release_file,
     .create = create_file, .write = write_file, .truncate = resize_file,
     .flush = flush_file, .fsync = sync_file, .mkdir = make_dir, .rename = move_file,
-    .unlink = unlink_file, .rmdir = reject_remove
+    .unlink = unlink_file, .rmdir = remove_dir, .chmod = same_mode
 };
-struct fuse *pd_mount_v4(const char *path, const struct callbacks *cb) {
+struct fuse *pd_mount_v5(const char *path, const struct callbacks *cb) {
     char *argv[] = {"PineDock", "-o",
-        cb->writable ? "rw,nodev,nosuid,noexec,default_permissions,fsname=PineDock"
-                     : "ro,nodev,nosuid,noexec,default_permissions,fsname=PineDock", NULL};
+        cb->writable ? "rw,nodev,nosuid,noexec,default_permissions,fsname=PineDock,subtype=pinedock"
+                     : "ro,nodev,nosuid,noexec,default_permissions,fsname=PineDock,subtype=pinedock", NULL};
     struct fuse_args args = FUSE_ARGS_INIT(3, argv);
     struct fuse *f = fuse_new(&args, &ops, sizeof ops, (void *)cb);
     fuse_opt_free_args(&args);

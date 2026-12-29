@@ -295,8 +295,8 @@ struct Subtree {
 impl Subtree {
     fn create(shared: &Shared, link: &Link) -> Result<Arc<Self>> {
         let source = shared.bind(&link.space);
-        let editor = link.lazy().then(|| Editor::new(shared, link)).transpose()?;
         source.ensure_index(&link.path, false)?;
+        let editor = link.lazy().then(|| Editor::new(shared, link)).transpose()?;
         Ok(Arc::new(Self {
             source,
             prefix: link.path.clone(),
@@ -317,6 +317,11 @@ impl mount::Source for Subtree {
         self.editor.as_ref()
     }
     fn list(&self, path: &str) -> std::result::Result<Vec<Value>, i32> {
+        if let Some(editor) = &self.editor
+            && let Some(rows) = editor.trash_list(path)?
+        {
+            return Ok(rows);
+        }
         let mut rows = self.source.list(&self.resolve(path)?)?;
         if let Some(editor) = &self.editor {
             editor.include_pending(path, &mut rows)?;
@@ -337,6 +342,15 @@ impl mount::Source for Subtree {
 #[derive(Default)]
 pub struct Mounts(Vec<(PathBuf, Mount)>);
 impl Mounts {
+    pub fn item_change(&self, folder: &Path, kw: &Value) -> Result<()> {
+        self.0
+            .iter()
+            .find(|(p, m)| p == folder && m.running())
+            .ok_or(tr("本地目录不可用。"))?
+            .1
+            .item_change(kw)
+    }
+
     pub fn running(&self) -> bool {
         self.0.iter().any(|(_, m)| m.running())
     }

@@ -1193,11 +1193,15 @@ impl Browser {
             _ => String::new(),
         };
         if startup
-            && self.state["hasSaved"] == false
+            && (self.state["hasSaved"] == false || yes(&self.state["needsConnection"]))
             && self.state["demo"] == false
             && self.state["online"] == false
         {
             self.open_form(Purpose::Login);
+            // A missing offline root is expected after a cache reset.
+            if yes(&self.state["needsConnection"]) {
+                warn = None;
+            }
         }
         if let Some(e) = warn {
             self.fail(e);
