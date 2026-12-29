@@ -32,6 +32,10 @@ pub enum Error {
     #[error("Protocol error: version mismatch (got {got}, expected 70-79)")]
     VersionMismatch { got: u8 },
 
+    /// The password-authentication exchange requests a one-time code.
+    #[error("verification code required")]
+    VerificationRequired,
+
     /// Server error
     #[error("Server error {code:#06x}: {reason}")]
     Server { code: u32, reason: String },

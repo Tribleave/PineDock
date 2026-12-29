@@ -12,6 +12,7 @@ const emit = defineEmits<{
   toggle: [action: 'mount' | 'unmount', folder?: number];
   sync: [folder: number];
   close: [];
+  connect: [];
 }>();
 const rows = ref<Mapping[]>([]),
   editing = ref(false),
@@ -104,6 +105,15 @@ watch(
         {{ state.mountReason }}
       </p>
       <div class="actions">
+        <button
+          v-if="!state.mounted && !state.tasks.length && !state.online"
+          type="button"
+          class="btn"
+          :disabled="busy"
+          @click="emit('connect')"
+        >
+          {{ t('重新连接并设置') }}
+        </button>
         <button v-if="state.online" type="button" class="btn" :disabled="busy" @click="edit">
           <Pencil />{{ t('编辑') }}
         </button>

@@ -50,6 +50,8 @@ for fixture_name, width, height in [
     ("ui-connect.js", 750, 930),
     ("ui-connect.js", 800, 990),
     ("ui-connect.js", 800, 560),
+    ("ui-connect.js", 828, 478),
+    ("ui-connect.js", 840, 600),
     ("ui-connect.js", 1220, 820),
     ("ui-check.js", 1220, 820),
     ("ui-pdf.js", 820, 660),

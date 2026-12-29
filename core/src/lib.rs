@@ -638,6 +638,14 @@ impl App {
     // In a per-folder profile a sync plan can only refer to a saved row.
     // Resolve the local destination here, including for the first review.
     fn transfer(&mut self, action: &str, mut kw: Value) -> Result<Value> {
+        // Account capabilities and the current folder policy are different.
+        // A changed policy invalidates previews; no writes outside saved rows.
+        if matches!(action, "sync_apply" | "sync_tick" | "sync_review") {
+            let e = self.lock()?;
+            if e.settings.scoped() && e.settings.read_only {
+                return Err(tr("当前连接为只读。").into());
+            }
+        }
         let mut selected = None;
         let mut scoped = false;
         if matches!(action, "sync_plan" | "upload_plan") {

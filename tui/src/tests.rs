@@ -42,20 +42,37 @@ fn hidden_login_both_secrets_are_masked() {
     b.paste("username");
     key(&mut b, Tab);
     b.paste("never-print-this\nmore");
-    key(&mut b, Tab);
-    b.paste("912448");
     for (w, h) in [(26, 9), (60, 17), (100, 32), (130, 50)] {
         let shown = screen(&mut b, w, h);
         assert!(!shown.contains("never"));
-        assert!(!shown.contains("912448"));
         assert!(shown.contains("••"));
     }
     key(&mut b, Enter);
     let job = key(&mut b, Enter).unwrap();
     assert_eq!(job.action, "connect");
     assert_eq!(job.kw["port"], 6690);
-    assert_eq!(job.kw["otp"], "912448");
+    assert!(job.kw.get("otp").is_none());
     assert_eq!(job.kw["password"], "never-print-this");
+    b.complete(job.execute(|action, kw| {
+        if action == "connection_check" {
+            assert!(kw.get("password").is_none());
+            return Ok(json!({}));
+        }
+        assert_eq!(action, "authorize");
+        assert!(kw.get("otp").is_none());
+        Ok(json!({"otpRequired":true}))
+    }));
+    b.paste("912448");
+    let shown = screen(&mut b, 60, 17);
+    assert!(!shown.contains("912448") && shown.contains("••"));
+    let job = key(&mut b, Enter).unwrap();
+    b.complete(job.execute(|action, kw| {
+        assert_eq!(action, "authorize");
+        assert_eq!(kw, json!({"otp":"912448"}));
+        Ok(json!({"otpRequired":true,"invalidOtp":true}))
+    }));
+    assert!(b.error);
+    assert_eq!(key(&mut b, Esc).unwrap().action, "cancel_login");
     b.complete(Err("登录未完成".into()));
     assert!(b.error);
     assert!(b.dialog.is_none());
@@ -866,4 +883,25 @@ fn terminal_consumes_a_directory_hint_once_and_preserves_filter() {
         Ok(hint.clone())
     }));
     assert_eq!(b.current().unwrap()["path"], "/new");
+}
+
+#[test]
+fn browse_first_uses_only_selected_spaces_and_starts_no_mounts() {
+    let mut b = browser();
+    b.dialog = Some(model::Dialog::Enroll {
+        spaces: vec![
+            json!({"id":"9","personal":true,"selected":true,"writable":true}),
+            json!({"id":"10","name":"Studio","selected":false,"writable":true}),
+        ],
+        index: 0,
+        saved: Vec::new(),
+    });
+    let job = key(&mut b, Char('b')).unwrap();
+    assert_eq!(job.action, "choose_spaces");
+    assert_eq!(job.kw["readOnly"], true);
+    assert_eq!(job.kw["ids"], json!(["9"]));
+    assert_eq!(
+        job.kw["folders"],
+        json!([{"space":"9","name":"Personal","mode":"browse","path":"/"}])
+    );
 }

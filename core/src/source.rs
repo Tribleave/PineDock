@@ -95,7 +95,7 @@ pub(crate) fn safe(e: Error) -> &'static str {
         Error::Tls(_) | Error::InvalidConfig(_) => tr("请检查证书名称、系统信任链及连接参数"),
         Error::SessionInvalid => tr("会话失效，请重新登录"),
         Error::DownloadPermissionDenied { .. } => tr("服务器拒绝下载该文件"),
-        Error::Server { .. } => tr("服务器拒绝请求，请检查账号、密码、动态验证码及访问权限"),
+        Error::Server { .. } => tr("服务器拒绝请求，请检查账号、密码及访问权限"),
         Error::Io(e) if e.kind() == io::ErrorKind::InvalidData => {
             tr("TLS 验证或数据校验失败，请检查证书和服务器地址")
         }
@@ -151,32 +151,34 @@ impl Drive {
         otp: String,
         channels: usize,
         expected: Option<&sproto::client::KnownServer>,
-    ) -> Result<(Self, Vec<Space>)> {
+    ) -> Result<Option<(Self, Vec<Space>)>> {
         let runtime = local(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
                 .build(),
         )?;
-        let client = runtime
-            .block_on(Client::connect_checked(
-                Config {
-                    host: p.host.clone(),
-                    port: Port(p.port),
-                    tls: TlsMode::Verified,
-                    tls_server_name: (!p.server_name.is_empty()).then(|| p.server_name.clone()),
-                    trusted_ca_der: vec![],
-                    device_uuid: None,
-                    max_channels: MaxChannels(channels),
-                    credentials: Credentials::Password {
-                        username: p.username.clone(),
-                        password,
-                        otp: (!otp.is_empty()).then_some(otp),
-                    },
+        let client = match runtime.block_on(Client::connect_checked(
+            Config {
+                host: p.host.clone(),
+                port: Port(p.port),
+                tls: TlsMode::Verified,
+                tls_server_name: (!p.server_name.is_empty()).then(|| p.server_name.clone()),
+                trusted_ca_der: vec![],
+                device_uuid: None,
+                max_channels: MaxChannels(channels),
+                credentials: Credentials::Password {
+                    username: p.username.clone(),
+                    password,
+                    otp: (!otp.is_empty()).then_some(otp),
                 },
-                expected,
-            ))
-            .map_err(safe)?;
+            },
+            expected,
+        )) {
+            Ok(client) => client,
+            Err(Error::VerificationRequired) => return Ok(None),
+            Err(error) => return Err(safe(error).into()),
+        };
         let mut observer = Observer::new(client.clone());
         let mut spaces = Vec::new();
         let mut writes = HashMap::new();
@@ -231,7 +233,7 @@ impl Drive {
             }
             return Err(tr("没有允许同步和下载的空间，请检查 Drive Server 权限。").into());
         }
-        Ok((
+        Ok(Some((
             Self {
                 session: ReadSession::new(client),
                 observer,
@@ -241,7 +243,7 @@ impl Drive {
                 runtime,
             },
             spaces,
-        ))
+        )))
     }
 }
 

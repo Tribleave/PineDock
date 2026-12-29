@@ -91,7 +91,15 @@ window.__TAURI_INTERNALS__ = {
     }
     if (action === 'authorize') {
       ++auths;
+      if (innerWidth === 828 && auths > 1) {
+        expect(Object.keys(kw).join(',') === 'otp', 'only submit OTP during challenge');
+        if (kw.otp === '101010') return {otpRequired:true,invalidOtp:true};
+        expect(kw.otp === '123452', 'unexpected OTP');
+        return {spaces};
+      }
+      expect(!('otp' in kw), 'code sent before server requested it');
       expect(kw.username === record.username && kw.password === 'fixture', 'unexpected sign-in input');
+      if (innerWidth === 828) return {otpRequired:true,invalidOtp:false};
       return { spaces };
     }
     if (action === 'setup_folders') {
@@ -135,6 +143,10 @@ window.__TAURI_INTERNALS__ = {
       writes++;
       throw Error('unapproved write');
     }
+    if (action === 'links_save') {
+      chosen.folders = kw.links;
+      return {};
+    }
     if (action === 'choose_spaces') {
       chosen = kw;
       return {};
@@ -148,6 +160,16 @@ function fits(selector) {
   expect(
     node.scrollWidth <= node.clientWidth + 1,
     selector + ' width ' + node.scrollWidth + ' > ' + node.clientWidth,
+  );
+}
+function visibleAction() {
+  if (innerWidth < 600 || innerHeight < 478) return;
+  const action = $('.setup-actions .primary');
+  const rect = action.getBoundingClientRect();
+  expect(rect.top >= 0 && rect.bottom <= innerHeight, 'primary action below window');
+  expect(
+    action.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.bottom - 4)),
+    'primary action clipped or covered',
   );
 }
 function testGeometry() {
@@ -175,6 +197,7 @@ function testGeometry() {
   );
   expect(getComputedStyle($('.onboarding-content h2')).fontSize === '22px', 'title scaled');
   expect($('.setup-actions .primary').getBoundingClientRect().height >= 42, 'action scaled');
+  visibleAction();
 }
 async function run() {
   for (let i = 0; i < 80 && !$('.setup-ok'); i++) await frame();
@@ -198,11 +221,25 @@ async function run() {
   await frame();
   expect(!$('.onboarding.night') && document.documentElement.lang === 'en', 'appearance');
   const field = $('input[autocomplete=current-password]');
+  expect(!document.querySelector('input[autocomplete=one-time-code]'), 'premature OTP');
   field.value = 'fixture';
   field.dispatchEvent(new Event('input'));
   $('.setup-actions .primary').click();
   await frame();
-  expect(auths === 1 && checks === 1 && $('.space-list'), 'one sign in');
+  if (innerWidth === 828) {
+    for (const code of ['101010','123452']) {
+      visibleAction();
+      const otp = $('input[autocomplete=one-time-code]');
+      expect(otp && !document.querySelector('input[autocomplete=current-password]'), 'separate OTP');
+      expect(document.activeElement === otp && !otp.value, 'code should be blank and focused');
+      if (code==='123452') expect(document.body.innerText.includes('Incorrect verification code'),'invalid OTP');
+      otp.value = code;
+      otp.dispatchEvent(new Event('input'));
+      $('.setup-actions .primary').click();
+      await frame();
+    }
+  }
+  expect(auths === (innerWidth===828 ? 3 : 1) && checks === 1 && $('.space-list'), 'one sign in');
   testGeometry();
   const [home, studio, archive] = document.querySelectorAll('.space-option input');
   expect(home.checked && !studio.checked, 'initial personal space');
@@ -210,9 +247,37 @@ async function run() {
   await frame();
   archive.click();
   await frame();
+  expect($('.browse-first') && !$('.browse-first').disabled, 'browse first unavailable');
+  if (innerWidth === 840) {
+    $('.browse-first').click();
+    for (let i = 0; i < 40 && !$('.entry'); i++) await frame();
+    expect(chosen.readOnly && chosen.folders.every(l => l.mode === 'browse'), 'skip configured local folders');
+    expect(!mounted && !plans && !writes, 'early mount or sync');
+    $('.headline .btn').click();
+    await frame();
+    $('.mapping .actions button').click();
+    await frame();
+    const fields = document.querySelectorAll('.folder-mode');
+    expect(fields.length === 3, 'missing folder editor');
+    fields[1].value = 'sync';
+    fields[1].dispatchEvent(new Event('change'));
+    await frame();
+    expect($('.choose-local bdi').innerText.endsWith('/' + spaces[1].name), 'wrong default path');
+    $('.mapping .actions .primary').click();
+    await frame();
+    expect(chosen.folders[1].mode === 'sync' && !writes && !plans && !mounted, 'save started sync');
+    $('.start-folder').click();
+    await frame();
+    expect(plans === 1 && !writes && $('.transfer') && auths === 1, 'late review');
+    document.title = 'OK browse first, configure later, review in same session';
+    return;
+  }
   $('.setup-actions .primary').click();
   await frame();
   expect(!chosen && !plans && !writes, 'chose before configuring folders');
+  visibleAction();
+  expect($('.choose-local bdi').innerText === '/home/example/PineDock/Personal', 'full default local path');
+  expect($('.folder-path.remote .side').innerText === 'NAS' && $('.choose-local .side').innerText === 'Local', 'path labels');
   const modes = () => Array.from(document.querySelectorAll('.folder-mode'));
   expect(
     modes().length === 3 && modes().every((m) => m.value === 'mount'),

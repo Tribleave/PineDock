@@ -122,7 +122,7 @@ impl Job {
             "notification_settings" => tr("正在保存通知偏好"),
             "notification_test" => tr("正在发送测试通知"),
             "check_update" => tr("正在检查 GitHub 正式版"),
-            "connect" => tr("正在连接群晖 Drive"),
+            "connect" | "verify_otp" => tr("正在连接群晖 Drive"),
             "export" => tr("正在另存副本"),
             "pin" => tr("正在固定文件"),
             "preview" => tr("正在读取预览"),
@@ -136,18 +136,16 @@ impl Job {
         self,
         mut call: impl FnMut(&str, Value) -> Result<Value, String>,
     ) -> Result<Reply, String> {
-        if self.action == "connect" {
-            // The password goes only to the second request, over the
-            // connection established by the checked endpoint.
-            let kw = self.kw;
-            call(
-                "connection_check",
-                json!({"host":kw["host"],"port":kw["port"],"server_name":kw["server_name"]}),
-            )?;
-            let result = call(
-                "authorize",
-                json!({"username":kw["username"],"password":kw["password"],"otp":kw["otp"]}),
-            )?;
+        if matches!(self.action, "connect" | "verify_otp") {
+            let mut kw = self.kw;
+            if self.action == "connect" {
+                call(
+                    "connection_check",
+                    json!({"host":kw["host"],"port":kw["port"],"server_name":kw["server_name"]}),
+                )?;
+                kw = json!({"username":kw["username"],"password":kw["password"].take()});
+            }
+            let result = call("authorize", kw)?;
             return Ok(Reply {
                 action: "authorize",
                 result,
@@ -376,6 +374,7 @@ pub enum Purpose {
     Upload,
     Sync,
     Login,
+    Otp,
     Channels,
     Link(usize),
     Location(bool),
@@ -941,6 +940,15 @@ impl Browser {
             return;
         }
         self.message = match r.action {
+            "authorize" if yes(&r.result["otpRequired"]) => {
+                self.open_form(Purpose::Otp);
+                if yes(&r.result["invalidOtp"]) {
+                    self.error = true;
+                    tr("验证码不正确").into()
+                } else {
+                    String::new()
+                }
+            }
             "authorize" => {
                 let mut spaces = rows(&r.result["spaces"]).to_vec();
                 if spaces.len() == 1 {
@@ -1136,6 +1144,7 @@ impl Browser {
                     Field::new(tr("本地目录名"), name),
                 ]
             }
+            Purpose::Otp => vec![Field::secret(tr("验证码"))],
             Purpose::Login => vec![
                 Field::new(tr("主机 / IP"), text(&last["host"])),
                 Field::new(
@@ -1144,7 +1153,6 @@ impl Browser {
                 ),
                 Field::new(tr("用户名"), text(&last["username"])),
                 Field::secret(tr("密码")),
-                Field::secret(tr("动态码")),
                 Field::new(tr("TLS 域名"), text(&last["server_name"])),
             ],
         };
@@ -1198,6 +1206,13 @@ impl Browser {
                 }
                 Some(self.job("links_save", json!({"links":links})))
             }
+            Purpose::Otp => {
+                let otp = v(0).trim();
+                if otp.is_empty() {
+                    return Err(tr("请输入动态验证码。").into());
+                }
+                Some(self.reset("verify_otp", json!({"otp":otp})))
+            }
             Purpose::Login => {
                 let port = v(1)
                     .parse::<u16>()
@@ -1207,7 +1222,7 @@ impl Browser {
                 if v(0).trim().is_empty() || v(2).trim().is_empty() || v(3).is_empty() {
                     return Err(tr("请填写主机、用户名和密码。").into());
                 }
-                Some(self.reset("connect",json!({"host":v(0).trim(),"port":port,"username":v(2).trim(),"password":v(3),"otp":v(4).trim(),"server_name":v(5).trim()})))
+                Some(self.reset("connect",json!({"host":v(0).trim(),"port":port,"username":v(2).trim(),"password":v(3),"server_name":v(4).trim()})))
             }
             Purpose::Limit => {
                 let limit = v(0)
@@ -1238,7 +1253,11 @@ impl Browser {
         if let Some(mut dialog) = self.dialog.take() {
             if code == Esc {
                 match dialog {
-                    Dialog::Enroll { .. } => return Some(self.job("cancel_login", json!({}))),
+                    Dialog::Form(Form {
+                        purpose: Purpose::Otp,
+                        ..
+                    })
+                    | Dialog::Enroll { .. } => return Some(self.job("cancel_login", json!({}))),
                     Dialog::Form(Form {
                         purpose: Purpose::Location(_),
                         ..
@@ -1268,6 +1287,15 @@ impl Browser {
                         }
                     }
                     Char('q') => return Some(self.job("cancel_login", json!({}))),
+                    Char('b') if saved.is_empty() => {
+                        if spaces.iter().any(|s| yes(&s["selected"])) {
+                            let draft = Draft::setup(spaces, &[], false);
+                            let args = draft.args(&self.state);
+                            self.dialog = Some(dialog);
+                            return Some(self.reset("choose_spaces", args));
+                        }
+                        self.fail(tr("请选择空间。"));
+                    }
                     Enter => {
                         if spaces.iter().any(|s| yes(&s["selected"])) {
                             self.draft = Draft::setup(

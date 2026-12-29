@@ -19,6 +19,42 @@ use crate::{
     pstream::PObject,
 };
 
+// Only interpret challenges on the direct password-auth reply. Other
+// commands can use the same numbers for unrelated permission failures.
+fn auth_response(result: Result<PObject>, submitted: bool) -> Result<PObject> {
+    match result {
+        Err(Error::Server { code, reason }) => {
+            let prompt = reason.trim().trim_end_matches('.').to_ascii_lowercase();
+            let challenge = match prompt.as_str() {
+                "otp required"
+                | "otp is required"
+                | "otp_required"
+                | "need otp"
+                | "otp enforced"
+                | "two-factor authentication required" => true,
+                "invalid otp" | "otp_invalid" | "otp invalid" | "incorrect otp" => submitted,
+                "" | "unknown" => code == 0x100d || (submitted && code == 0x100e),
+                _ => false,
+            };
+            if challenge && (0x1000..=0x1fff).contains(&code) {
+                Err(Error::VerificationRequired)
+            } else {
+                Err(Error::Server { code, reason })
+            }
+        }
+        Ok(response)
+            if response
+                .get("session")
+                .and_then(PObject::as_str)
+                .is_none_or(str::is_empty)
+                && response.get("otp_required").and_then(PObject::as_int) == Some(1) =>
+        {
+            Err(Error::VerificationRequired)
+        }
+        other => other,
+    }
+}
+
 /// An authenticated client for the Synology Drive protocol.
 ///
 /// Created via [`Client::connect`]. Cloning is cheap (the connection pool is shared).
@@ -267,11 +303,15 @@ impl Client {
                     "client_version" => crate::frame::CLIENT_VERSION,
                 };
                 tracing::debug!("authenticating");
-                let resp = ch.request(frame::SCMD_AUTH, &req).await?;
+                let resp = auth_response(
+                    ch.request(frame::SCMD_AUTH, &req).await,
+                    otp.as_deref().is_some_and(|code| !code.is_empty()),
+                )?;
                 tracing::debug!("authenticated");
                 let session = resp
                     .get("session")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| Error::Decode("missing session in auth response".into()))?
                     .to_string();
 
@@ -453,6 +493,40 @@ mod auth_regression {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+    #[test]
+    fn otp_is_a_distinct_auth_result() {
+        let needs_code = |code, reason: &str, sent| {
+            matches!(
+                auth_response(
+                    Err(Error::Server {
+                        code,
+                        reason: reason.into()
+                    }),
+                    sent
+                ),
+                Err(Error::VerificationRequired)
+            )
+        };
+        assert!(needs_code(0x100d, "unknown", false));
+        assert!(needs_code(0x1007, "OTP required", false));
+        assert!(needs_code(0x100e, "Invalid otp", true));
+        assert!(!needs_code(0x100e, "Invalid otp", false));
+        assert!(!needs_code(0x100d, "User privilege error", false));
+        assert!(!needs_code(0x1001, "Invalid password", true));
+        assert!(!needs_code(0x9003, "Otp required", false));
+        assert!(matches!(
+            auth_response(Ok(pmap! { "otp_required" => 1_u64 }), false),
+            Err(Error::VerificationRequired)
+        ));
+        assert!(
+            auth_response(
+                Ok(pmap! { "session" => "active", "otp_required" => 1_u64 }),
+                false
+            )
+            .is_ok()
+        );
+    }
+
     #[tokio::test]
     async fn auth_uses_preauth_restore_and_complete_agent_envelope() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

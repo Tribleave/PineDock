@@ -2550,7 +2550,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pinedock-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -2566,12 +2566,15 @@ dependencies = [
  "sproto",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
 name = "pinedock-desktop"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
+ "glib",
+ "libc",
  "pinedock-core",
  "rfd",
  "serde",
@@ -2583,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "pinedock-tui"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",

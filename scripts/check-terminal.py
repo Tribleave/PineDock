@@ -56,11 +56,16 @@ def exercise():
         try:
             wait("Host / IP")
             assert not peer.commands
+            assert not displayed("Two-step verification")
+            peer.challenge = True
             send(b"localhost\t\x15" + str(peer.server_address[1]).encode()
-                 + b"\texample\tfixture\t123452\t\r")
+                 + b"\texample\tfixture\t\r")
+            wait("Two-step verification")
+            assert not displayed("fixture") and peer.auths == 1
+            send(b"123452\r")
             wait("Research")
             assert not displayed("fixture") and not displayed("123452")
-            assert peer.auths == 1 and not peer.views and not peer.transfers
+            assert peer.auths == 2 and not peer.views and not peer.transfers
             send(b"j j \r")
             wait("Folder settings")
             assert not peer.transfers and not peer.views

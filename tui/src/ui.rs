@@ -775,7 +775,11 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
             };
             put(f, x, base, width, info, fg(DIM));
         }
-        Dialog::Enroll { spaces, index, .. } => {
+        Dialog::Enroll {
+            spaces,
+            index,
+            saved,
+        } => {
             let header = tr("选择空间");
             put(f, x, y, width, header, strong(MINT));
             put(f, x, y + 1, width, &b.message, fg(DIM));
@@ -818,7 +822,11 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 x,
                 base,
                 width,
-                tr("空格 勾选   ↵ 设置文件夹   Esc 取消"),
+                if saved.is_empty() {
+                    tr("空格 勾选   b 先浏览   ↵ 设置文件夹   Esc 取消")
+                } else {
+                    tr("空格 勾选   ↵ 设置文件夹   Esc 取消")
+                },
                 fg(DIM),
             );
         }
@@ -998,7 +1006,8 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 ),
                 Purpose::Location(_) => (tr("文件夹设置"), tr("本地目录名或绝对路径")),
                 Purpose::Link(_) => (tr("挂载目录映射"), tr("远端目录 → 本地目录名")),
-                Purpose::Login => (tr("连接 Synology Drive"), tr("动态码和 TLS 域名可选")),
+                Purpose::Otp => (tr("两步验证"), ""),
+                Purpose::Login => (tr("连接 Synology Drive"), tr("TLS 域名可选")),
                 Purpose::Sync => (tr("双向同步当前目录"), tr("本地目录绝对路径")),
                 Purpose::Upload => (tr("上传到当前目录"), tr("本地文件绝对路径")),
                 Purpose::Limit => (tr("缓存总上限"), tr("所有空间共享")),

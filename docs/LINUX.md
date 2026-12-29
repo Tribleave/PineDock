@@ -16,12 +16,12 @@
 
 ### 下载与校验
 
-从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.8.0-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
+从 [Releases](https://github.com/Tribleave/PineDock/releases/latest) 下载 `PineDock-0.8.1-linux-x86_64.tar.gz` 和 `SHA256SUMS`，放在同一目录。软件包中已包含两个可执行文件、FUSE 3 桥接库、源码和第三方许可。安装器与终端启动器跟随系统消息语言，应用内可选择简体中文或英文。
 
 ```sh
-grep '  PineDock-0.8.0-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.8.0-linux-x86_64.tar.gz
-cd PineDock-0.8.0-linux-x86_64
+grep '  PineDock-0.8.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.8.1-linux-x86_64.tar.gz
+cd PineDock-0.8.1-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux
 ```
@@ -95,3 +95,9 @@ make test
 完整发行包或 `make all` 构建成功后，运行 `./packaging/install.sh`。安装脚本需要 Bash、GNU coreutils 和 findutils，无需 sudo。程序位于 `~/.local/lib/pinedock`，入口位于 `~/.local/bin/pinedock`，桌面菜单和图标遵循 `XDG_DATA_HOME`。已有同名条目时安装会停止。无需修改系统的 Python 或 Node.js 环境。
 
 先退出程序并卸载挂载点，然后用同一个 HOME 和 XDG_DATA_HOME 运行 `~/.local/lib/pinedock/packaging/uninstall.sh`。卸载只尝试删除由安装脚本登记且内容未变的文件，本地缓存、配置、导出副本和另外添加的文件均保留。开发者可运行 `scripts/smoke-install.sh` 在临时目录测试这个过程。
+
+### 升级后重新设置文件夹
+
+连接页会显示当前版本，终端可运行 `pinedock --version` 核对。更新程序会保留已有的目录配置和缓存。若旧配置仍使用共享挂载，先卸载，再进入「文件夹设置」→「重新连接并设置」。登录后按空间选择工作模式和完整本机路径。
+
+独立运行的桌面和终端客户端收到 SIGTERM 时会正常退出并释放挂载。连接后台服务的窗口退出时，挂载继续由后台服务维护。强制结束进程（SIGKILL）无法进行退出清理。

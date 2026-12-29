@@ -1,6 +1,6 @@
 # PineDock
 
-[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.8.0/PineDock-0.8.0-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
+[简体中文](../README.md) · [Download for Linux x86_64](https://github.com/Tribleave/PineDock/releases/download/v0.8.1/PineDock-0.8.1-linux-x86_64.tar.gz) · [Release notes](https://github.com/Tribleave/PineDock/releases/latest) · [Report an issue](https://github.com/Tribleave/PineDock/issues/new/choose)
 
 PineDock is an independent Synology Drive client for Linux. Browse your personal files and team folders together, mount them on demand, or keep selected folders in sync. The Tauri desktop app and Ratatui terminal share one Rust engine, local cache and settings. Both interfaces support English and Simplified Chinese.
 
@@ -15,9 +15,9 @@ The desktop reader opens PDFs inside PineDock. Use the arrow keys to turn pages,
 Download the Linux archive and `SHA256SUMS` from the same release. Run the commands below from the download directory.
 
 ```sh
-grep '  PineDock-0.8.0-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf PineDock-0.8.0-linux-x86_64.tar.gz
-cd PineDock-0.8.0-linux-x86_64
+grep '  PineDock-0.8.1-linux-x86_64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf PineDock-0.8.1-linux-x86_64.tar.gz
+cd PineDock-0.8.1-linux-x86_64
 ./pinedock-linux --doctor
 ./pinedock-linux --gui
 ```
@@ -31,11 +31,13 @@ To add a desktop entry and `~/.local/bin/pinedock`, run `./packaging/install.sh`
 On first setup, `./pinedock-linux --gui --import-drive` looks for existing local Synology Drive connections. With one eligible profile, the app verifies the server and goes straight to the password field. With several profiles, it lets you choose. Ordinary launches require an explicit click to import.
 
 1. Enter a reachable hostname or IP address and the Drive port (default 6690). If the certificate uses a different DNS name, enter that name under Advanced. The TLS chain must be trusted by the system. QuickConnect relay connections are unavailable.
-2. Sign in with your existing account, password and optional one-time code. On the desktop, you can import supported direct TLS connection details from a local Synology Drive installation. The importer checks the recorded server identity and certificate. It does not reuse passwords or login sessions.
+2. Enter your username and password. PineDock asks for a verification code only when Drive requests one. On the desktop, you can import supported direct TLS connection details from a local Synology Drive installation. The importer checks the recorded server identity and certificate. It does not reuse passwords or login sessions.
 3. Choose your personal space and any number of team folders. The server must allow sync and downloads. Read-only spaces are marked.
-4. In **Set up folders**, choose a remote folder, mode and local destination for each row. New connections start with read-only mounts, or **Browse only** if FUSE is unavailable. The next sign-in to the same account brings back your settings.
+4. To wait until later, choose **Browse first** (terminal key `b`) and use **Folder settings → Edit** in the library. To configure now, open **Set up folders** and choose a remote folder, mode and local destination for each row. New connections start with read-only mounts, or **Browse only** if FUSE is unavailable. The next sign-in to the same account brings back your settings.
 
 ![Read personal files on demand and sync a separate team folder](folders.en.png)
+
+**NAS** shows the folder inside the selected space. **Local** shows the full Linux path. Choose **Change** to select a different directory or the pencil to rename the last component of a default path. To switch from a shared mount saved by an earlier release, unmount it, then select **Reconnect and configure** in Folder settings.
 
 Listing reads metadata. The first preview, pin, export or file read downloads the file. Reopening the same cached version reuses the local copy. On restart, saved metadata and cached files remain available offline. Sign in again to refresh them.
 
@@ -62,7 +64,7 @@ The cache has a shared 2 GiB soft limit by default. Pinned versions can exceed i
 
 ## Upload and two-way sync
 
-Choose **Manual uploads** or **Two-way sync** for the specific remote folder during setup. If the entire session is read-only, sign in again to enable writes. A sync preview uses the local directory you already chose. It checks existing content to identify differences and conflicts. This can require downloads. Confirm each pair separately. Clear **Automatic sync** for a single run. Only a confirmed automatic task can use a remote notification to bring forward its next incremental check.
+Choose **Manual uploads** or **Two-way sync** for the specific remote folder during setup. You can also edit modes while connected. Unmount the target folder before changing it. Other mounts stay active. A sync preview uses the local directory you already chose. It checks existing content to identify differences and conflicts. This can require downloads. Confirm each pair separately. Clear **Automatic sync** for a single run. Only a confirmed automatic task can use a remote notification to bring forward its next incremental check.
 
 | Change | Action |
 | --- | --- |

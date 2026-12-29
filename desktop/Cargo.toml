@@ -12,6 +12,8 @@ serde={version="1",features=["derive"]}
 pinedock-core={path="../core"}
 tokio={version="1",features=["sync"]}
 tauri={version="2",features=["custom-protocol"]}
+glib="0.18"
+libc="0.2"
 rfd={version="0.15",default-features=false,features=["gtk3"]}
 
 [build-dependencies]

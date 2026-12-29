@@ -595,7 +595,7 @@ onBeforeUnmount(() => {
             >
               <Trash2 />{{ t('清理缓存') }}
             </button>
-            <template v-else-if="state.perFolder">
+            <template v-else-if="state.perFolder || (!state.demo && state.links.length)">
               <button class="btn" @click="dialog('mount')"><HardDrive />{{ t('文件夹设置') }}</button>
               <button
                 v-if="writable && tab === 'all'"
@@ -625,9 +625,7 @@ onBeforeUnmount(() => {
               </button>
             </template>
             <template v-else>
-              <button class="btn" @click="dialog('mount')">
-                <HardDrive />{{ state.mounted ? t('已挂载') : t('挂载到本机') }}
-              </button>
+              <button class="btn" @click="dialog('mount')"><HardDrive />{{ t('文件夹设置') }}</button>
               <button class="btn primary" @click="dialog('login')">
                 <Plus />{{ state.demo ? t('连接 NAS') : state.online ? t('切换连接') : t('重新连接') }}
               </button>
@@ -1041,8 +1039,8 @@ onBeforeUnmount(() => {
           <MountDialog
             v-else-if="modal === 'mount'"
             :state="state"
-            :path="path"
             :busy="!!busy"
+            @connect="dialog('login')"
             @save="drive.saveLinks"
             @toggle="drive.toggleFolder"
             @sync="syncFolder"

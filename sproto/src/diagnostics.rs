@@ -78,7 +78,7 @@ impl RequestOutcome {
             )) => Self::SetupTimeout,
             Err(Error::Timeout(_)) => Self::OtherTimeout,
             Err(Error::Io(_) | Error::ConnectionClosed | Error::Tls(_)) => Self::Transport,
-            Err(Error::Server { .. }) => Self::ServerRejected,
+            Err(Error::Server { .. } | Error::VerificationRequired) => Self::ServerRejected,
             Err(Error::SessionInvalid) => Self::SessionInvalid,
             Err(Error::InvalidConfig(_) | Error::UnsupportedServer { .. }) => Self::Configuration,
             Err(Error::CursorReset { .. }) => Self::CursorReset,

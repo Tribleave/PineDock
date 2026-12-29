@@ -24,6 +24,7 @@ use std::{
     env,
     io::{self, IsTerminal, Write},
     path::PathBuf,
+    sync::atomic::Ordering,
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread,
     time::{Duration, Instant},
@@ -150,6 +151,7 @@ impl Drop for Screen {
 }
 
 fn session(jobs: &Sender<Job>, replies: Receiver<Result<Reply, String>>) -> Result<(), String> {
+    let shutdown = service::termination_flag()?;
     enable_raw_mode().map_err(|e| e.to_string())?;
     let _screen = Screen;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)
@@ -160,7 +162,7 @@ fn session(jobs: &Sender<Job>, replies: Receiver<Result<Reply, String>>) -> Resu
     let mut next = Some(browser.job("", json!({})));
     let mut dirty = true;
     let mut tiny = false;
-    loop {
+    while !shutdown.load(Ordering::Relaxed) {
         if next.is_none() && !tiny {
             next = browser.automatic_job(Instant::now());
         }

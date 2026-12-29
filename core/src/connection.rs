@@ -15,6 +15,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 const CONFIG: &str = "无法读取本机 Drive 的直连设置。请手动输入服务器地址。";
 const BUSY: &str = "官方客户端正在更新连接设置，请稍后再试。";
 const EXPIRED: &str = "连接已过期，请重新验证服务器。";
@@ -246,8 +247,17 @@ pub struct Login {
     drive: Drive,
     spaces: Vec<Space>,
 }
+// The native protocol requires password + OTP together. Keep only a
+// short-lived continuation for the verified peer in this attached client.
+struct Pending {
+    profile: Profile,
+    password: Zeroizing<String>,
+    channels: usize,
+    started: Instant,
+}
 #[derive(Default)]
 pub struct Setup {
+    pending: Option<Pending>,
     endpoint: Option<Endpoint>,
     login: Option<Login>,
 }
@@ -323,7 +333,7 @@ impl Endpoint {
         };
         Ok((endpoint, build))
     }
-    fn authenticate(&self, kw: &mut Value, channels: usize) -> Result<Login> {
+    fn credentials(&self, kw: &mut Value, channels: usize) -> Result<Pending> {
         if self.created.elapsed() > LIFETIME {
             return Err(tr(EXPIRED).into());
         }
@@ -344,20 +354,38 @@ impl Endpoint {
         {
             return Err(tr("请输入账号和密码。").into());
         }
-        let otp = kw["otp"].as_str().unwrap_or_default().trim().to_owned();
-        let (drive, spaces) =
-            Drive::connect(&profile, password, otp, channels, self.expected.as_ref())?;
-        let endpoint = Self {
+        Ok(Pending {
             profile,
+            password: Zeroizing::new(password),
+            channels,
+            started: Instant::now(),
+        })
+    }
+    fn authenticate(&self, pending: &Pending, otp: &str) -> Result<Option<Login>> {
+        if self.created.elapsed() > LIFETIME {
+            return Err(tr(EXPIRED).into());
+        }
+        let Some((drive, spaces)) = Drive::connect(
+            &pending.profile,
+            pending.password.to_string(),
+            otp.to_owned(),
+            pending.channels,
+            self.expected.as_ref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let endpoint = Self {
+            profile: pending.profile.clone(),
             expected: None,
             reference: self.reference.clone(),
             created: Instant::now(),
         };
-        Ok(Login {
+        Ok(Some(Login {
             endpoint,
             drive,
             spaces,
-        })
+        }))
     }
 }
 impl Setup {
@@ -368,6 +396,14 @@ impl Setup {
             .is_some_and(|s| s.created.elapsed() > LIFETIME)
         {
             self.endpoint = None;
+        }
+        if self.endpoint.is_none()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.started.elapsed() >= Duration::from_secs(120))
+        {
+            self.pending = None;
         }
         if self
             .login
@@ -387,18 +423,31 @@ impl Setup {
     }
     pub fn authorize(&mut self, kw: &mut Value, previous: &Settings) -> Result<Value> {
         self.login = None;
-        // The wizard's proposed setting belongs to this attempt only. Persist
-        // the choice after successful authentication AND selection of a root.
-        let channels = kw
-            .get("channels")
-            .map(super::checked_channels)
-            .transpose()?
-            .unwrap_or(previous.channels);
-        let login = self
-            .endpoint
-            .as_ref()
-            .ok_or(tr(EXPIRED))?
-            .authenticate(kw, channels)?;
+        self.expire();
+        let endpoint = self.endpoint.as_ref().ok_or(tr(EXPIRED))?;
+        let previous_attempt = self.pending.take();
+        let pending = if kw.get("password").is_none() {
+            if kw.as_object().is_none_or(|obj| obj.len() != 1)
+                || field(kw, "otp")?.trim().is_empty()
+            {
+                return Err(tr("请输入动态验证码。").into());
+            }
+            previous_attempt.ok_or(tr(EXPIRED))?
+        } else {
+            drop(previous_attempt);
+            let channels = kw
+                .get("channels")
+                .map(super::checked_channels)
+                .transpose()?
+                .unwrap_or(previous.channels);
+            endpoint.credentials(kw, channels)?
+        };
+        let otp = kw["otp"].as_str().unwrap_or_default().trim();
+        let Some(login) = endpoint.authenticate(&pending, otp)? else {
+            self.pending = Some(pending);
+            return Ok(json!({"otpRequired":true, "invalidOtp":!otp.is_empty()}));
+        };
+        drop(pending);
         let same = login.same_account(previous);
         let spaces: Vec<_> = login
             .spaces
@@ -479,7 +528,12 @@ impl Setup {
     }
     pub fn connect(&mut self, kw: &mut Value, engine: &mut Engine) -> Result<()> {
         *self = Self::default();
-        let login = Endpoint::manual(kw)?.authenticate(kw, engine.settings.channels)?;
+        let endpoint = Endpoint::manual(kw)?;
+        let pending = endpoint.credentials(kw, engine.settings.channels)?;
+        let login = endpoint
+            .authenticate(&pending, kw["otp"].as_str().unwrap_or_default().trim())?
+            .ok_or(tr("请输入动态验证码。"))?;
+        drop(pending);
         let spaces = login.spaces.clone();
         login.prepare(
             engine,
@@ -525,8 +579,13 @@ impl Login {
         engine.save(pending)
     }
     fn activate(mut self, engine: &mut Engine) -> Result<()> {
-        self.drive
-            .restrict(&engine.settings.spaces, engine.settings.read_only);
+        // In per-folder mode a read-only selection is editable. Retain the
+        // server's grants for selected spaces, but gate every transfer on an
+        // explicit saved mapping. Legacy read-only sessions have no such gate.
+        self.drive.restrict(
+            &engine.settings.spaces,
+            engine.settings.read_only && !engine.settings.scoped(),
+        );
         engine.select(Source::Drive(Arc::new(self.drive)))
     }
 }

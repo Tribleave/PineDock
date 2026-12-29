@@ -94,7 +94,7 @@ async function changeLocation(row: Mapping) {
 }
 </script>
 <template>
-  <div class="folder-editor">
+  <div class="folder-editor" :class="{ setup }">
     <section class="folder-group" v-for="space in spaces" :key="space.id">
       <div class="folder-label">
         <component :is="space.personal ? UserRound : UsersRound" />
@@ -123,7 +123,8 @@ async function changeLocation(row: Mapping) {
               :title="t('远端目录') + ' · ' + row.path"
               @click="toggleRemote(index)"
             >
-              <FolderTree /><bdi class="cut">{{ row.path === '/' ? t('根目录') : row.path }}</bdi>
+              <FolderTree /><span class="side">NAS</span
+              ><bdi class="cut">{{ row.path === '/' ? t('根目录') : row.path }}</bdi>
             </button>
             <select
               class="folder-mode"
@@ -168,7 +169,13 @@ async function changeLocation(row: Mapping) {
           />
           <div v-if="hasLocation(row) && !(adding && index === server)" class="folder-line local">
             <template v-if="editingName === index">
-              <input v-model="row.name" :aria-label="t('本地目录名')" @keydown.enter.prevent="reset" />
+              <span class="prefix" dir="ltr">{{ point }}/</span>
+              <input
+                dir="ltr"
+                v-model="row.name"
+                :aria-label="t('文件夹名称')"
+                @keydown.enter.prevent="reset"
+              />
               <button type="button" class="icon" :title="t('确定')" @click="reset"><Check /></button>
             </template>
             <template v-else>
@@ -178,7 +185,9 @@ async function changeLocation(row: Mapping) {
                 :title="t('选择本地文件夹') + ' · ' + local(row)"
                 @click="changeLocation(row)"
               >
-                <FolderOpen /><bdi>{{ local(row) }}</bdi>
+                <FolderOpen /><span class="side">{{ t('本机') }}</span
+                ><bdi dir="ltr">{{ local(row) }}</bdi
+                ><span class="change">{{ t('更改') }}</span>
               </button>
               <button
                 v-if="row.local"
@@ -196,7 +205,7 @@ async function changeLocation(row: Mapping) {
                 v-else
                 class="icon"
                 type="button"
-                :title="t('本地目录名')"
+                :title="t('修改文件夹名称')"
                 @click="
                   editingName = index;
                   server = -1;
@@ -286,6 +295,23 @@ async function changeLocation(row: Mapping) {
   white-space: normal;
   line-height: 1.45;
 }
+.side,
+.prefix {
+  color: var(--secondary);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.prefix {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.change {
+  color: var(--accent);
+  font-size: 12px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
 .folder-path bdi {
   min-width: 0;
 }
@@ -297,7 +323,7 @@ async function changeLocation(row: Mapping) {
   font-weight: 500;
 }
 .folder-path.choose-local {
-  color: var(--secondary);
+  color: var(--fg);
   user-select: text;
 }
 .folder-path.choose-local:hover {
@@ -324,7 +350,7 @@ async function changeLocation(row: Mapping) {
   min-width: 0;
 }
 .folder-line input {
-  flex: 1;
+  flex: 1 1 80px;
   min-width: 0;
   background: var(--base);
   height: 32px;
@@ -356,6 +382,17 @@ async function changeLocation(row: Mapping) {
   color: var(--warn);
   margin: 0;
 }
+@media (min-width: 481px) and (max-height: 590px) {
+  .folder-editor.setup {
+    gap: 10px;
+  }
+  .setup .folder-config {
+    padding-block: 6px;
+  }
+  .setup .folder-line.local {
+    margin-top: 4px;
+  }
+}
 @media (max-width: 430px) {
   .folder-line .folder-path.remote {
     flex-basis: 100%;
@@ -365,6 +402,16 @@ async function changeLocation(row: Mapping) {
   }
   .folder-config {
     padding: 8px;
+  }
+}
+@media (max-width: 380px) {
+  .choose-local {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .choose-local bdi {
+    order: 1;
+    width: 100%;
   }
 }
 @media (max-width: 310px) {

@@ -42,6 +42,8 @@ const saved = ref<RecordItem[]>([]),
   reference = ref(props.state.reference ?? '');
 const secret = ref(''),
   otp = ref(''),
+  otpRequired = ref(false),
+  otpInput = ref<HTMLInputElement>(),
   build = ref(0);
 const spaces = ref<Space[]>([]),
   ids = ref<string[]>([]),
@@ -61,6 +63,7 @@ const submitText = computed(() =>
       : t('进入文件库'),
 );
 function configureFolders() {
+  if (busy.value) return;
   const keep = previous.value.filter((l) => !rows.value.some((r) => r.space === l.space));
   rows.value = initialMappings(selected.value, [...rows.value, ...keep], !props.state.mountReason);
   editing.value = false;
@@ -83,6 +86,7 @@ function releases() {
   });
 }
 const host = ref<HTMLInputElement>(),
+  proceed = ref<HTMLButtonElement>(),
   user = ref<HTMLInputElement>(),
   password = ref<HTMLInputElement>();
 let complete = false;
@@ -133,6 +137,7 @@ function verify(record?: RecordItem) {
       username: checked.username || p.username,
     };
     shown.value = false;
+    otpRequired.value = false;
     step.value = 1;
     await nextTick();
     (profile.value.username ? password : user).value?.focus();
@@ -142,20 +147,40 @@ function signIn() {
   return run(async () => {
     // The daemon expires the verified endpoint after five minutes. Refresh
     // only the original imported record, without sending credentials twice.
-    if (reference.value && performance.now() - checkedAt > 240_000) {
+    if (!otpRequired.value && reference.value && performance.now() - checkedAt > 240_000) {
       await command('connection_check', { reference: reference.value });
       checkedAt = performance.now();
     }
-    const task = command<{ spaces: Space[]; warning?: string; savedFolders?: Link[] }>('authorize', {
-      username: profile.value.username,
-      password: secret.value,
-      otp: otp.value,
-      channels: channels.value,
-    });
+    const verifying = otpRequired.value;
+    if (verifying && !otp.value) throw t('请输入动态验证码。');
+    const task = command<
+      | { otpRequired: true; invalidOtp: boolean }
+      | { spaces: Space[]; warning?: string; savedFolders?: Link[] }
+    >(
+      'authorize',
+      verifying
+        ? { otp: otp.value }
+        : {
+            username: profile.value.username,
+            password: secret.value,
+            channels: channels.value,
+          },
+    );
     secret.value = '';
     otp.value = '';
     shown.value = false;
-    const result = await task;
+    const result = await task.catch((e) => {
+      otpRequired.value = false;
+      throw e;
+    });
+    if ('otpRequired' in result) {
+      otpRequired.value = true;
+      if (result.invalidOtp) error.value = t('验证码不正确');
+      await nextTick();
+      otpInput.value?.focus();
+      return;
+    }
+    otpRequired.value = false;
     warning.value = result.warning ?? '';
     spaces.value = result.spaces;
     ids.value = spaces.value.filter((s) => s.selected).map((s) => s.id);
@@ -164,6 +189,11 @@ function signIn() {
     rows.value = [];
     step.value = 2;
   });
+}
+function browseFirst() {
+  rows.value = initialMappings(selected.value, [], false);
+  editing.value = false;
+  return enter();
 }
 function enter() {
   if (editing.value || invalid.value || started.value) return;
@@ -188,14 +218,21 @@ function enter() {
   });
 }
 function back() {
+  if (busy.value) return;
   secret.value = '';
   otp.value = '';
+  if (otpRequired.value) {
+    otpRequired.value = false;
+    void verify();
+    return;
+  }
   step.value = 0;
   error.value = '';
   void command('cancel_login').catch(() => {});
 }
 onMounted(() => {
   if (props.state.importDrive && props.state.canImport) void discover(true);
+  else if (reference.value) proceed.value?.focus();
   else host.value?.focus();
   document.addEventListener('pointerdown', dismissAbout);
   document.addEventListener('focusin', dismissAbout);
@@ -214,7 +251,8 @@ onBeforeUnmount(() => {
     <div class="onboarding-bar" :inert="!!started">
       <details class="about" ref="about" @keydown.esc.prevent="closeAbout">
         <summary :title="t('关于 PineDock')" :aria-label="t('关于 PineDock')">
-          <img :src="logo" alt="" /><span>PineDock</span>
+          <img :src="logo" alt="" /><span>PineDock</span
+          ><small class="version">{{ state.update.current }}</small>
         </summary>
         <div class="about-panel">
           <strong>PineDock {{ state.update.current }}</strong>
@@ -315,7 +353,7 @@ onBeforeUnmount(() => {
                   ></label>
                 </div>
               </details>
-              <button class="btn primary" :disabled="busy">
+              <button ref="proceed" class="btn primary" :disabled="busy">
                 <LoaderCircle v-if="busy" class="rotating" />{{ t('下一步') }}<ArrowRight />
               </button>
               <button
@@ -347,7 +385,7 @@ onBeforeUnmount(() => {
             <div class="account-line">
               <div class="setup-avatar"><KeyRound /></div>
               <div class="account-copy">
-                <h2>{{ t('登录账号') }}</h2>
+                <h2>{{ otpRequired ? t('两步验证') : t('登录账号') }}</h2>
                 <strong class="cut">{{ profile.host }} · {{ profile.port }}</strong>
               </div>
             </div>
@@ -357,48 +395,60 @@ onBeforeUnmount(() => {
                 }}<template v-if="build"> · Drive Server {{ build }}</template></span
               >
             </div>
-            <form @submit.prevent="signIn" autocomplete="off">
-              <label
-                >{{ t('用户名')
-                }}<span class="setup-input"
-                  ><input
-                    ref="user"
+            <form
+              class="signin-form"
+              @submit.prevent="signIn"
+              @keydown.esc.prevent="back"
+              autocomplete="off"
+            >
+              <template v-if="!otpRequired">
+                <label
+                  >{{ t('用户名')
+                  }}<span class="setup-input"
+                    ><input
+                      ref="user"
+                      required
+                      v-model.trim="profile.username"
+                      :readonly="!!reference"
+                      autocomplete="username"
+                      spellcheck="false" /></span
+                ></label>
+                <label
+                  >{{ t('密码')
+                  }}<span class="setup-input"
+                    ><input
+                      ref="password"
+                      required
+                      v-model="secret"
+                      :type="shown ? 'text' : 'password'"
+                      autocomplete="current-password" /><button
+                      class="icon"
+                      type="button"
+                      :title="shown ? t('隐藏密码') : t('显示密码')"
+                      @click="shown = !shown"
+                    >
+                      <component :is="shown ? EyeOff : Eye" /></button></span
+                ></label>
+              </template>
+              <label v-else
+                >{{ t('动态验证码') }}
+                <span class="setup-input">
+                  <input
+                    ref="otpInput"
                     required
-                    v-model.trim="profile.username"
-                    :readonly="!!reference"
-                    autocomplete="username"
-                    spellcheck="false" /></span
-              ></label>
-              <label
-                >{{ t('密码')
-                }}<span class="setup-input"
-                  ><input
-                    ref="password"
-                    required
-                    v-model="secret"
-                    :type="shown ? 'text' : 'password'"
-                    autocomplete="current-password" /><button
-                    class="icon"
-                    type="button"
-                    :title="shown ? t('隐藏密码') : t('显示密码')"
-                    @click="shown = !shown"
-                  >
-                    <component :is="shown ? EyeOff : Eye" /></button></span
-              ></label>
-              <label
-                >{{ t('动态验证码')
-                }}<span class="setup-input"
-                  ><input
                     type="password"
+                    inputmode="numeric"
                     v-model.trim="otp"
                     autocomplete="one-time-code"
-                    :placeholder="t('已启用两步验证时填写')" /></span
-              ></label>
+                  />
+                </span>
+              </label>
               <div class="setup-actions">
                 <button class="btn" type="button" @click="back" :disabled="busy">
                   <ArrowLeft />{{ t('返回') }}</button
                 ><button class="btn primary" :disabled="busy">
-                  <LoaderCircle v-if="busy" class="rotating" />{{ t('登录') }}<ArrowRight />
+                  <LoaderCircle v-if="busy" class="rotating" />{{ otpRequired ? t('验证') : t('登录')
+                  }}<ArrowRight />
                 </button>
               </div>
             </form>
@@ -426,8 +476,17 @@ onBeforeUnmount(() => {
                   >
                 </label>
               </div>
-              <div class="setup-actions">
+              <div class="setup-actions space-actions">
                 <button type="button" class="btn" :disabled="busy" @click="back">{{ t('返回') }}</button>
+                <button
+                  v-if="!previous.length"
+                  type="button"
+                  class="btn browse-first"
+                  :disabled="busy || !ids.length"
+                  @click="browseFirst"
+                >
+                  {{ t('先浏览') }}
+                </button>
                 <button class="btn primary" :disabled="busy || !ids.length">
                   {{ t('设置文件夹') }}<ArrowRight />
                 </button>
@@ -522,6 +581,17 @@ summary {
   font-weight: 700;
   letter-spacing: -0.6px;
   list-style: none;
+}
+.about .version {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--secondary);
+}
+@media (max-width: 480px) {
+  .about .version {
+    display: none;
+  }
 }
 summary::-webkit-details-marker {
   display: none;
@@ -736,6 +806,11 @@ label > span:not(.setup-input) {
 .setup-actions .btn {
   height: 44px;
   flex: 1;
+}
+.space-actions .btn {
+  min-width: 0;
+  padding-inline: 8px;
+  white-space: normal;
 }
 .setup-actions .primary {
   flex: 1.4;
@@ -1157,6 +1232,53 @@ h2 {
     padding-block: 22px;
   }
   li:not([aria-current]) span {
+    display: none;
+  }
+}
+/* Keep the controls the same size in a short desktop tile. */
+@media (min-width: 481px) and (max-height: 590px) {
+  .setup-wrap {
+    padding-block: 6px 10px;
+  }
+  ol {
+    padding-block: 8px;
+  }
+  .onboarding-content,
+  .folder-setup .onboarding-content {
+    padding-block: 12px;
+    gap: 10px;
+  }
+  .signin-form label {
+    display: grid;
+    grid-template-columns: 8.5em minmax(0, 1fr);
+    align-items: center;
+    column-gap: 10px;
+  }
+  .signin-form label:lang(zh) {
+    grid-template-columns: 5.5em minmax(0, 1fr);
+  }
+  .signin-form .setup-input {
+    margin-top: 0;
+  }
+}
+/* Scroll only the mappings when they outgrow the space above the buttons. */
+@media (min-width: 481px) and (min-height: 440px) {
+  .folder-setup {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 1;
+    min-height: 0;
+  }
+  .folder-setup .onboarding-content {
+    min-height: 0;
+  }
+  .folder-setup .folder-editor {
+    overflow-y: auto;
+  }
+}
+@media (min-width: 481px) and (max-width: 920px) and (max-height: 590px) {
+  /* The active step already names this screen. */
+  .folder-setup .onboarding-content > h2 {
     display: none;
   }
 }

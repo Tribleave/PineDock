@@ -406,23 +406,28 @@ fn wait(server: &Server, ui: &Option<UnixStream>, deadline: Instant) -> Result<(
     Ok((fds[0].revents != 0, fds[1].revents != 0))
 }
 
-/// Serve until an explicit stop or a process termination request. Called
-/// only by the dedicated daemon entry point, never by a GUI or TUI worker.
-pub fn run(root: PathBuf, point: PathBuf) -> Result<()> {
+/// Install once in the terminal or daemon entry point. The main loop must
+/// return normally so it can restore the terminal and unmount its own folders.
+/// The desktop uses the GLib event loop to handle these signals instead.
+pub fn termination_flag() -> Result<&'static AtomicBool> {
     static EXIT: AtomicBool = AtomicBool::new(false);
     extern "C" fn terminate(_: libc::c_int) {
         EXIT.store(true, Ordering::Relaxed);
     }
-    // SAFETY: the handler only performs a lock-free store. The daemon owns
-    // signal handling for its lifetime, including the final mount cleanup.
+    // SAFETY: only a lock-free store is performed in the signal handler.
     unsafe {
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             if libc::signal(signal, terminate as *const () as libc::sighandler_t) == libc::SIG_ERR {
                 return Err(tr("无法注册服务退出信号。").into());
             }
         }
     }
-    host(root, point, &EXIT)
+    Ok(&EXIT)
+}
+
+/// Serve until stopped, independently of attached UI processes.
+pub fn run(root: PathBuf, point: PathBuf) -> Result<()> {
+    host(root, point, termination_flag()?)
 }
 
 fn host(root: PathBuf, point: PathBuf, shutdown: &AtomicBool) -> Result<()> {

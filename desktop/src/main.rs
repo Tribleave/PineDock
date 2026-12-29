@@ -254,6 +254,15 @@ fn run() -> Result<(), String> {
     wait.recv().map_err(|_| tr("无法创建文件服务"))??;
     let app = tauri::Builder::default()
         .manage(Client(tx.clone()))
+        .setup(|app| {
+            // Use the normal Exit path to join the worker and release local
+            // mounts. A window attached to a daemon only drops its connection.
+            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                let handle = app.handle().clone();
+                glib::unix_signal_add_local_once(signal, move || handle.exit(0));
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![perform])
         .build(tauri::generate_context!())
         .map_err(|e| e.to_string())?;

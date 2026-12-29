@@ -28,6 +28,7 @@ class Peer(fx["Peer"]):
         self.views = []
         self.identity = "fixture-restore"
         self.auths = 0
+        self.challenge = False
         self.unavailable = set()
         self.with_subfolder = False
         self.observed = []
@@ -46,7 +47,13 @@ class Peer(fx["Peer"]):
         if command == 0x12:
             self.auths += 1
             if request.get("username") != "example" or request.get("password") != "fixture":
-                return None
+                return dict(error=dict(code=0x1001, reason="Invalid password"))
+            if self.challenge:
+                code = request.get("otp")
+                if not code:
+                    return dict(error=dict(code=0x100d, reason="Otp required"))
+                if code != "123452":
+                    return dict(error=dict(code=0x100e, reason="Invalid otp"))
         if action == "query_user_info":
             return dict(enable_mydrive=1, view_list=[
                 dict(name=name, view_id=view, node_id=90 + view, disable_download=int(view == 12),
@@ -196,6 +203,23 @@ def first_run(mount):
             call("connection_check", host="localhost", port=peer.server_address[1])
             call("authorize", username="example", password="wrong", error=True)
             assert not call("state")["hasSaved"]
+            peer.challenge = True
+            before = peer.auths
+            assert call("authorize", username="example", password="fixture", channels=11) == dict(
+                otpRequired=True, invalidOtp=False)
+            assert not call("state")["hasSaved"] and peer.auths == before + 1
+            call("cancel_login")
+            call("authorize", otp="123452", error=True)
+            call("connection_check", host="localhost", port=peer.server_address[1])
+            call("authorize", otp="123452", error=True)
+            assert peer.auths == before + 1
+            assert call("authorize", username="example", password="fixture")["otpRequired"]
+            assert call("authorize", otp="777777") == dict(otpRequired=True, invalidOtp=True)
+            assert len(call("authorize", otp="123452")["spaces"]) == 3
+            assert peer.auths == before + 4
+            assert not call("state")["hasSaved"] and call("state")["channels"] == 4
+            call("cancel_login")
+            peer.challenge = False
             peer.unavailable.add("list_team_folder")
             call("connection_check", host="localhost", port=peer.server_address[1])
             partial = call("authorize", username="example", password="fixture")
@@ -293,6 +317,40 @@ def first_run(mount):
             call("sync_stop")
         print("Clean profile, TLS, sign-in, multiple views, cold and warm reads, offline restart, "
               "connection limits and independent sync jobs verified. Kernel mount:", mount)
+
+
+def configure_later(mount):
+    with setup() as (peer, env, _, home), service(env) as call:
+        authenticate(call, peer)
+        browse = [dict(space=i, mode="browse", path="/", name=name)
+                  for i, name in [("9", "Personal"), ("10", "Studio"), ("11", "Research")]]
+        call("choose_spaces", ids=["9", "10", "11"], folders=browse, readOnly=True)
+        state = call("state")
+        assert state["readOnly"] and not state["mounted"] and not state["writable"]
+        assert [s["writable"] for s in state["spaces"]] == [True, True, False]
+        assert all(not row["local"] for row in state["locations"])
+        call("upload_plan", path="/", local=str(home / "peer.crt"), error=True)
+        call("sync_plan", folder=1, error=True)
+        call("links_save", links=[*browse[:2], dict(browse[2], mode="sync")], error=True)
+        links = [dict(browse[0], mode="mount"), *browse[1:]]
+        call("links_save", links=links)
+        if mount:
+            call("mount", folder=0)
+        links[1] = dict(browse[1], mode="sync", automatic=False)
+        call("links_save", links=links)
+        state = call("state")
+        assert not state["readOnly"] and not state["writable"] and not state["tasks"]
+        assert state["locations"][0]["mounted"] == mount
+        plan = call("sync_plan", folder=1)
+        assert plan["space"] == "10" and plan["local"] == str(home/"PineDock/Studio")
+        call("links_save", links=[links[0], *browse[1:]])
+        call("sync_apply", id=plan["id"], auto=True, error=True)
+        assert call("state")["readOnly"] and not call("state")["tasks"]
+        if mount:
+            assert (home/"PineDock/Personal").is_mount()
+            call("unmount", folder=0)
+        assert peer.auths == 1 and not peer.transfers
+        print("Late folder configuration, permission boundaries and preview cancellation verified.", mount)
 
 
 def per_folder(mount):
@@ -520,6 +578,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("This test requires Python assertions.")
     first_run("--mount" in sys.argv)
+    configure_later("--mount" in sys.argv)
     per_folder("--mount" in sys.argv)
     push_updates()
     push_sync()
