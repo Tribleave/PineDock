@@ -21,7 +21,22 @@ if command -v desktop-file-validate >/dev/null; then
     desktop-file-validate "$desktop"
 fi
 if packaging/install.sh 2>/dev/null; then exit 1; fi
-"$HOME/.local/lib/pinedock/packaging/uninstall.sh"
+app="$HOME/.local/lib/pinedock"
+before=$(stat -c %i "$app")
+cp -- "$app/pinedock.desktop" "$tmp/original"
+printf '# local change\n' >> "$app/pinedock.desktop"
+if packaging/install.sh --upgrade 2>/dev/null; then exit 1; fi
+test "$(stat -c %i "$app")" = "$before"
+test -z "$(find "$HOME/.local/lib" -maxdepth 1 -name '.pinedock-install-*' -print -quit)"
+cmp -s "$app/pinedock.desktop" "$tmp/original" && exit 1
+cp -- "$tmp/original" "$app/pinedock.desktop"
+packaging/install.sh --upgrade
+test "$(stat -c %i "$app")" != "$before"
+previous=("$HOME"/.local/lib/.pinedock-install-*/app)
+test "${#previous[@]}" = 1
+test "$(stat -c %i "${previous[0]}")" = "$before"
+test -f "$XDG_DATA_HOME/pinedock-v2/keep"
+"$app/packaging/uninstall.sh"
 test ! -e "$HOME/.local/lib/pinedock"
 test ! -L "$HOME/.local/bin/pinedock"
 test ! -L "$XDG_DATA_HOME/applications/pinedock.desktop"
