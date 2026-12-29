@@ -22,8 +22,11 @@ class Peer(tests["Peer"]):
         self.restricted = False
         self.device = None
         self.replaced = False
+        self.list_error = None
 
     def serve(self, command, request):
+        if self.list_error and request.get("action") == "list":
+            return dict(error=dict(code=self.list_error, reason="private details"))
         if command == 0x19 and request.get("session"):
             assert request["session"] == TOKEN
             self.reused += 1
@@ -70,6 +73,26 @@ def check_comparison(call, peer, env, root):
     matches([candidate,candidate], error=True)
     assert not peer.transfers
     print("OK live comparison requires matching account, exact name, ID, length and checksum.")
+
+    # Drive reuses some sign-in codes outside authentication. A listing
+    # refusal must never turn into an OTP challenge or a cached success.
+    auths = peer.auths
+    try:
+        peer.list_error = 0x1008
+        for lang, text in [("en", "Could not read this folder."), ("zh-CN", "无法读取此文件夹")]:
+            call("language", language=lang)
+            assert matches([candidate], error=True) == text
+            assert call("list", path="/", refresh=True, error=True) == text
+            assert call("list", path="/", error=True) == text
+        call("language", language="en")
+        peer.list_error = 0x4001
+        assert matches([candidate], error=True) == "Session expired. Sign in again."
+    finally:
+        peer.list_error = None
+    assert matches([candidate])["matches"] == {entry["name"]:entry["version"]}
+    assert call("list", path="/")["entries"][0]["version"] == entry["version"]
+    assert peer.auths == auths and not peer.transfers
+    print("OK refused listings and expired sessions are distinct. Recovery did not reauthenticate.")
 
 
 def check():
