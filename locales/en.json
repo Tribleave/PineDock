@@ -893,5 +893,7 @@
   "无法更改自启动，请检查安装位置和已有的启动项。": "Could not change startup settings. Check the installation and existing startup entries.",
   "等待网络连接": "Waiting for network",
   "立即重连": "Retry now",
-  "{0} 秒后重试": "Retrying in {0}s"
+  "{0} 秒后重试": "Retrying in {0}s",
+  "有待恢复改动的目录已暂停": "Folders with pending edits are paused",
+  "此目录有待恢复的改动": "This folder has pending edits"
 }

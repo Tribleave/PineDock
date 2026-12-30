@@ -11,6 +11,7 @@ mod links;
 mod mount;
 mod notifications;
 mod pairing;
+mod recovery;
 mod resume;
 pub mod service;
 /// Shared 64 px, unpremultiplied RGBA app artwork for notifications and the tray.
@@ -1069,10 +1070,11 @@ impl App {
                     let (watching, received) = engine.source.observation_status();
                     value["folderWatch"] = json!({"watching":watching,"received":received});
                     if !engine.demo() {
+                        let pending = engine.pending_by_link();
                         value["locations"]=Value::Array(engine.settings.links.iter().enumerate().map(|(index,l)|{
                             let local=l.destination(&self.mountpoint);
                             let mounted=if scoped {l.mount()&&self.mount.at(&local)}else{self.mount.at(&self.mountpoint)};
-                            json!({"index":index,"local":if scoped && !l.mount() && !l.sync(){None}else{Some(local)},"mounted":mounted})
+                            json!({"index":index,"local":if scoped && !l.mount() && !l.sync(){None}else{Some(local)},"mounted":mounted,"pendingEdits":pending[index]})
                         }).collect());
                     }
                     let mut status = self.pairing.status();
@@ -1147,6 +1149,7 @@ impl App {
             }
             "unmount" => {
                 self.mount.stop()?;
+                self.resume.deferred.clear();
                 self.lock()?.log(tr("已卸载本机目录"));
                 Ok(json!({}))
             }

@@ -34,6 +34,43 @@ const PLAN: &str = "山径徒步计划.md";
 const SCRIPT: &str = "照片索引.py";
 
 #[test]
+fn a_draft_blocks_only_its_own_writable_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app_at(&tmp);
+    let dir = app.root.join("pending/edit-one");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("data"), "unsent").unwrap();
+    let mut e = app.lock().unwrap();
+    e.recoveries.insert(dir.join("data"));
+    e.settings.spaces = serde_json::from_value(json!([
+        {"id":"1","name":"Personal"},{"id":"2","name":"Team"}
+    ]))
+    .unwrap();
+    e.settings.links = links::parse(&json!([
+        {"space":"1","name":"lab","path":"/lab","mode":"lazy"},
+        {"space":"1","name":"labs","path":"/labs","mode":"lazy"},
+        {"space":"1","name":"personal","path":"/","mode":"mount"},
+        {"space":"2","name":"team","path":"/lab","mode":"lazy"}
+    ]))
+    .unwrap();
+    let file = dir.join("info.json");
+    let meta = json!({"created":1, "path":"/lab/file.txt", "scope":e.settings.scope_for("1")});
+    fs::write(&file, meta.to_string()).unwrap();
+    assert_eq!(e.pending_by_link(), [1, 0, 0, 0]);
+    fs::rename(&file, dir.join("old")).unwrap();
+    symlink("old", &file).unwrap();
+    assert_eq!(e.pending_by_link(), [1, 1, 0, 1]);
+    fs::remove_file(&file).unwrap();
+    fs::write(
+        &file,
+        json!({"created":1,"path":"/lab/../labs/test","scope":e.settings.scope_for("1")})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(e.pending_by_link(), [1, 1, 0, 1]);
+}
+
+#[test]
 fn demo_and_previews_use_the_public_contract() {
     fn assert_send<T: Send>() {}
     assert_send::<App>();

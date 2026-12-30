@@ -80,7 +80,9 @@ watch(
               :disabled="
                 busy ||
                 (!location(index)?.mounted &&
-                  (!!state.mountReason || (link.mode === 'lazy' && !state.online)))
+                  (!!state.mountReason ||
+                    !!location(index)?.pendingEdits ||
+                    (link.mode === 'lazy' && !state.online)))
               "
               @click="emit('toggle', location(index)?.mounted ? 'unmount' : 'mount', index)"
             >
@@ -95,6 +97,9 @@ watch(
               {{ job(index)?.active ? t('核对变更') : t('开始同步') }}
             </button>
           </div>
+          <span class="draft-count" v-if="location(index)?.pendingEdits">
+            {{ t('待恢复的改动 · {0}', location(index)?.pendingEdits || 0) }}
+          </span>
           <template v-if="location(index)?.local">
             <LocalFolder
               v-if="location(index)?.mounted || link.mode === 'sync'"
@@ -141,7 +146,7 @@ watch(
         <button
           class="btn"
           v-else-if="!state.mounted && state.links.filter(isMount).length > 1"
-          :disabled="busy || !!state.mountReason"
+          :disabled="busy || !!state.mountReason || state.locations?.some((l) => !!l.pendingEdits)"
           @click="emit('toggle', 'mount')"
         >
           {{ t('全部挂载') }}
@@ -180,6 +185,10 @@ watch(
 .map-head {
   flex-wrap: wrap;
   gap: 5px 12px;
+}
+.draft-count {
+  color: var(--accent);
+  font-size: 12px;
 }
 .map-head bdi {
   font-weight: 600;

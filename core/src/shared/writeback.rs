@@ -201,6 +201,14 @@ impl Editor {
         let shared = shared.bind(&link.space);
         let (scope, generation, root, source) = {
             let e = shared.lock()?;
+            if e.settings
+                .links
+                .iter()
+                .position(|l| l == link)
+                .is_some_and(|i| e.pending_by_link()[i] > 0)
+            {
+                return Err(tr("此目录有待恢复的改动").into());
+            }
             if protected(&link.path)
                 || !link.lazy()
                 || !e.settings.links.contains(link)

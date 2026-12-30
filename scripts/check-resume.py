@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """End-to-end resume checks. Always create a private D-Bus and keyring."""
+import errno
 import json
 import os
 from pathlib import Path
@@ -270,6 +271,80 @@ def subfolders():
         print("OK a replaced NAS subfolder or occupied local directory suspends only its own mount.")
 
 
+class RecoveryPeer(Peer):
+    """Commit one new personal file, then drop the acknowledgement."""
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.nodes = {"/project.txt": self.items[9]}
+        self.uploads = 0
+        self.deny_download = False
+        self.race = False
+
+    def serve(self, command, request):
+        action = request.get("action")
+        if action == "list" and request["view_id"] == 9:
+            assert request["path"] == "/"
+            rows = [dict(node.node(path), parent_id="100") for path, node in self.nodes.items()]
+            return dict(total_count=len(rows), node_list=rows)
+        if action == "upload":
+            self.uploads += 1
+            tests["fx"]["Peer"].serve(self, command, request)
+            return None
+        if action == "download" and request["path"] == "id:103":
+            if self.deny_download:
+                return dict(error=dict(code=0x9003, reason="private details"))
+            reply = tests["fx"]["Peer"].serve(self, command, request)
+            if self.race:
+                self.race = False
+                self.nodes["/note.txt"].update(b"replaced!")
+            return reply
+        if action == "pull_event" and request["view_id"] == 9:
+            return tests["fx"]["Peer"].serve(self, command, request)
+        return super().serve(command, request)
+
+
+def recovery():
+    with tests["setup"](True, RecoveryPeer) as (peer, env, _, home):
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        data = home / "data/pinedock-v2"
+        links = [dict(space="9", path="/", mode="lazy", name="Personal"),
+                 dict(space="10", path="/", mode="lazy", name="Studio"),
+                 dict(space="11", path="/", mode="mount", name="Research")]
+        with tests["service"](env) as call:
+            tests["authenticate"](call, peer)
+            call("choose_spaces", ids=["9", "10", "11"], folders=links, readOnly=False, remember=True)
+            call("mount")
+            try:
+                (home/"PineDock/Personal/note.txt").write_bytes(b"only once")
+            except OSError as error:
+                assert error.errno == errno.EIO, error
+            else:
+                raise AssertionError("lost reply was not detected")
+            assert peer.uploads == 1 and peer.nodes["/note.txt"].data == b"only once"
+            assert call("state")["pendingEdits"] == 1
+        info, = (data/"pending").glob("edit-*/info.json")
+        assert info.with_name("data").read_bytes() == b"only once"
+        mounts = lambda state: [row["mounted"] for row in state["locations"]]
+        with tests["service"](env) as call:
+            state = settled(call)
+            assert state["online"] and mounts(state) == [False, True, True], state["locations"]
+            assert [row["pendingEdits"] for row in state["locations"]] == [1, 0, 0]
+            call("mount", folder=0, error=True)
+            call("unmount", folder=2)
+            assert peer.transfers == [("create", 9)]
+        with tests["service"](env) as call:
+            assert mounts(settled(call)) == [False, True, False]
+            call("mount", folder=2)
+        # An unreadable record cannot authorize a comparison or block a read-only mapping.
+        meta = info.read_bytes()
+        info.write_bytes(b"{")
+        with tests["service"](env) as call:
+            assert mounts(settled(call)) == [False, False, True]
+        info.write_bytes(meta)
+        assert peer.auths == 1 and peer.uploads == 1 and peer.transfers == [("create", 9)]
+        print("OK an uncertain write only blocks its own mount. Unknown metadata preserves read-only mounts.")
+
+
 def upgrade():
     """Run the packaged updater while mounted, with a real private keyring."""
     import socket
@@ -375,7 +450,7 @@ def main():
         sp.run(["dbus-run-session", "--", "bash", "-eu", "-c", r"""
             printf %s ephemeral-test | gnome-keyring-daemon --unlock --components=secrets \
                 --control-directory="$GNOME_KEYRING_CONTROL" >/dev/null
-            exec python3 -I -B -c 'import runpy,sys;ctx=runpy.run_path(sys.argv[1]);ctx["reconnect"]();ctx["check"]();ctx["subfolders"]();ctx["upgrade"]()' "$1"
+            exec python3 -I -B -c 'import runpy,sys;ctx=runpy.run_path(sys.argv[1]);ctx["recovery"]();ctx["reconnect"]();ctx["check"]();ctx["subfolders"]();ctx["upgrade"]()' "$1"
         """, "pinedock-test", str(Path(__file__).resolve())], env=env, check=True, timeout=180)
 
 

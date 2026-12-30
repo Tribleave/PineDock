@@ -16,7 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 const KEYRING: &str = "无法使用系统密钥环";
 const LOGIN: &str = "无法恢复上次登录，请重新连接";
 const MOUNT: &str = "已恢复登录，部分目录未挂载";
-const PENDING: &str = "已恢复登录，请先处理未提交的改动";
+const PENDING: &str = "有待恢复改动的目录已暂停";
 const TOOL: &str = "/usr/bin/secret-tool";
 const LIMIT: usize = 32 * 1024;
 
@@ -235,6 +235,8 @@ pub(super) struct Restore {
     retry_at: Option<Instant>,
     failures: usize,
     pub(super) issue: Option<Issue>,
+    // Keep the user's original selection across changes to other mounts.
+    pub(super) deferred: HashSet<String>,
     pub(super) notice: Option<&'static str>,
 }
 impl Restore {
@@ -290,12 +292,16 @@ fn mount_key(link: &links::Link, point: &Path) -> Result<String> {
 impl App {
     fn active_mounts(&self, prefs: &Settings) -> Result<Vec<String>> {
         if prefs.scoped() {
-            prefs
-                .links
-                .iter()
-                .filter(|l| l.mount() && self.mount.at(&l.destination(&self.mountpoint)))
-                .map(|l| mount_key(l, &self.mountpoint))
-                .collect()
+            let mut active = Vec::new();
+            for link in prefs.links.iter().filter(|l| l.mount()) {
+                let key = mount_key(link, &self.mountpoint)?;
+                if self.mount.at(&link.destination(&self.mountpoint))
+                    || self.resume.deferred.contains(&key)
+                {
+                    active.push(key);
+                }
+            }
+            Ok(active)
         } else if self.mount.at(&self.mountpoint) {
             Ok(vec![fingerprint(&(&self.mountpoint, &prefs.links))?])
         } else {
@@ -310,8 +316,7 @@ impl App {
         if !mounts.is_empty() {
             for link in &settings.links {
                 if link.path == "/"
-                    || (settings.scoped()
-                        && (!link.mount() || !self.mount.at(&link.destination(&self.mountpoint))))
+                    || (settings.scoped() && !mounts.contains(&mount_key(link, &self.mountpoint)?))
                 {
                     continue;
                 }
@@ -513,14 +518,11 @@ impl App {
                 .remember(&scope, "/", ready.roots)
                 .map_err(|_| LOGIN)?;
             e.select(ready.source).map_err(|_| LOGIN)?;
-            (e.settings.clone(), e.recoveries.iter().any(|p| p.is_file()))
+            (e.settings.clone(), e.pending_by_link())
         };
         let wanted = &prefs.remember.as_ref().ok_or(LOGIN)?.mounts;
         if wanted.is_empty() {
             return Ok(());
-        }
-        if pending {
-            return Err(PENDING);
         }
         if !prefs.scoped() {
             if !ready.changed.is_empty()
@@ -533,15 +535,21 @@ impl App {
                 .map_err(|_| MOUNT)?;
         } else {
             let mut active = 0;
-            for link in prefs.links.iter().filter(|l| l.mount()) {
-                if wanted.contains(&mount_key(link, &self.mountpoint).map_err(|_| MOUNT)?)
-                    && !ready
+            for (link, count) in prefs.links.iter().zip(pending).filter(|(l, _)| l.mount()) {
+                let key = mount_key(link, &self.mountpoint).map_err(|_| MOUNT)?;
+                if !wanted.contains(&key)
+                    || ready
                         .changed
                         .contains(&folder_key(link).map_err(|_| MOUNT)?)
-                    && self
-                        .mount
-                        .start_at(link, &self.mountpoint, &self.root, &self.shared)
-                        .is_ok()
+                {
+                    continue;
+                }
+                if count > 0 {
+                    self.resume.deferred.insert(key);
+                } else if self
+                    .mount
+                    .start_at(link, &self.mountpoint, &self.root, &self.shared)
+                    .is_ok()
                 {
                     active += 1;
                 }
@@ -549,8 +557,11 @@ impl App {
             if active > 0 {
                 self.lock().map_err(|_| MOUNT)?.source.observe();
             }
-            if active != wanted.len() {
+            if active + self.resume.deferred.len() != wanted.len() {
                 return Err(MOUNT);
+            }
+            if !self.resume.deferred.is_empty() {
+                return Err(PENDING);
             }
         }
         Ok(())

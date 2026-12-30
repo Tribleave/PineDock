@@ -80,7 +80,7 @@ export type Link = {
   automatic?: boolean;
 };
 export type Mapping = Link & { mode: FolderMode };
-export type Location = { index: number; local?: string; mounted: boolean };
+export type Location = { index: number; local?: string; mounted: boolean; pendingEdits?: number };
 export type Space = {
   id: string;
   name: string;
@@ -211,6 +211,7 @@ export function useDrive() {
         .then((latest) => {
           if (state.value !== current || modal.value !== 'mount') return;
           current.pendingEdits = latest.pendingEdits;
+          current.locations = latest.locations;
           current.historyFolder = latest.historyFolder;
           current.recoveryFolder = latest.recoveryFolder;
         })
