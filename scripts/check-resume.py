@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """End-to-end resume checks. Always create a private D-Bus and keyring."""
+import errno
 import json
 import os
 from pathlib import Path
 import runpy
 import subprocess as sp
 import tempfile
+import time
 
 tests = runpy.run_path(str(Path(__file__).with_name("check-connect.py")))
 TOKEN = "test-session-continuation-only"
@@ -23,8 +25,23 @@ class Peer(tests["Peer"]):
         self.device = None
         self.replaced = False
         self.list_error = None
+        self.reject = False
+        self.rejected = 0
+        self.unreachable_folder = None
+        self.drop_listing = False
+
+    def verify_request(self, request, addr):
+        if self.reject:
+            self.rejected += 1
+            return False
+        return True
 
     def serve(self, command, request):
+        if request.get("action") == "list" and (request["view_id"], request["path"]) == self.unreachable_folder:
+            return None
+        if self.drop_listing and request.get("action") == "list":
+            self.drop_listing = False
+            return None
         if self.list_error and request.get("action") == "list":
             return dict(error=dict(code=self.list_error, reason="private details"))
         if command == 0x19 and request.get("session"):
@@ -132,6 +149,8 @@ def check():
             s = settled(call)
             assert not s["online"] and not s["mounted"] and s["loginNotice"]
             assert peer.reused == before
+            assert s["restoreIssue"] == "identity" and s["retryIn"] is None
+            call("retry_restore", error=True)
         peer.identity = old
         for problem in ["moved", "restricted", "revoked"]:
             setattr(peer, problem, True)
@@ -140,6 +159,8 @@ def check():
                     s = settled(call)
                     check_clean(s)
                     assert not s["online"] and not s["mounted"] and s["loginNotice"]
+                    assert s["restoreIssue"] == "login" and s["retryIn"] is None
+                    call("retry_restore", error=True)
             finally:
                 setattr(peer, problem, False)
         print("OK changed server, remapped space, revoked grant and expired session stay offline.")
@@ -160,6 +181,99 @@ def check():
 
 
 
+def reconnect():
+    wait = tests["fx"]["wait_for"]
+    with tests["setup"](True, Peer) as (peer, env, _, home):
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        with tests["service"](env) as call:
+            tests["authenticate"](call, peer)
+            links = [dict(space="9", path="/", mode="lazy", name="Personal"),
+                     dict(space="10", path="/", mode="mount", name="Studio")]
+            call("choose_spaces", ids=["9", "10"], folders=links, readOnly=False, remember=True)
+            call("mount", folder=0)
+        # No GUI or terminal is connected while Wi-Fi comes back.
+        peer.reject = True
+        root = home / "data/pinedock-v2"
+        daemon = sp.Popen([APP, "--daemon"], env=env)
+        def status():
+            return json.loads(sp.check_output([APP, "--status"], env=env, timeout=10))
+        try:
+            wait((root / "service.sock").is_socket)
+            wait(lambda: peer.rejected > 0 and not status()["restoring"], timeout=25)
+            s = status()
+            assert not s["online"] and s["remembered"] and not s["attached"]
+            assert s["restoreIssue"] == "network" and 0 < s["retryIn"] <= 3
+            wait(lambda: peer.rejected >= 2 and not status()["restoring"], timeout=8)
+            assert 2 < status()["retryIn"] <= 6
+            peer.reject = False
+            wait(lambda: (home/"PineDock/Personal").is_mount(), timeout=12)
+            s = status()
+            assert s["online"] and not s["attached"] and s["retryIn"] is None
+            assert [x["mounted"] for x in s["locations"]] == [True, False]
+        finally:
+            peer.reject = False
+            if (root/"service.sock").is_socket():
+                sp.run([APP, "--stop-daemon"], env=env, check=True, timeout=12)
+            daemon.wait(timeout=12)
+        with tests["service"](env) as call:
+            s = settled(call)
+            assert s["online"]
+            # Model a half-open channel after sleep. Only a read may be retried.
+            before = list(peer.views)
+            peer.drop_listing = True
+            assert call("list", path="/", refresh=True)["entries"]
+            assert not peer.drop_listing and call("state")["online"]
+            assert peer.views == before + [9], "a cached response masked a dead connection"
+            call("retry_restore", error=True)
+        # A locked/unavailable Secret Service must not cause a network retry loop.
+        unavailable = dict(env, DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(home/"missing-bus"))
+        before = peer.reused
+        with tests["service"](unavailable) as call:
+            s = settled(call)
+            assert s["restoreIssue"] == "keyring" and s["retryIn"] is None
+            assert not s["mounted"] and not s["online"] and s["remembered"]
+            call("retry_restore")
+            assert settled(call)["restoreIssue"] == "keyring"
+            assert peer.reused == before
+        for stage in ["reject", "list_team_folder", "list"]:
+            peer.reject = stage == "reject"
+            peer.unavailable = {stage}
+            with tests["service"](env) as call:
+                s = settled(call)
+                assert not s["online"] and s["restoreIssue"] == "network" and s["retryIn"]
+                peer.reject = False
+                peer.unavailable.clear()
+                call("retry_restore")
+                assert settled(call)["online"]
+        peer.reject = True
+        with tests["service"](env) as call:
+            assert settled(call)["retryIn"]
+            call("offline")
+            peer.reject = False
+            time.sleep(2.5)
+            s = call("state")
+            assert not s["online"] and not s["retryIn"] and not s["mounted"]
+        assert peer.auths == 1 and not peer.transfers
+        print("OK network backoff, wake-up read, keyring, manual retry, offline override and exact mounts.")
+    # A personal-only account can sign in when team discovery is unsupported.
+    # Restoring the same selection must not make that endpoint a dependency.
+    with tests["setup"](True, Peer) as (peer, env, _, home):
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        with tests["service"](env) as call:
+            tests["authenticate"](call, peer)
+            links = [dict(space="9", path="/", mode="mount", name="Personal")]
+            call("choose_spaces", ids=["9"], folders=links, readOnly=True, remember=True)
+            call("mount")
+        peer.unavailable.add("list_team_folder")
+        peer.commands.clear()
+        with tests["service"](env) as call:
+            s = settled(call)
+            assert s["online"] and s["mounted"] and not s["retryIn"], s["restoreIssue"]
+            assert "list_team_folder" not in peer.commands
+            assert peer.auths == 1 and not peer.transfers
+        print("OK optional discovery cannot prevent personal-only recovery.")
+
+
 def subfolders():
     with tests["setup"](True, Peer) as (peer, env, _, home):
         env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
@@ -170,6 +284,15 @@ def subfolders():
                      dict(space="11", path="/Reports", mode="mount", name="Reports")]
             call("choose_spaces", ids=["9", "11"], folders=links, readOnly=False, remember=True)
             call("mount")
+        # Lose the network after login and root identity checks, while
+        # opening just the second mount. No partial result should get stuck.
+        peer.unreachable_folder = (11, "/Reports")
+        with tests["service"](env) as call:
+            s = settled(call)
+            assert not s["online"] and not s["mounted"] and s["restoreIssue"] == "network"
+            peer.unreachable_folder = None
+            call("retry_restore")
+            assert all(row["mounted"] for row in settled(call)["locations"])
         for replaced, occupied in [(True, False), (False, True), (False, False)]:
             peer.replaced = replaced
             local = home/"PineDock/Reports/keep"
@@ -187,6 +310,130 @@ def subfolders():
                 local.unlink()
         assert not peer.transfers and peer.auths == 1
         print("OK a replaced NAS subfolder or occupied local directory suspends only its own mount.")
+
+
+class RecoveryPeer(Peer):
+    """Commit one new personal file, then drop the acknowledgement."""
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.nodes = {"/project.txt": self.items[9]}
+        self.uploads = 0
+        self.deny_download = False
+        self.race = False
+
+    def serve(self, command, request):
+        action = request.get("action")
+        if action == "list" and request["view_id"] == 9:
+            assert request["path"] == "/"
+            rows = [dict(node.node(path), parent_id="100") for path, node in self.nodes.items()]
+            return dict(total_count=len(rows), node_list=rows)
+        if action == "upload":
+            self.uploads += 1
+            tests["fx"]["Peer"].serve(self, command, request)
+            return None
+        if action == "download" and request["path"] == "id:103":
+            if self.deny_download:
+                return dict(error=dict(code=0x9003, reason="private details"))
+            reply = tests["fx"]["Peer"].serve(self, command, request)
+            if self.race:
+                self.race = False
+                self.nodes["/note.txt"].update(b"replaced!")
+            return reply
+        if action == "pull_event" and request["view_id"] == 9:
+            return tests["fx"]["Peer"].serve(self, command, request)
+        return super().serve(command, request)
+
+
+def recovery():
+    with tests["setup"](True, RecoveryPeer) as (peer, env, _, home):
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        data = home / "data/pinedock-v2"
+        links = [dict(space="9", path="/", mode="lazy", name="Personal"),
+                 dict(space="10", path="/", mode="lazy", name="Studio"),
+                 dict(space="11", path="/", mode="mount", name="Research")]
+        with tests["service"](env) as call:
+            tests["authenticate"](call, peer)
+            call("choose_spaces", ids=["9", "10", "11"], folders=links, readOnly=False, remember=True)
+            call("mount")
+            try:
+                (home/"PineDock/Personal/note.txt").write_bytes(b"only once")
+            except OSError as error:
+                assert error.errno == errno.EIO, error
+            else:
+                raise AssertionError("lost reply was not detected")
+            assert peer.uploads == 1 and peer.nodes["/note.txt"].data == b"only once"
+            assert call("state")["pendingEdits"] == 1
+        info, = (data/"pending").glob("edit-*/info.json")
+        assert info.with_name("data").read_bytes() == b"only once"
+        mounts = lambda state: [row["mounted"] for row in state["locations"]]
+        with tests["service"](env) as call:
+            state = settled(call)
+            assert state["online"] and mounts(state) == [False, True, True], state["locations"]
+            assert [row["pendingEdits"] for row in state["locations"]] == [1, 0, 0]
+            call("mount", folder=0, error=True)
+            call("unmount", folder=2)
+            assert peer.transfers == [("create", 9)]
+        with tests["service"](env) as call:
+            assert mounts(settled(call)) == [False, True, False]
+            call("mount", folder=2)
+        # An unreadable record cannot authorize a comparison or block a read-only mapping.
+        meta = info.read_bytes()
+        info.write_bytes(b"{")
+        with tests["service"](env) as call:
+            assert mounts(settled(call)) == [False, False, True]
+        info.write_bytes(meta)
+        assert peer.auths == 1 and peer.uploads == 1 and peer.transfers == [("create", 9)]
+        print("OK an uncertain write only blocks its own mount. Unknown metadata preserves read-only mounts.")
+        with tests["service"](env) as call:
+            state = settled(call)
+            assert mounts(state) == [False, True, True]
+            draft, = call("recovery_list")
+            assert draft["space"] == "9" and draft["path"] == "/note.txt"
+            assert draft["size"] == 9 and draft["created"] > 0 and draft["phase"] == "unconfirmed"
+            assert draft["comparable"] and "scope" not in draft
+            key = dict(id=draft["id"])
+            call("recovery_compare", id="../pending", error=True)
+            call("recovery_resolve", **key, error=True)
+            local = home/"note.txt"
+            local.write_bytes(b"already here")
+            for bad in [local, home/"PineDock/Studio/note.txt", home/"PineDock/Personal/note.txt",
+                        data/"history/alias", home/"missing"/"note.txt"]:
+                call("recovery_keep", **key, dest=str(bad), error=True)
+            assert local.read_bytes() == b"already here" and call("recovery_list") == [draft]
+            assert peer.transfers == [("create", 9)] and peer.uploads == 1
+
+            def compare():
+                return call("recovery_compare", **key)["result"]
+
+            remote = peer.nodes.pop("/note.txt")
+            assert compare() == "missing"
+            peer.nodes["/note.txt"] = remote
+            remote.update(b"not equal")
+            assert compare() == "different"
+            call("recovery_resolve", **key, error=True)
+            remote.update(b"only once")
+            peer.deny_download = True
+            call("recovery_compare", **key, error=True)
+            peer.deny_download = False
+            peer.race = True
+            call("recovery_compare", **key, error=True)
+            assert remote.data == b"replaced!" and call("recovery_list") == [draft]
+            remote.update(b"only once")
+            assert compare() == "same"
+            # An old comparison cannot settle a changed file.
+            remote.update(b"document updated elsewhere")
+            call("recovery_resolve", **key, error=True)
+            assert info.with_name("data").read_bytes() == b"only once"
+            remote.update(b"only once")
+            assert compare() == "same"
+            observed = list(peer.transfers)
+            call("recovery_resolve", **key)
+            assert call("recovery_list") == [] and not info.exists()
+            assert mounts(call("state")) == [True, True, True]
+            assert peer.transfers == observed and peer.uploads == 1
+            assert [p.read_bytes() for p in data.glob("history/recovered-*/data")] == [b"only once"]
+            call("recovery_resolve", **key, error=True)
+        print("OK verify one receipt without re-upload. Deletion, conflicts, revoked access and races preserve drafts.")
 
 
 def upgrade():
@@ -294,7 +541,7 @@ def main():
         sp.run(["dbus-run-session", "--", "bash", "-eu", "-c", r"""
             printf %s ephemeral-test | gnome-keyring-daemon --unlock --components=secrets \
                 --control-directory="$GNOME_KEYRING_CONTROL" >/dev/null
-            exec python3 -I -B -c 'import runpy,sys;ctx=runpy.run_path(sys.argv[1]);ctx["check"]();ctx["subfolders"]();ctx["upgrade"]()' "$1"
+            exec python3 -I -B -c 'import runpy,sys;ctx=runpy.run_path(sys.argv[1]);ctx["recovery"]();ctx["reconnect"]();ctx["check"]();ctx["subfolders"]();ctx["upgrade"]()' "$1"
         """, "pinedock-test", str(Path(__file__).resolve())], env=env, check=True, timeout=180)
 
 

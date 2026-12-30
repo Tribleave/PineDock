@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import LocalFolder from './LocalFolder.vue';
+import DraftRecovery from './DraftRecovery.vue';
 import FolderManager from './FolderManager.vue';
 import { t } from './i18n';
 import { computed } from 'vue';
@@ -13,6 +14,7 @@ const emit = defineEmits<{
   action: [action: 'mount' | 'unmount'];
   close: [];
   connect: [];
+  refreshed: [state: State];
 }>();
 const locations = computed(() => {
   const state = props.state;
@@ -41,6 +43,7 @@ const locations = computed(() => {
     v-if="state.perFolder"
     :state="state"
     :busy="busy"
+    @refreshed="emit('refreshed', $event)"
     @connect="emit('connect')"
     @save="emit('save', $event)"
     @close="emit('close')"
@@ -50,6 +53,7 @@ const locations = computed(() => {
   <div class="mapping" v-else>
     <h2 id="modal-title"><HardDrive />{{ t('文件夹设置') }}</h2>
     <div class="mounted-folders">
+      <DraftRecovery v-if="state.pendingEdits" :state="state" @refreshed="emit('refreshed', $event)" />
       <div class="mounted-location" v-for="row in locations" :key="row.path">
         <div class="source">
           <bdi>NAS · {{ row.title }}</bdi>

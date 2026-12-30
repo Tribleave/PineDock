@@ -25,6 +25,7 @@ use std::{
 };
 
 mod disk;
+pub(crate) use disk::rename_checked;
 mod events;
 mod jobs;
 mod moves;

@@ -48,6 +48,8 @@ cases = [
     ("ui-start.js", 780, 700),
     ("ui-start.js", 800, 700),
     ("ui-start.js", 810, 700),
+    ("ui-start.js", 500, 600),
+    ("ui-start.js", 480, 660),
     ("ui-connect.js", 212, 480),
     ("ui-connect.js", 225, 921),
     ("ui-connect.js", 375, 720),
@@ -68,6 +70,8 @@ cases = [
     ("ui-background.js", 1040, 700),
     ("ui-autostart.js", 350, 540),
     ("ui-autostart.js", 1120, 720),
+    ("ui-recovery.js", 320, 550),
+    ("ui-recovery.js", 1120, 840),
 ]
 # Each WebKitGTK process owns an ephemeral context. Reusing a single GTK
 # main loop for many independent contexts can stall later web processes.
@@ -81,7 +85,7 @@ for fixture_name, width, height in [cases[int(sys.argv[1])]]:
     passed = False
     fixture = (scripts / fixture_name).read_text()
     reader = fixture_name == "ui-pdf.js"
-    if reader or fixture_name in ("ui-start.js", "ui-actions.js", "ui-background.js", "ui-autostart.js"):
+    if reader or fixture_name in ("ui-start.js", "ui-actions.js", "ui-background.js", "ui-autostart.js", "ui-recovery.js"):
         fixture = (scripts / "ui-connect.js").read_text().split("function fits(")[0] + fixture
     html = f"""<!doctype html>
 <html><head><meta charset="utf-8"><style>{styles.read_text()}</style></head>

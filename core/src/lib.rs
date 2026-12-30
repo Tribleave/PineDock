@@ -11,6 +11,7 @@ mod links;
 mod mount;
 mod notifications;
 mod pairing;
+mod recovery;
 mod resume;
 pub mod service;
 /// Shared 64 px, unpremultiplied RGBA app artwork for notifications and the tray.
@@ -461,6 +462,7 @@ fn location(path: &Path) -> Result<PathBuf> {
 pub struct App {
     setup: connection::Setup,
     resume: resume::Restore,
+    verified_drafts: HashMap<String, recovery::Verified>,
     reader: document::Reader,
     notices: notifications::Center,
     pairing: pairing::Coordinator,
@@ -510,6 +512,7 @@ impl App {
         let engine = Arc::new(Mutex::new(engine));
         let mut app = Self {
             resume: resume::Restore::default(),
+            verified_drafts: HashMap::new(),
             setup: connection::Setup::default(),
             reader: document::Reader::default(),
             notices: notifications::Center::default(),
@@ -533,7 +536,7 @@ impl App {
 
     // Resolve user paths and copy outside the lock used by FUSE callbacks.
     // An alias to the active mount must not deadlock the calling thread.
-    fn export(&self, kw: &Value, e: &Entry) -> Result<Value> {
+    fn write_export(&self, kw: &Value, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
         let dest = field(kw, "dest")?;
         let path = if let Some(tail) = dest.strip_prefix("~/") {
             PathBuf::from(std::env::var_os("HOME").ok_or(tr("找不到用户目录。"))?).join(tail)
@@ -562,17 +565,26 @@ impl App {
             return Err(exists.into());
         }
         let mut tmp = local(NamedTempFile::new_in(&parent))?;
-        let mut file = self.shared.acquire(e, false)?;
-        let copied = local(io::copy(&mut file, &mut tmp))?;
-        if copied != e.node.size as u64 {
-            return Err(tr("文件大小已变化，未导出。").into());
-        }
+        write(tmp.as_file_mut())?;
         local(tmp.as_file().sync_all())?;
         tmp.persist_noclobber(target)
             .map_err(|e| match e.error.kind() {
                 io::ErrorKind::AlreadyExists => exists,
                 _ => tr("无法发布导出副本，请检查目标文件系统和剩余空间。"),
             })?;
+        local(local(File::open(parent))?.sync_all())?;
+        Ok(())
+    }
+
+    fn export(&self, kw: &Value, e: &Entry) -> Result<Value> {
+        self.write_export(kw, |out| {
+            let mut file = self.shared.acquire(e, false)?;
+            let copied = local(io::copy(&mut file, out))?;
+            if copied != e.node.size as u64 {
+                return Err(tr("文件大小已变化，未导出。").into());
+            }
+            Ok(())
+        })?;
         self.lock()?.log(&trf!("已另存副本 {}", e.node.name));
         Ok(json!({}))
     }
@@ -827,13 +839,22 @@ impl App {
     }
 
     pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
-        self.finish_restore();
+        // An explicit offline/login choice wins over a completed background
+        // attempt, including a result queued during the last UI event.
+        if action == "cancel_restore" {
+            self.resume.cancel_pending();
+            return Ok(json!({}));
+        }
         if matches!(
             action,
             "connection_check" | "authorize" | "connect" | "demo" | "offline"
-        ) {
-            self.resume.cancel();
-        } else if self.resume.busy()
+        ) || (action == "remember_session" && kw["enabled"] == false)
+        {
+            self.resume.cancel_pending();
+        } else {
+            self.finish_restore();
+        }
+        if self.resume.busy()
             && !matches!(
                 action,
                 "state"
@@ -841,6 +862,8 @@ impl App {
                     | "language"
                     | "drive_profiles"
                     | "update_status"
+                    | "recovery_list"
+                    | "recovery_export"
                     | "remember_session"
             )
         {
@@ -871,6 +894,12 @@ impl App {
             return Err(tr("请先卸载当前空间，再切换连接。").into());
         }
         match action {
+            "recovery_list" | "recovery_compare" | "recovery_export" | "recovery_keep"
+            | "recovery_resolve" => self.recovery(action, &kw),
+            "retry_restore" => {
+                self.retry_restore()?;
+                Ok(json!({}))
+            }
             "remember_session" => {
                 self.remember_session(kw["enabled"].as_bool().ok_or(tr("操作参数不完整。"))?)?;
                 Ok(json!({}))
@@ -971,6 +1000,7 @@ impl App {
                         }
                     }
                 }
+                self.resume.cancel();
                 self.setup = connection::Setup::default();
                 self.reader.clear();
                 self.pairing.stop();
@@ -1055,14 +1085,17 @@ impl App {
                     value["remembered"] =
                         json!(engine.settings.remember.is_some() && !engine.demo());
                     value["restoring"] = json!(self.resume.busy());
+                    value["restoreIssue"] = json!(self.resume.issue);
+                    value["retryIn"] = json!(self.resume.retry_in());
                     value["loginNotice"] = json!(self.resume.notice.map(i18n::tr));
                     let (watching, received) = engine.source.observation_status();
                     value["folderWatch"] = json!({"watching":watching,"received":received});
                     if !engine.demo() {
+                        let pending = engine.pending_by_link();
                         value["locations"]=Value::Array(engine.settings.links.iter().enumerate().map(|(index,l)|{
                             let local=l.destination(&self.mountpoint);
                             let mounted=if scoped {l.mount()&&self.mount.at(&local)}else{self.mount.at(&self.mountpoint)};
-                            json!({"index":index,"local":if scoped && !l.mount() && !l.sync(){None}else{Some(local)},"mounted":mounted})
+                            json!({"index":index,"local":if scoped && !l.mount() && !l.sync(){None}else{Some(local)},"mounted":mounted,"pendingEdits":pending[index]})
                         }).collect());
                     }
                     let mut status = self.pairing.status();
@@ -1137,6 +1170,7 @@ impl App {
             }
             "unmount" => {
                 self.mount.stop()?;
+                self.resume.deferred.clear();
                 self.lock()?.log(tr("已卸载本机目录"));
                 Ok(json!({}))
             }

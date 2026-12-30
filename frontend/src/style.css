@@ -765,6 +765,20 @@ h2 span {
   padding: 14px 15px;
   margin-bottom: 19px;
 }
+.info.reconnect {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.reconnect button {
+  margin-inline-start: auto;
+  padding: 5px 9px;
+  color: var(--accent);
+  font-weight: 600;
+  border-radius: 7px;
+}
+.reconnect button:hover {
+  background: var(--base);
+}
 .popup,
 .dialog {
   border: 1px solid var(--line);

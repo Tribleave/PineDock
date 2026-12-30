@@ -53,6 +53,34 @@ fn saved_server_without_offline_index_opens_login_once() {
 }
 
 #[test]
+fn temporary_failure_waits_for_network_without_password_form() {
+    let mut b = Browser::default();
+    let start = b.job("", json!({})).execute(|action, _| match action {
+        "list" => Err("no index".into()),
+        "state" => Ok(
+            json!({"hasSaved":true,"needsConnection":true,"online":false,"demo":false,
+            "remembered":true,"restoreIssue":"network","loginNotice":"Waiting"}),
+        ),
+        _ => panic!("unexpected {action}"),
+    });
+    b.complete(start);
+    assert!(b.dialog.is_none() && !b.error && b.message.contains("Waiting"));
+    let retry = key(&mut b, Char('r')).unwrap();
+    assert_eq!(retry.action, "retry_restore");
+    let job = b
+        .automatic_job(std::time::Instant::now() + std::time::Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(job.action, "check_restore");
+    b.complete(job.execute(|action, _| match action {
+        "list" => Ok(json!({"entries":[{"name":"test","path":"/test"}]})),
+        "state" => Ok(json!({"online":true,"demo":false})),
+        _ => panic!("unexpected {action}"),
+    }));
+    assert!(b.dialog.is_none() && b.state["online"] == true);
+    assert_eq!(b.entries.len(), 1);
+}
+
+#[test]
 fn hidden_login_both_secrets_are_masked() {
     let mut b = browser();
     key(&mut b, Char('c'));
@@ -936,4 +964,58 @@ fn browse_first_uses_only_selected_spaces_and_starts_no_mounts() {
         job.kw["folders"],
         json!([{"space":"9","name":"Personal","mode":"browse","path":"/"}])
     );
+}
+
+#[test]
+fn recovery_verifies_the_selected_draft_and_never_relists_the_remote_folder() {
+    let mut b = browser();
+    let state = b.state.clone();
+    let list = key(&mut b, Char('D')).unwrap();
+    b.complete(list.execute(|action, _| match action {
+        "state" => Ok(state.clone()),
+        "recovery_list" => Ok(json!([
+            {"id":"a", "space":"first", "path":"/a.txt", "comparable":false},
+            {"id":"b", "space":"first", "path":"/other.txt", "comparable":true}
+        ])),
+        _ => panic!("unexpected {action}"),
+    }));
+    assert!(screen(&mut b, 105, 34).contains("/a.txt"));
+    assert!(key(&mut b, Char('v')).is_none());
+    key(&mut b, Down);
+    for k in ['b', 'x'] {
+        key(&mut b, Char(k));
+        assert!(screen(&mut b, 105, 34).contains("~/other.txt"));
+        key(&mut b, Esc);
+        assert!(screen(&mut b, 105, 34).contains("/other.txt"));
+    }
+    for result in ["different", "same", "stale", "same"] {
+        let job = key(&mut b, Char('v')).unwrap();
+        b.complete(job.execute(|action, kw| match action {
+            "state" => Ok(state.clone()),
+            "recovery_compare" => {
+                assert_eq!(kw, json!({"id":"b"}));
+                if result == "stale" {
+                    Err("lost connection".into())
+                } else {
+                    Ok(json!({"result":result}))
+                }
+            }
+            _ => panic!("unexpected {action}"),
+        }));
+        if result != "same" {
+            assert!(key(&mut b, Char('a')).is_none());
+        }
+    }
+    let job = key(&mut b, Char('a')).unwrap();
+    b.complete(job.execute(|action, kw| match action {
+        "state" => Ok(state.clone()),
+        "recovery_resolve" => {
+            assert_eq!(kw, json!({"id":"b"}));
+            Ok(json!({"resumed":true}))
+        }
+        "recovery_list" => Ok(json!([])),
+        _ => panic!("unexpected {action}"),
+    }));
+    assert!(b.dialog.is_none());
+    assert!(b.recovery.is_empty());
 }

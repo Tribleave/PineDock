@@ -91,7 +91,10 @@ static int open_file(const char *path, struct fuse_file_info *fi) {
 }
 static int create_file(const char *path, mode_t mode, struct fuse_file_info *fi) {
     (void)mode;
-    return begin_file(path, fi, 1);
+    // Keep zero for open and a positive value for creation (old bridges
+    // used 1). The caller is a hint for editor scratch names, not a grant.
+    pid_t pid = fuse_get_context()->pid;
+    return begin_file(path, fi, pid > 1 ? pid : 1);
 }
 static int write_file(const char *path, const char *buf, size_t size, off_t off,
                       struct fuse_file_info *fi) {

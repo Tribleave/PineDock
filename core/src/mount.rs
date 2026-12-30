@@ -490,7 +490,7 @@ unsafe extern "C" fn begin(
     guard(|| {
         let reg = unsafe { &*ctx.cast::<Registration>() };
         let path = unsafe { path_of(raw) }?;
-        reg.change(|editor| editor.begin(path, id, flags, create != 0))
+        reg.change(|editor| editor.begin(path, id, flags, create))
     })
 }
 unsafe extern "C" fn write(ctx: Context, id: u64, buf: Context, len: usize, offset: i64) -> c_int {

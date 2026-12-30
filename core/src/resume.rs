@@ -3,6 +3,7 @@
 //! opaque keyring locator and the exact set of active mount identities.
 //! Credentials never enter the app protocol or the preferences file.
 use super::*;
+use source::OpenError;
 use sproto::client::{Credentials, KnownServer};
 use std::{
     io::{Read, Write},
@@ -15,7 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 const KEYRING: &str = "无法使用系统密钥环";
 const LOGIN: &str = "无法恢复上次登录，请重新连接";
 const MOUNT: &str = "已恢复登录，部分目录未挂载";
-const PENDING: &str = "已恢复登录，请先处理未提交的改动";
+const PENDING: &str = "有待恢复改动的目录已暂停";
 const TOOL: &str = "/usr/bin/secret-tool";
 const LIMIT: usize = 32 * 1024;
 
@@ -134,7 +135,12 @@ impl Ticket {
         })
     }
 
-    fn reopen(mut self, prefs: &Settings) -> Result<Ready> {
+    fn reopen(
+        mut self,
+        prefs: &Settings,
+        point: &Path,
+        pending: &[usize],
+    ) -> std::result::Result<Ready, OpenError> {
         let profile = prefs.last.as_ref().ok_or(tr(LOGIN))?;
         if self.account != fingerprint(&prefs.last)?
             || self.device.is_empty()
@@ -157,6 +163,7 @@ impl Ticket {
             Some(std::mem::take(&mut self.device)),
             known.as_ref(),
             &mut None,
+            Some(&prefs.spaces),
         )?
         .ok_or(tr(LOGIN))?;
         if prefs.spaces.iter().any(|s| {
@@ -173,27 +180,58 @@ impl Ticket {
         if prefs.scoped() {
             links::validate_modes(&prefs.links, &prefs.spaces, |id| drive.granted(id))?;
         }
-        let roots = drive.listing(&prefs.space, "/")?;
-        let source = Source::Drive(Arc::new(drive));
+        let roots = drive.opening_listing(&prefs.space, "/", false)?;
+        let drive = Arc::new(drive);
+        let source = Source::Drive(drive.clone());
         let saved = prefs.remember.as_ref().ok_or(tr(LOGIN))?;
         let mut changed = HashSet::new();
-        for link in &prefs.links {
-            if link.path == "/" || (prefs.scoped() && !link.mount()) {
+        let mut indexes = std::collections::BTreeMap::new();
+        for (link, count) in prefs.links.iter().zip(pending) {
+            if saved.mounts.is_empty()
+                || (prefs.scoped()
+                    && (!link.mount() || !saved.mounts.contains(&mount_key(link, point)?)))
+            {
                 continue;
             }
             let key = folder_key(link)?;
-            if let Some(original) = saved.folders.get(&key) {
-                if identify(&source, link).as_ref().ok() != Some(original) {
+            if link.path != "/" {
+                let Some(original) = saved.folders.get(&key) else {
+                    changed.insert(key);
+                    continue;
+                };
+                match identify(&source, link) {
+                    Ok(id) if &id == original => {}
+                    Err(e @ (OpenError::Network(_) | OpenError::Identity(_))) => return Err(e),
+                    _ => {
+                        changed.insert(key);
+                        continue;
+                    }
+                }
+            }
+            // Obtain the very same directory index Subtree::create needs
+            // while the operation still has typed errors and can back off.
+            // Do not enumerate children, unmounted links or deferred drafts.
+            if !prefs.scoped() || *count > 0 || (link.space == prefs.space && link.path == "/") {
+                continue;
+            }
+            let dir = (link.space.clone(), link.path.clone());
+            if indexes.contains_key(&dir) {
+                continue;
+            }
+            match drive.opening_listing(&link.space, &link.path, false) {
+                Ok(rows) => {
+                    indexes.insert(dir, rows);
+                }
+                Err(e @ (OpenError::Network(_) | OpenError::Identity(_))) => return Err(e),
+                Err(_) => {
                     changed.insert(key);
                 }
-            } else {
-                // A non-root mapping without an identity cannot be restored.
-                changed.insert(key);
             }
         }
         Ok(Ready {
             source,
             roots,
+            indexes,
             changed,
         })
     }
@@ -202,12 +240,37 @@ impl Ticket {
 struct Ready {
     source: Source,
     roots: Vec<source::Node>,
+    indexes: std::collections::BTreeMap<(String, String), Vec<source::Node>>,
     changed: HashSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Issue {
+    Network,
+    Login,
+    Identity,
+    Keyring,
+}
+impl Issue {
+    fn notice(self) -> &'static str {
+        match self {
+            Self::Network => "等待网络连接",
+            Self::Login => LOGIN,
+            Self::Identity => "服务器身份或证书与记录不符。请核对地址和证书。",
+            Self::Keyring => KEYRING,
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Restore {
-    worker: Option<(Receiver<std::result::Result<Ready, &'static str>>, Instant)>,
+    worker: Option<(Receiver<std::result::Result<Ready, Issue>>, Instant)>,
+    retry_at: Option<Instant>,
+    failures: usize,
+    pub(super) issue: Option<Issue>,
+    // Keep the user's original selection across changes to other mounts.
+    pub(super) deferred: HashSet<String>,
     pub(super) notice: Option<&'static str>,
 }
 impl Restore {
@@ -215,8 +278,28 @@ impl Restore {
         self.worker.is_some()
     }
     pub(super) fn cancel(&mut self) {
-        self.worker = None;
-        self.notice = None;
+        *self = Self::default();
+    }
+    pub(super) fn cancel_pending(&mut self) {
+        // A manual connection attempt can be rejected while a mount is
+        // running. Keep any pending per-folder decisions in that session.
+        if self.busy() || self.issue.is_some() {
+            self.cancel();
+        }
+    }
+    pub(super) fn retry_in(&self) -> Option<u64> {
+        self.retry_at
+            .map(|t| t.saturating_duration_since(Instant::now()).as_secs() + 1)
+    }
+    fn failed(&mut self, issue: Issue) {
+        self.notice = Some(issue.notice());
+        self.issue = Some(issue);
+        self.retry_at = None;
+        if issue == Issue::Network {
+            let seconds = [2, 5, 10, 20, 40].get(self.failures).copied().unwrap_or(60);
+            self.failures = self.failures.saturating_add(1);
+            self.retry_at = Some(Instant::now() + Duration::from_secs(seconds));
+        }
     }
 }
 
@@ -224,9 +307,14 @@ fn folder_key(link: &links::Link) -> Result<String> {
     fingerprint(&(&link.space, &link.path))
 }
 
-fn identify(source: &Source, link: &links::Link) -> Result<String> {
+fn identify(source: &Source, link: &links::Link) -> std::result::Result<String, OpenError> {
     let (parent, name) = link.path.rsplit_once('/').ok_or(tr(MOUNT))?;
-    let rows = source.listing(&link.space, if parent.is_empty() { "/" } else { parent })?;
+    let parent = if parent.is_empty() { "/" } else { parent };
+    check_path(parent)?;
+    let Source::Drive(drive) = source else {
+        return Err(tr(MOUNT).into());
+    };
+    let rows = drive.opening_listing(&link.space, parent, false)?;
     let mut matches = rows.iter().filter(|row| row.name == name);
     let row = matches
         .next()
@@ -235,7 +323,7 @@ fn identify(source: &Source, link: &links::Link) -> Result<String> {
     if matches.next().is_some() {
         return Err(tr(MOUNT).into());
     }
-    fingerprint(&row.id)
+    Ok(fingerprint(&row.id)?)
 }
 
 fn mount_key(link: &links::Link, point: &Path) -> Result<String> {
@@ -245,12 +333,16 @@ fn mount_key(link: &links::Link, point: &Path) -> Result<String> {
 impl App {
     fn active_mounts(&self, prefs: &Settings) -> Result<Vec<String>> {
         if prefs.scoped() {
-            prefs
-                .links
-                .iter()
-                .filter(|l| l.mount() && self.mount.at(&l.destination(&self.mountpoint)))
-                .map(|l| mount_key(l, &self.mountpoint))
-                .collect()
+            let mut active = Vec::new();
+            for link in prefs.links.iter().filter(|l| l.mount()) {
+                let key = mount_key(link, &self.mountpoint)?;
+                if self.mount.at(&link.destination(&self.mountpoint))
+                    || self.resume.deferred.contains(&key)
+                {
+                    active.push(key);
+                }
+            }
+            Ok(active)
         } else if self.mount.at(&self.mountpoint) {
             Ok(vec![fingerprint(&(&self.mountpoint, &prefs.links))?])
         } else {
@@ -265,8 +357,7 @@ impl App {
         if !mounts.is_empty() {
             for link in &settings.links {
                 if link.path == "/"
-                    || (settings.scoped()
-                        && (!link.mount() || !self.mount.at(&link.destination(&self.mountpoint))))
+                    || (settings.scoped() && !mounts.contains(&mount_key(link, &self.mountpoint)?))
                 {
                     continue;
                 }
@@ -276,7 +367,7 @@ impl App {
                 let old = settings.remember.as_ref().and_then(|b| b.folders.get(&id));
                 let verified = match old {
                     Some(value) => value.clone(),
-                    None => identify(&source, link)?,
+                    None => identify(&source, link).map_err(OpenError::message)?,
                 };
                 folders.insert(id, verified);
             }
@@ -385,42 +476,129 @@ impl App {
     }
 
     pub(super) fn begin_restore(&mut self) -> Result<()> {
-        let prefs = self.lock()?.settings.clone();
+        let (prefs, pending) = {
+            let e = self.lock()?;
+            (e.settings.clone(), e.pending_by_link())
+        };
+        let point = self.mountpoint.clone();
         let Some(saved) = prefs.remember.clone() else {
             return Ok(());
         };
+        self.resume.retry_at = None;
         let (tx, rx) = mpsc::channel();
         self.resume.worker = Some((rx, Instant::now()));
         thread::spawn(move || {
             let attempt = || {
-                let bytes = keyring("lookup", &saved.key, None).map_err(|_| KEYRING)?;
-                let secret: Ticket = serde_json::from_slice(&bytes).map_err(|_| LOGIN)?;
-                secret.reopen(&prefs).map_err(|_| LOGIN)
+                let bytes = keyring("lookup", &saved.key, None).map_err(|_| Issue::Keyring)?;
+                let secret: Ticket = serde_json::from_slice(&bytes).map_err(|_| Issue::Login)?;
+                secret
+                    .reopen(&prefs, &point, &pending)
+                    .map_err(|error| match error {
+                        OpenError::Network(_) => Issue::Network,
+                        OpenError::Identity(_) => Issue::Identity,
+                        OpenError::Other(_) => Issue::Login,
+                    })
             };
             let _ = tx.send(attempt());
         });
         Ok(())
     }
 
+    pub(super) fn retry_restore(&mut self) -> Result<()> {
+        let eligible = {
+            let e = self.lock()?;
+            matches!(e.source, Source::Offline) && e.settings.remember.is_some()
+        };
+        if !matches!(self.resume.issue, Some(Issue::Network | Issue::Keyring))
+            || self.resume.busy()
+            || self.mount.running()
+            || !eligible
+        {
+            return Err(tr(LOGIN).into());
+        }
+        self.begin_restore()
+    }
+
     pub(super) fn finish_restore(&mut self) {
         let Some((rx, started)) = &self.resume.worker else {
+            if self
+                .resume
+                .retry_at
+                .is_some_and(|when| Instant::now() >= when)
+                && self.retry_restore().is_err()
+            {
+                self.resume.cancel();
+            }
             return;
         };
         let result = match rx.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) if started.elapsed() < Duration::from_secs(45) => return,
-            Err(_) => Err(LOGIN),
+            Err(TryRecvError::Empty) => Err(Issue::Network),
+            Err(TryRecvError::Disconnected) => Err(Issue::Login),
         };
-        self.resume.cancel();
-        self.resume.notice = match result {
-            Err(message) => Some(message),
-            Ok(ready) => self.reactivate(ready).err(),
-        };
-        if let Some(message) = self.resume.notice
+        self.resume.worker = None;
+        let previous = self.resume.notice;
+        match result {
+            Err(issue) => self.resume.failed(issue),
+            Ok(ready) => {
+                self.resume.cancel();
+                self.resume.notice = self.reactivate(ready).err();
+            }
+        }
+        if self.resume.notice != previous
+            && let Some(message) = self.resume.notice
             && let Ok(mut e) = self.lock()
         {
             e.log(tr(message));
         }
+    }
+
+    pub(super) fn resume_deferred(&mut self) -> Result<()> {
+        if self.resume.deferred.is_empty() {
+            return Ok(());
+        }
+        let (prefs, source, counts) = {
+            let e = self.lock()?;
+            (e.settings.clone(), e.source.clone(), e.pending_by_link())
+        };
+        let Some(saved) = prefs.remember.as_ref() else {
+            return Ok(());
+        };
+        let mut failed = false;
+        for (link, count) in prefs.links.iter().zip(counts) {
+            if count != 0 || !link.lazy() {
+                continue;
+            }
+            let key = mount_key(link, &self.mountpoint)?;
+            if !self.resume.deferred.contains(&key) || !saved.mounts.contains(&key) {
+                continue;
+            }
+            let verified = link.path == "/"
+                || saved
+                    .folders
+                    .get(&folder_key(link)?)
+                    .is_some_and(|id| identify(&source, link).as_ref().ok() == Some(id));
+            if verified
+                && self
+                    .mount
+                    .start_at(link, &self.mountpoint, &self.root, &self.shared)
+                    .is_ok()
+            {
+                self.resume.deferred.remove(&key);
+                source.observe();
+            } else {
+                failed = true;
+            }
+        }
+        if failed {
+            self.resume.notice = Some(MOUNT);
+            return Err(tr(MOUNT).into());
+        }
+        if self.resume.deferred.is_empty() && self.resume.notice == Some(PENDING) {
+            self.resume.notice = None;
+        }
+        Ok(())
     }
 
     fn reactivate(&mut self, ready: Ready) -> std::result::Result<(), &'static str> {
@@ -433,15 +611,21 @@ impl App {
             e.cache
                 .remember(&scope, "/", ready.roots)
                 .map_err(|_| LOGIN)?;
+            let mut fresh = Vec::new();
+            for ((space, path), rows) in ready.indexes {
+                let scope = e.settings.scope_for(&space);
+                e.cache.remember(&scope, &path, rows).map_err(|_| MOUNT)?;
+                fresh.push(format!("{scope}{path}"));
+            }
             e.select(ready.source).map_err(|_| LOGIN)?;
-            (e.settings.clone(), e.recoveries.iter().any(|p| p.is_file()))
+            for key in fresh {
+                e.fresh.insert(key, (Instant::now(), 0));
+            }
+            (e.settings.clone(), e.pending_by_link())
         };
         let wanted = &prefs.remember.as_ref().ok_or(LOGIN)?.mounts;
         if wanted.is_empty() {
             return Ok(());
-        }
-        if pending {
-            return Err(PENDING);
         }
         if !prefs.scoped() {
             if !ready.changed.is_empty()
@@ -454,15 +638,21 @@ impl App {
                 .map_err(|_| MOUNT)?;
         } else {
             let mut active = 0;
-            for link in prefs.links.iter().filter(|l| l.mount()) {
-                if wanted.contains(&mount_key(link, &self.mountpoint).map_err(|_| MOUNT)?)
-                    && !ready
+            for (link, count) in prefs.links.iter().zip(pending).filter(|(l, _)| l.mount()) {
+                let key = mount_key(link, &self.mountpoint).map_err(|_| MOUNT)?;
+                if !wanted.contains(&key)
+                    || ready
                         .changed
                         .contains(&folder_key(link).map_err(|_| MOUNT)?)
-                    && self
-                        .mount
-                        .start_at(link, &self.mountpoint, &self.root, &self.shared)
-                        .is_ok()
+                {
+                    continue;
+                }
+                if count > 0 {
+                    self.resume.deferred.insert(key);
+                } else if self
+                    .mount
+                    .start_at(link, &self.mountpoint, &self.root, &self.shared)
+                    .is_ok()
                 {
                     active += 1;
                 }
@@ -470,10 +660,50 @@ impl App {
             if active > 0 {
                 self.lock().map_err(|_| MOUNT)?.source.observe();
             }
-            if active != wanted.len() {
+            if active + self.resume.deferred.len() != wanted.len() {
                 return Err(MOUNT);
+            }
+            if !self.resume.deferred.is_empty() {
+                return Err(PENDING);
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_is_bounded_and_never_retries_identity_or_authentication() {
+        let mut restore = Restore::default();
+        for seconds in [2, 5, 10, 20, 40, 60, 60] {
+            let start = Instant::now();
+            restore.failed(Issue::Network);
+            let deadline = restore.retry_at.unwrap();
+            let delay = Duration::from_secs(seconds);
+            assert!(deadline >= start + delay);
+            assert!(deadline <= Instant::now() + delay);
+        }
+        for issue in [Issue::Identity, Issue::Keyring, Issue::Login] {
+            restore.failed(Issue::Network);
+            restore.failed(issue);
+            assert!(restore.retry_in().is_none());
+        }
+        restore.failed(Issue::Network);
+        restore.cancel_pending();
+        assert!(restore.issue.is_none() && restore.retry_in().is_none());
+        assert_eq!(restore.failures, 0);
+    }
+
+    #[test]
+    fn rejected_manual_connection_keeps_the_live_sessions_deferred_mounts() {
+        let mut restore = Restore::default();
+        restore.deferred.insert("mount A".into());
+        restore.notice = Some(PENDING);
+        restore.cancel_pending();
+        assert!(restore.deferred.contains("mount A"));
+        assert_eq!(restore.notice, Some(PENDING));
     }
 }

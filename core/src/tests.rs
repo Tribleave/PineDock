@@ -34,6 +34,43 @@ const PLAN: &str = "山径徒步计划.md";
 const SCRIPT: &str = "照片索引.py";
 
 #[test]
+fn a_draft_blocks_only_its_own_writable_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = app_at(&tmp);
+    let dir = app.root.join("pending/edit-one");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("data"), "unsent").unwrap();
+    let mut e = app.lock().unwrap();
+    e.recoveries.insert(dir.join("data"));
+    e.settings.spaces = serde_json::from_value(json!([
+        {"id":"1","name":"Personal"},{"id":"2","name":"Team"}
+    ]))
+    .unwrap();
+    e.settings.links = links::parse(&json!([
+        {"space":"1","name":"lab","path":"/lab","mode":"lazy"},
+        {"space":"1","name":"labs","path":"/labs","mode":"lazy"},
+        {"space":"1","name":"personal","path":"/","mode":"mount"},
+        {"space":"2","name":"team","path":"/lab","mode":"lazy"}
+    ]))
+    .unwrap();
+    let file = dir.join("info.json");
+    let meta = json!({"created":1, "path":"/lab/file.txt", "scope":e.settings.scope_for("1")});
+    fs::write(&file, meta.to_string()).unwrap();
+    assert_eq!(e.pending_by_link(), [1, 0, 0, 0]);
+    fs::rename(&file, dir.join("old")).unwrap();
+    symlink("old", &file).unwrap();
+    assert_eq!(e.pending_by_link(), [1, 1, 0, 1]);
+    fs::remove_file(&file).unwrap();
+    fs::write(
+        &file,
+        json!({"created":1,"path":"/lab/../labs/test","scope":e.settings.scope_for("1")})
+            .to_string(),
+    )
+    .unwrap();
+    assert_eq!(e.pending_by_link(), [1, 1, 0, 1]);
+}
+
+#[test]
 fn demo_and_previews_use_the_public_contract() {
     fn assert_send<T: Send>() {}
     assert_send::<App>();
@@ -615,4 +652,84 @@ fn general_settings_are_validated_together_and_channels_never_trim_cache() {
     let after = app.call("state", json!({})).unwrap();
     assert_eq!(after["channels"], 5);
     assert_eq!(after["stats"]["limit"], 2048);
+}
+
+#[test]
+fn recovery_export_is_local_exclusive_and_requires_the_same_closed_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data/pending/edit-abandoned");
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("data");
+    fs::write(&input, b"abandoned").unwrap();
+    let mut app = app_at(&tmp);
+    let out = tmp.path().join("new.txt");
+    let mut args = json!({"id":app.call("recovery_list",json!({})).unwrap()[0]["id"],"dest":out});
+    assert!(args["id"].is_string());
+    assert!(app.call("recovery_compare", args.clone()).is_err());
+    assert!(app.call("recovery_resolve", args.clone()).is_err());
+    let live = File::open(&input).unwrap();
+    fs2::FileExt::try_lock_exclusive(&live).unwrap();
+    assert!(app.call("recovery_keep", args.clone()).is_err());
+    drop(live);
+    fs::write(&input, b"recovered changes").unwrap();
+    assert!(app.call("recovery_export", args.clone()).is_err());
+    assert!(!out.exists());
+    args["id"] = app.call("recovery_list", json!({})).unwrap()[0]["id"].clone();
+    let external = tmp.path().join("external");
+    fs::write(&external, b"untouched").unwrap();
+    symlink(&external, &out).unwrap();
+    assert!(app.call("recovery_keep", args.clone()).is_err());
+    assert_eq!(fs::read(&external).unwrap(), b"untouched");
+    fs::remove_file(&out).unwrap();
+    app.call("recovery_export", args.clone()).unwrap();
+    assert_eq!(fs::read(&out).unwrap(), b"recovered changes");
+    assert!(app.call("recovery_keep", args.clone()).is_err());
+    assert_eq!(app.call("state", json!({})).unwrap()["pendingEdits"], 1);
+    let other = tmp.path().join("copy.txt");
+    args["dest"] = json!(other);
+    // Inject ENOSPC after a partial write using the same temporary file
+    // publisher. Neither the final name nor a stray temporary file may exist.
+    let before = fs::read_dir(tmp.path()).unwrap().count();
+    let result = app.write_export(&args, |output| {
+        use std::io::Write;
+        local(output.write_all(b"partial"))?;
+        local(Err(io::Error::from_raw_os_error(libc::ENOSPC)))
+    });
+    assert!(result.is_err() && !other.exists());
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), before);
+    assert_eq!(fs::read(&input).unwrap(), b"recovered changes");
+    app.call("recovery_keep", args.clone()).unwrap();
+    assert_eq!(fs::read(&other).unwrap(), b"recovered changes");
+    assert!(!input.exists() && app.call("recovery_list", json!({})).unwrap() == json!([]));
+    let saved = app
+        .root
+        .join("history")
+        .join(format!("recovered-{}", args["id"].as_str().unwrap()));
+    assert_eq!(fs::read(saved.join("data")).unwrap(), b"recovered changes");
+}
+
+#[test]
+fn recovery_does_not_follow_an_exchanged_input_or_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("data/pending/edit-test");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("data");
+    fs::write(&file, b"local").unwrap();
+    let mut app = app_at(&tmp);
+    let id = app.call("recovery_list", json!({})).unwrap()[0]["id"].clone();
+    let other = tmp.path().join("sensitive");
+    fs::write(&other, b"no").unwrap();
+    fs::remove_file(&file).unwrap();
+    symlink(&other, &file).unwrap();
+    let args = json!({"id":id,"dest":tmp.path().join("copy")});
+    assert!(app.call("recovery_export", args.clone()).is_err());
+    assert_eq!(app.call("recovery_list", json!({})).unwrap(), json!([]));
+    fs::remove_file(&file).unwrap();
+    fs::rename(&other, &file).unwrap();
+    let moved = tmp.path().join("moved");
+    fs::rename(&dir, &moved).unwrap();
+    symlink(&moved, &dir).unwrap();
+    assert!(app.call("recovery_keep", args).is_err());
+    assert!(!tmp.path().join("copy").exists());
+    assert_eq!(fs::read(moved.join("data")).unwrap(), b"no");
 }

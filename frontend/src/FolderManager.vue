@@ -5,6 +5,7 @@ import { t } from './i18n';
 import { spaceTitle, type Link, type State, type Mapping } from './drive';
 import { initialMappings, issue, modeTitle, isMount } from './folders';
 import LocalFolder from './LocalFolder.vue';
+import DraftRecovery from './DraftRecovery.vue';
 import FolderEditor from './FolderEditor.vue';
 const props = defineProps<{ state: State; busy: boolean }>();
 const emit = defineEmits<{
@@ -13,6 +14,7 @@ const emit = defineEmits<{
   sync: [folder: number];
   close: [];
   connect: [];
+  refreshed: [state: State];
 }>();
 const rows = ref<Mapping[]>([]),
   editing = ref(false),
@@ -65,6 +67,7 @@ watch(
     </template>
     <template v-else>
       <div class="mounted-folders">
+        <DraftRecovery v-if="state.pendingEdits" :state="state" @refreshed="emit('refreshed', $event)" />
         <div class="mounted-location" v-for="(link, index) in state.links" :key="index">
           <div class="map-head">
             <bdi>{{ spaceTitle(byId(link.space)) }}{{ link.path === '/' ? '' : ' · ' + link.path }}</bdi>
@@ -80,7 +83,9 @@ watch(
               :disabled="
                 busy ||
                 (!location(index)?.mounted &&
-                  (!!state.mountReason || (link.mode === 'lazy' && !state.online)))
+                  (!!state.mountReason ||
+                    !!location(index)?.pendingEdits ||
+                    (link.mode === 'lazy' && !state.online)))
               "
               @click="emit('toggle', location(index)?.mounted ? 'unmount' : 'mount', index)"
             >
@@ -95,6 +100,9 @@ watch(
               {{ job(index)?.active ? t('核对变更') : t('开始同步') }}
             </button>
           </div>
+          <span class="draft-count" v-if="location(index)?.pendingEdits">
+            {{ t('待恢复的改动 · {0}', location(index)?.pendingEdits || 0) }}
+          </span>
           <template v-if="location(index)?.local">
             <LocalFolder
               v-if="location(index)?.mounted || link.mode === 'sync'"
@@ -103,10 +111,6 @@ watch(
             />
             <bdi class="path" v-else>{{ location(index)?.local }}</bdi>
           </template>
-        </div>
-        <div class="mounted-location" v-if="state.recoveryFolder">
-          <strong>{{ t('待恢复的改动 · {0}', state.pendingEdits || 0) }}</strong>
-          <LocalFolder :path="state.recoveryFolder" area="pending" />
         </div>
         <div class="mounted-location" v-if="state.historyFolder">
           <strong>{{ t('覆盖前的版本') }}</strong>
@@ -141,7 +145,7 @@ watch(
         <button
           class="btn"
           v-else-if="!state.mounted && state.links.filter(isMount).length > 1"
-          :disabled="busy || !!state.mountReason"
+          :disabled="busy || !!state.mountReason || state.locations?.some((l) => !!l.pendingEdits)"
           @click="emit('toggle', 'mount')"
         >
           {{ t('全部挂载') }}
@@ -180,6 +184,10 @@ watch(
 .map-head {
   flex-wrap: wrap;
   gap: 5px 12px;
+}
+.draft-count {
+  color: var(--accent);
+  font-size: 12px;
 }
 .map-head bdi {
   font-weight: 600;

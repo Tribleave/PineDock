@@ -81,7 +81,7 @@ impl Editor {
         if protected(&remote) {
             return Err(EPERM);
         }
-        if !directory && scratch(split(path)?.1) {
+        if !directory && (scratch(split(path)?.1) || self.staged(path)?) {
             return self.discard_scratch(path);
         }
         if self.busy(path)? {
@@ -180,8 +180,6 @@ impl Editor {
         }
         let present = target.as_ref().map(|n| (n.id.clone(), n.version.clone()));
         if target.as_ref().is_some_and(|n| n.dir) || siblings.get(name) != present.as_ref() {
-            draft.failed = Some(ESTALE);
-            self.report(&draft);
             return Err(ESTALE);
         }
         if let Some(errno) = draft.failed {
@@ -219,7 +217,53 @@ impl Editor {
         if self.trash.relative(from).is_some() || self.trash.relative(to).is_some() {
             return self.trash_move(from, to, flags);
         }
-        self.move_checked(from, to, flags, None, false)
+        let staged = self.staged(from)?;
+        let result = self.move_checked(from, to, flags, None, false);
+        if staged
+            && flags == 0
+            && let Err(errno) = result
+        {
+            // A save can fail before publish_scratch (e.g. a parent lookup
+            // went offline). Do not let the application's cleanup unlink
+            // throw away the user's edits. Never retry an ambiguous upload.
+            self.keep_failed_save(from, to, errno)?;
+            // Linux may automatically repeat rename on ESTALE. The source
+            // is now a recovery record, so a replay would report ENOENT
+            // instead of the original save failure.
+            if errno == ESTALE {
+                return Err(EIO);
+            }
+        }
+        result
+    }
+
+    fn keep_failed_save(&self, from: &str, to: &str, errno: i32) -> Fs<()> {
+        let mut files = lock(&self.files)?;
+        let Some(writer) = files.get(from) else {
+            return Ok(());
+        };
+        let slot = writer.draft.clone();
+        let mut draft = lock(&slot)?;
+        if draft.failed.is_some() || draft.siblings.is_none() {
+            return Ok(());
+        }
+        if let Ok(remote) = self.remote(to)
+            && let Ok((dir, name)) = split(&remote)
+            && split(&draft.remote)?.0 == dir
+            && let Some(stage) = &draft.stage
+        {
+            let before = draft.siblings.as_ref().and_then(|rows| rows.get(name));
+            let _ = stage.update(|m| {
+                m["path"] = json!(remote);
+                m["base"] = json!(before.map(|(id, version)| json!({"id":id,"version":version})));
+            });
+        }
+        draft.failed = Some(errno);
+        self.report(&draft);
+        if writer.id.is_none() {
+            files.remove(from);
+        }
+        Ok(())
     }
 
     pub(super) fn move_checked(
@@ -248,12 +292,14 @@ impl Editor {
         {
             return Err(EPERM);
         }
+        self.check_unresolved(&old)?;
+        self.check_unresolved(&new)?;
         let dp = self.parent(&source, dst)?;
         let target = Self::unique(&self.members(&source, dst)?, new_name)?;
         if target.is_some() && flags != 0 {
             return Err(EEXIST);
         }
-        if scratch(old_name) {
+        if scratch(old_name) || self.staged(from)? {
             return self.publish_scratch(from, to, new, target, dp);
         }
         if target.is_some() {

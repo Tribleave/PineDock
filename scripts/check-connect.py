@@ -556,6 +556,19 @@ def push_updates():
             fx["wait_for"](lambda: not call("folder_changes")["watching"], timeout=5)
             # The ordinary refresh path remains usable with the listener down.
             assert call("list",path="/",refresh=True)["entries"]
+            # Model a suspended subscription and an edit made while disconnected.
+            # The new subscription must invalidate cached metadata even if no
+            # notification for the missed change will be delivered.
+            history = list(peer.views)
+            with peer.notifications:
+                peer.items[9].update(b"edited during suspend")
+                peer.listening = True
+            fx["wait_for"](lambda: len(peer.observed) >= 3, timeout=24)
+            resumed = call("folder_changes")
+            assert resumed["watching"] and resumed["revision"] > status["revision"]
+            assert history == peer.views
+            assert call("list",path="/")["entries"][0]["size"] == len(b"edited during suspend")
+            assert peer.views == history + [9]
             assert not peer.transfers and "pull_event" not in peer.commands
             assert not call("sync_status")["tasks"]
         finally:

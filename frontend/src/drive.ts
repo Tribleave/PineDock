@@ -80,7 +80,7 @@ export type Link = {
   automatic?: boolean;
 };
 export type Mapping = Link & { mode: FolderMode };
-export type Location = { index: number; local?: string; mounted: boolean };
+export type Location = { index: number; local?: string; mounted: boolean; pendingEdits?: number };
 export type Space = {
   id: string;
   name: string;
@@ -101,6 +101,8 @@ export type State = SyncStatus & {
   canRemember?: boolean;
   remembered?: boolean;
   restoring?: boolean;
+  restoreIssue?: 'network' | 'keyring' | 'login' | 'identity';
+  retryIn?: number;
   loginNotice?: string;
   importDrive?: boolean;
   openView?: 'login' | 'mount' | 'tasks';
@@ -192,6 +194,11 @@ export function useDrive() {
     timer = window.setTimeout(() => (toast.value = ''), 3600);
   }
   function dialog(next: Modal = '') {
+    if (next === 'login' && state.value && waiting(state.value)) {
+      void command('cancel_restore')
+        .then(update)
+        .catch(() => {});
+    }
     modal.value = next;
     error.value = '';
     if (next === 'prefs' && state.value) channels.value = state.value.channels;
@@ -204,6 +211,7 @@ export function useDrive() {
         .then((latest) => {
           if (state.value !== current || modal.value !== 'mount') return;
           current.pendingEdits = latest.pendingEdits;
+          current.locations = latest.locations;
           current.historyFolder = latest.historyFolder;
           current.recoveryFolder = latest.recoveryFolder;
         })
@@ -223,6 +231,14 @@ export function useDrive() {
       error.value = String(e);
     } finally {
       busy.value = '';
+    }
+  }
+  function recoveryUpdated(next: State) {
+    const previous = state.value;
+    state.value = next;
+    if ((previous?.pendingEdits || 0) > (next.pendingEdits || 0)) {
+      if (next.loginNotice && !next.pendingEdits) error.value = next.loginNotice;
+      else notify(t('草稿已归档'));
     }
   }
   async function update() {
@@ -277,6 +293,33 @@ export function useDrive() {
     page.value = 1;
     document.querySelector('main')?.scrollTo(0, 0);
   }
+  function waiting(s: State) {
+    return !s.online && (s.restoring || s.restoreIssue === 'network' || s.restoreIssue === 'keyring');
+  }
+  // Backoff lives in the service. An idle UI only asks for local state, never
+  // tries a password or starts a second restore on its own.
+  let checkingRestore = false;
+  async function checkRestore(manual = false) {
+    const before = state.value;
+    if (!before || !waiting(before) || busy.value || modal.value || checkingRestore) return;
+    if (!manual && !before.restoring && before.restoreIssue !== 'network') return;
+    checkingRestore = true;
+    const current = generation;
+    try {
+      if (manual) await command('retry_restore').catch(() => {});
+      const next = await command<State>('state');
+      if (current !== generation || state.value !== before || modal.value) return;
+      state.value = next;
+      if (next.online) {
+        error.value = next.loginNotice || '';
+        await refreshAfterSync(true);
+      }
+    } catch (e) {
+      if (manual && generation === current) error.value = String(e);
+    } finally {
+      checkingRestore = false;
+    }
+  }
   async function initial(startup = false) {
     entries.value = [];
     // Synchronous tree watchers read the current place during both mutations.
@@ -286,21 +329,27 @@ export function useDrive() {
     try {
       // Preserve the one-shot window intent across reconnect polling.
       const first = startup ? await command<State>('state') : undefined;
-      if (first?.restoring) {
-        configure(first.language, first.systemLanguage);
-        busy.value = t('正在恢复连接');
-        while ((await command<State>('state')).restoring)
-          await new Promise((resolve) => window.setTimeout(resolve, 300));
+      let restored = first;
+      // Let a fast local restore finish without flashing the offline view.
+      // A slow connection must not block the window or show a login prompt.
+      for (let i = 0; i < 3 && restored?.restoring; i++) {
+        await new Promise((resolve) => window.setTimeout(resolve, 200));
+        restored = await command<State>('state');
       }
-      await load();
+      if (restored && (restored.restoring || (waiting(restored) && restored.needsConnection))) {
+        state.value = restored;
+        configure(restored.language, restored.systemLanguage);
+      } else await load();
       if (state.value && first?.importDrive) state.value.importDrive = true;
       if (first?.openView) dialog(first.openView);
-      else if (startup && state.value?.remembered && !state.value.online) dialog('login');
-      if (state.value?.loginNotice && (startup || state.value.online))
+      else if (startup && state.value?.remembered && !state.value.online && !waiting(state.value))
+        dialog('login');
+      if (state.value?.loginNotice && !waiting(state.value) && (startup || state.value.online))
         error.value = state.value.loginNotice;
     } catch (e) {
       // A saved offline profile can exist before the first successful listing.
       await update();
+      if (state.value && waiting(state.value)) return;
       if (
         startup &&
         state.value?.hasSaved &&
@@ -521,6 +570,9 @@ export function useDrive() {
     modal,
     channels,
     connected,
+    waiting,
+    checkRestore,
+    recoveryUpdated,
     saveLinks,
     limit,
     active,
