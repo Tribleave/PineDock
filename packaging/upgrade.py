@@ -164,8 +164,14 @@ def stop(state):
 def launch(unit, args, window=False):
     if unit:
         if unit == "pinedock.service" and not window:
-            sp.run(["systemctl", "--user", "start", unit], check=True, timeout=30)
-            return
+            # Disabling login startup leaves the current service running,
+            # but its unit file can already be gone. In that case resume in
+            # a transient unit for this login without re-enabling autostart.
+            load = sp.run(["systemctl", "--user", "show", unit, "-p", "LoadState", "--value"],
+                          text=True, capture_output=True, timeout=5)
+            if load.stdout.strip() != "not-found":
+                sp.run(["systemctl", "--user", "start", unit], check=True, timeout=30)
+                return
         name = "pinedock-window.service" if window else "pinedock-session.service"
         command = ["systemd-run", "--user", "--quiet", "--collect", "--unit="+name,
                    "--property=UMask=0077", "--working-directory="+str(HOME), LAUNCH, *args]

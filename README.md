@@ -212,6 +212,8 @@ make all
 
 从新构建目录运行 `./packaging/install.sh --upgrade`。程序会检查任务、草稿和打开的文件。切换时挂载会短暂断开，原安装和偏好备份会保留。从 0.9.2 升级后需再登录一次。详见[原地升级](docs/LINUX.md#原地升级)。
 
+安装后可在[偏好设置 → 常规](docs/autostart.zh.png)开启「开机自启动」。登录 Linux 桌面时，PineDock 在后台启动，主窗口保持关闭。关闭开关只影响下次登录。终端也可用 `pinedock --autostart on`、`off` 或 `status` [管理自启动](docs/SYNC.md#登录桌面时启动)。
+
 勾选[「保持登录」](docs/stay-signed-in.zh.png)后，系统密钥环保存 PineDock 会话。以后重启时会尝试恢复登录和先前启用的按需挂载。使用「偏好设置」或终端 `Shift+K` 可更改这个选项。会话失效时请重新登录。不会自动启动全量同步。
 
 ## 数据边界

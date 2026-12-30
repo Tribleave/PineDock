@@ -20,7 +20,7 @@ data[2781].name = '文档.pdf';
 data[2781].path = '/文档.pdf';
 const report = {};
 let notifications = {alerts:true,summary:false,updates:false};
-let release = {current:'0.10.0-dev.2',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
+let release = {current:'0.10.0-dev.3',checked:0,checking:false,failed:false,available:false,message:'尚未检查更新'};
 const reviewItems = [
   {
     path: 'previous.cpp',
@@ -99,6 +99,7 @@ window.onerror = (m) => {
 };
 window.__TAURI_INTERNALS__ = {
   invoke: async (cmd, { action, kw }) => {
+    if (action === 'autostart' && !Object.keys(kw).length) return {backend:'demo'};
     ops.push(action);
     if (action === 'folder_changes') return {space:spaceId, revision:upstream,watching:true};
     if (action === 'notification_settings') {
@@ -417,7 +418,7 @@ async function notificationSettings() {
   }
   await open();
   expectCalls('openNotifications', ['update_status']);
-  const toggles = () => Array.from(document.querySelectorAll('.notice-option'));
+  const toggles = () => Array.from(document.querySelectorAll('.preferences form:last-child .notice-option'));
   const values = () => toggles().map(b => b.getAttribute('aria-checked')).join();
   if (values() !== 'true,false,false') throw Error('unexpected defaults');
   toggles()[1].click();

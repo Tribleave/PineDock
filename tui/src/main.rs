@@ -36,6 +36,7 @@ const HELP: &str = "PineDock · 群晖 Drive 终端客户端
 用法  pinedock-tui [--demo] [--mountpoint /绝对路径]
       pinedock-tui --daemon [--mountpoint /绝对路径]
       pinedock-tui --status | --stop-daemon
+      pinedock-tui --autostart on|off|status
 
   --demo          打开本地演示空间
   --mountpoint    指定空目录，默认为 ~/PineDock
@@ -59,7 +60,27 @@ fn options() -> Result<Option<Options>, String> {
     let mut demo = false;
     let mut mountpoint = None;
     let mut mode = None;
-    let mut args = env::args_os().skip(1);
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|flag| flag == "--autostart") {
+        args.next();
+        let change = match (
+            args.next().as_deref().and_then(|arg| arg.to_str()),
+            args.next(),
+        ) {
+            (Some("on"), None) => Some(true),
+            (Some("off"), None) => Some(false),
+            (Some("status"), None) => None,
+            _ => return Err("pinedock --autostart on|off|status".into()),
+        };
+        let result = pinedock_core::autostart::configure(change)?;
+        if let Some(enabled) = change
+            && result["enabled"] != enabled
+        {
+            return Err(tr("无法更改自启动，请检查安装位置和已有的启动项。").into());
+        }
+        println!("{result}");
+        return Ok(None);
+    }
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("-h" | "--help") => {

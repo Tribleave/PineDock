@@ -3,6 +3,7 @@
 use crate::i18n::tr;
 #[macro_use]
 pub mod i18n;
+pub mod autostart;
 mod cache;
 mod connection;
 mod document;

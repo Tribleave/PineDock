@@ -287,7 +287,7 @@
   "传输已结束，刷新目录失败。": "Transfer finished, but the folder couldn't be refreshed. ",
   "正在更新同步任务": "Updating sync tasks",
   "已移除任务记录": "Task record removed",
-  "PineDock · 群晖 Drive 终端客户端\n\n用法  pinedock-tui [--demo] [--mountpoint /绝对路径]\n      pinedock-tui --daemon [--mountpoint /绝对路径]\n      pinedock-tui --status | --stop-daemon\n\n  --demo          打开本地演示空间\n  --mountpoint    指定空目录，默认为 ~/PineDock\n  --daemon        运行独立服务，界面退出后继续同步\n  --status        输出服务和任务的 JSON 状态\n  --stop-daemon   等待当前操作结束后停止服务\n  --help, -h      查看帮助\n  --version, -V   查看版本\n\n按 c 登录，u 上传，y 添加双向同步，t 管理任务，Shift+Y 停止全部任务。\n按 n 设置通知与更新，按 ? 查看全部快捷键，按 q 退出。": "PineDock · Synology Drive terminal client\n\nUsage  pinedock-tui [--demo] [--mountpoint /absolute/path]\n       pinedock-tui --daemon [--mountpoint /absolute/path]\n       pinedock-tui --status or --stop-daemon\n\n  --demo          Open local example files\n  --mountpoint    Use an empty folder, default ~/PineDock\n  --daemon        Keep syncing when the interface closes\n  --status        Print service and task status as JSON\n  --stop-daemon   Stop the service after the current operation\n  --help, -h      Show help\n  --version, -V   Show version\n\nPress c to sign in, u to upload, y to sync, t to manage tasks and Shift+Y to stop all tasks.\nPress n for notifications, Shift+L for language, ? for shortcuts and q to quit.",
+  "PineDock · 群晖 Drive 终端客户端\n\n用法  pinedock-tui [--demo] [--mountpoint /绝对路径]\n      pinedock-tui --daemon [--mountpoint /绝对路径]\n      pinedock-tui --status | --stop-daemon\n      pinedock-tui --autostart on|off|status\n\n  --demo          打开本地演示空间\n  --mountpoint    指定空目录，默认为 ~/PineDock\n  --daemon        运行独立服务，界面退出后继续同步\n  --status        输出服务和任务的 JSON 状态\n  --stop-daemon   等待当前操作结束后停止服务\n  --help, -h      查看帮助\n  --version, -V   查看版本\n\n按 c 登录，u 上传，y 添加双向同步，t 管理任务，Shift+Y 停止全部任务。\n按 n 设置通知与更新，按 ? 查看全部快捷键，按 q 退出。": "PineDock · Synology Drive terminal client\n\nUsage  pinedock-tui [--demo] [--mountpoint /absolute/path]\n       pinedock-tui --daemon [--mountpoint /absolute/path]\n       pinedock-tui --status or --stop-daemon\n       pinedock-tui --autostart on|off|status\n\n  --demo          Open local example files\n  --mountpoint    Use an empty folder, default ~/PineDock\n  --daemon        Keep syncing when the interface closes\n  --status        Print service and task status as JSON\n  --stop-daemon   Stop the service after the current operation\n  --help, -h      Show help\n  --version, -V   Show version\n\nPress c to sign in, u to upload, y to sync, t to manage tasks and Shift+Y to stop all tasks.\nPress n for notifications, Shift+L for language, ? for shortcuts and q to quit.",
   "一次只能选择一个服务命令。": "Choose one service command at a time.",
   "请指定挂载目录的绝对路径。": "Enter the absolute path of the mount folder.",
   "参数无效。\n{HELP}": "Invalid argument.\n{HELP}",
@@ -883,5 +883,12 @@
   "请安装 libsecret 的 secret-tool": "Install secret-tool from libsecret.",
   "已取消保持登录": "Saved session removed",
   "登录、任务或待提交修改尚未完成，已暂停升级。": "Update paused. Finish signing in, resolve pending edits or stop active tasks first.",
-  "请先连接 NAS。": "Connect to your NAS first."
+  "请先连接 NAS。": "Connect to your NAS first.",
+  "开机自启动": "Start at login",
+  "登录桌面后在后台运行": "Run in the background when you sign in to Linux",
+  "由其他启动项管理": "Managed by another startup entry",
+  "安装 PineDock 后可用": "Available after installing PineDock",
+  "演示模式下不可用": "Unavailable in demo mode",
+  "自启动设置未完成，请重试": "Couldn’t verify startup settings. Try again.",
+  "无法更改自启动，请检查安装位置和已有的启动项。": "Could not change startup settings. Check the installation and existing startup entries."
 }
