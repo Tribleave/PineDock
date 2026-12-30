@@ -965,3 +965,57 @@ fn browse_first_uses_only_selected_spaces_and_starts_no_mounts() {
         json!([{"space":"9","name":"Personal","mode":"browse","path":"/"}])
     );
 }
+
+#[test]
+fn recovery_verifies_the_selected_draft_and_never_relists_the_remote_folder() {
+    let mut b = browser();
+    let state = b.state.clone();
+    let list = key(&mut b, Char('D')).unwrap();
+    b.complete(list.execute(|action, _| match action {
+        "state" => Ok(state.clone()),
+        "recovery_list" => Ok(json!([
+            {"id":"a", "space":"first", "path":"/a.txt", "comparable":false},
+            {"id":"b", "space":"first", "path":"/other.txt", "comparable":true}
+        ])),
+        _ => panic!("unexpected {action}"),
+    }));
+    assert!(screen(&mut b, 105, 34).contains("/a.txt"));
+    assert!(key(&mut b, Char('v')).is_none());
+    key(&mut b, Down);
+    for k in ['b', 'x'] {
+        key(&mut b, Char(k));
+        assert!(screen(&mut b, 105, 34).contains("~/other.txt"));
+        key(&mut b, Esc);
+        assert!(screen(&mut b, 105, 34).contains("/other.txt"));
+    }
+    for result in ["different", "same", "stale", "same"] {
+        let job = key(&mut b, Char('v')).unwrap();
+        b.complete(job.execute(|action, kw| match action {
+            "state" => Ok(state.clone()),
+            "recovery_compare" => {
+                assert_eq!(kw, json!({"id":"b"}));
+                if result == "stale" {
+                    Err("lost connection".into())
+                } else {
+                    Ok(json!({"result":result}))
+                }
+            }
+            _ => panic!("unexpected {action}"),
+        }));
+        if result != "same" {
+            assert!(key(&mut b, Char('a')).is_none());
+        }
+    }
+    let job = key(&mut b, Char('a')).unwrap();
+    b.complete(job.execute(|action, kw| match action {
+        "state" => Ok(state.clone()),
+        "recovery_resolve" => {
+            assert_eq!(kw, json!({"id":"b"}));
+            Ok(json!({"resumed":true}))
+        }
+        "recovery_list" => Ok(json!([])),
+        _ => panic!("unexpected {action}"),
+    }));
+    assert!(b.dialog.is_none());
+    assert!(b.recovery.is_empty());
+}

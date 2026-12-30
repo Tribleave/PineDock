@@ -130,7 +130,9 @@ impl Job {
             "notification_test" => tr("正在发送测试通知"),
             "check_update" => tr("正在检查 GitHub 正式版"),
             "connect" | "verify_otp" => tr("正在连接群晖 Drive"),
-            "export" => tr("正在另存副本"),
+            "export" | "recovery_export" | "recovery_keep" => tr("正在另存副本"),
+            "recovery_compare" => tr("核对远端"),
+            "recovery_list" | "recovery_resolve" => tr("待恢复的修改"),
             "pin" => tr("正在固定文件"),
             "preview" => tr("正在读取预览"),
             "mount" => tr("正在挂载"),
@@ -143,6 +145,22 @@ impl Job {
         mut self,
         mut call: impl FnMut(&str, Value) -> Result<Value, String>,
     ) -> Result<Reply, String> {
+        if self.action.starts_with("recovery_") {
+            // Never refresh an unrelated directory to display local drafts.
+            let mut result = call(self.action, self.kw)?;
+            if matches!(self.action, "recovery_keep" | "recovery_resolve") {
+                result["drafts"] = call("recovery_list", json!({}))?;
+            }
+            return Ok(Reply {
+                action: self.action,
+                state: Some(call("state", json!({}))?),
+                result,
+                listing: Ok(Listing::Keep),
+                path: self.path,
+                view: self.view,
+                operation_error: None,
+            });
+        }
         if matches!(self.action, "check_restore" | "retry_restore") {
             if self.action == "retry_restore" {
                 // An automatic reconnect may have just won the race.
@@ -453,6 +471,7 @@ pub enum Purpose {
     Filter,
     Limit,
     Export,
+    SaveDraft(bool),
 }
 
 pub struct Field {
@@ -589,6 +608,7 @@ pub enum Dialog {
         saved: Vec<Value>,
     },
     Folders,
+    Recovery,
     Links(usize),
     Tasks {
         id: String,
@@ -618,6 +638,8 @@ pub struct Browser {
     last_list: Instant,
     revision: u64,
     pub draft: Draft,
+    pub recovery: Vec<Value>,
+    pub draft_index: usize,
     mount_after_login: bool,
     stop_pending: bool,
     pub state: Value,
@@ -647,6 +669,8 @@ impl Default for Browser {
             last_list: Instant::now(),
             revision: 0,
             draft: Draft::default(),
+            recovery: vec![],
+            draft_index: 0,
             mount_after_login: false,
             stop_pending: false,
             state: Value::Null,
@@ -1105,6 +1129,35 @@ impl Browser {
             }
             return;
         }
+        if r.action.starts_with("recovery_") {
+            match r.action {
+                "recovery_list" => {
+                    self.recovery = rows(&r.result).to_vec();
+                    self.draft_index = 0;
+                    if self.recovery.is_empty() {
+                        self.message = tr("没有待恢复的改动").into();
+                    }
+                }
+                "recovery_compare" => {
+                    if let Some(item) = self.recovery.get_mut(self.draft_index) {
+                        item["result"] = r.result["result"].take();
+                    }
+                }
+                "recovery_export" => self.message = tr("已另存副本").into(),
+                _ => {
+                    self.recovery = rows(&r.result["drafts"]).to_vec();
+                    self.draft_index = self.draft_index.min(self.recovery.len().saturating_sub(1));
+                    self.message = if r.result["resumed"] == false {
+                        tr("已恢复登录，部分目录未挂载")
+                    } else {
+                        tr("草稿已归档")
+                    }
+                    .into();
+                }
+            }
+            self.dialog = (!self.recovery.is_empty()).then_some(Dialog::Recovery);
+            return;
+        }
         self.message = match r.action {
             "authorize" if yes(&r.result["otpRequired"]) => {
                 self.open_form(Purpose::Otp);
@@ -1269,6 +1322,16 @@ impl Browser {
             Purpose::Sync => vec![Field::new(tr("本机目录"), "")],
             Purpose::Upload => vec![Field::new(tr("本机文件"), "")],
             Purpose::Filter => vec![Field::new(tr("文件名"), &self.query)],
+            Purpose::SaveDraft(_) => {
+                let name = self
+                    .recovery
+                    .get(self.draft_index)
+                    .map(|row| text(&row["path"]))
+                    .and_then(|p| std::path::Path::new(p).file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("draft");
+                vec![Field::new(tr("目标路径"), format!("~/{}", clean(name)))]
+            }
             Purpose::Export => {
                 let name = self
                     .current()
@@ -1412,6 +1475,21 @@ impl Browser {
                     .ok_or(tr("请输入有效的正整数。"))?;
                 Some(self.job("limit", json!({"limit":limit*1048576})))
             }
+            Purpose::SaveDraft(keep) => {
+                let row = self
+                    .recovery
+                    .get(self.draft_index)
+                    .ok_or(tr("请选择文件。"))?;
+                let dest = transfers::absolute(v(0))?;
+                Some(self.job(
+                    if keep {
+                        "recovery_keep"
+                    } else {
+                        "recovery_export"
+                    },
+                    json!({"id":row["id"],"dest":dest}),
+                ))
+            }
             Purpose::Export => {
                 let mut kw = file_args(self.current().ok_or(tr("请选择文件。"))?);
                 let dest = transfers::absolute(v(0))?;
@@ -1446,6 +1524,10 @@ impl Browser {
                         purpose: Purpose::Location(_),
                         ..
                     }) => self.dialog = Some(Dialog::Folders),
+                    Dialog::Form(Form {
+                        purpose: Purpose::SaveDraft(_),
+                        ..
+                    }) => self.dialog = Some(Dialog::Recovery),
                     Dialog::Folders if self.draft.enrolling => {
                         let draft = std::mem::take(&mut self.draft);
                         self.dialog = Some(Dialog::Enroll {
@@ -1497,6 +1579,32 @@ impl Browser {
                             movement(code, *index, self.page).min(spaces.len().saturating_sub(1))
                     }
                 },
+                Dialog::Recovery => {
+                    let row = self.recovery.get(self.draft_index)?;
+                    let kw = json!({"id":row["id"]});
+                    match code {
+                        Char('q') | Backspace => return None,
+                        Char('r') => return Some(self.job("recovery_list", json!({}))),
+                        Char('v') if yes(&row["comparable"]) => {
+                            self.recovery[self.draft_index]["result"] = Value::Null;
+                            self.dialog = Some(Dialog::Recovery);
+                            return Some(self.job("recovery_compare", kw));
+                        }
+                        Char('a') if row["result"] == "same" => {
+                            self.recovery[self.draft_index]["result"] = Value::Null;
+                            self.dialog = Some(Dialog::Recovery);
+                            return Some(self.job("recovery_resolve", kw));
+                        }
+                        Char('x' | 'b') => {
+                            self.open_form(Purpose::SaveDraft(code == Char('b')));
+                            return None;
+                        }
+                        _ => {
+                            self.draft_index =
+                                movement(code, self.draft_index, 1).min(self.recovery.len() - 1)
+                        }
+                    }
+                }
                 Dialog::Folders => {
                     let i = self.draft.index;
                     let link = &self.draft.links[i];
@@ -1813,6 +1921,7 @@ impl Browser {
                     return Some(self.job("remember_session", json!({"enabled": enabled})));
                 }
             }
+            Char('D') => return Some(self.job("recovery_list", json!({}))),
             Char('a') => return Some(self.job("activity", json!({}))),
             Char('t') => {
                 if let Some(task) = rows(&self.state["tasks"]).first() {
@@ -1995,7 +2104,8 @@ Enter / →       进入目录或预览文件
 Esc / ←         清除筛选、返回上级或退出对话框
 /               按文件名筛选当前列表
 g / G           到首行或末行
-r               刷新目录
+r               刷新目录，等待网络时立即重连
+Shift+D         待恢复的修改
 
 本机副本
 1 / 2 / 3       文件、已固定、本机缓存

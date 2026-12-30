@@ -553,17 +553,20 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
     let area = f.area();
     let Some(dialog) = &mut b.dialog else { return };
     let article = matches!(dialog, Dialog::Article { .. } | Dialog::Tasks { .. });
-    let w = (area.width - 2).min(if article || matches!(dialog, Dialog::Folders) {
-        100
-    } else {
-        68
-    });
+    let w = (area.width - 2).min(
+        if article || matches!(dialog, Dialog::Folders | Dialog::Recovery) {
+            100
+        } else {
+            68
+        },
+    );
     let desired = match dialog {
         Dialog::Article { .. } | Dialog::Tasks { .. } => area.height.saturating_sub(2),
         Dialog::Enroll { spaces, .. } => spaces.len().min(20) as u16 + 7,
         Dialog::Folders => b.draft.links.len().min(20) as u16 + 9,
         Dialog::Links(_) => rows(&b.state["links"]).len().min(20) as u16 + 7,
         Dialog::Choose(_) => rows(&b.state["spaces"]).len().min(20) as u16 + 6,
+        Dialog::Recovery => 15,
         Dialog::Notifications(_) => 15,
         Dialog::Confirm(..) => 11,
         Dialog::Form(form) => {
@@ -832,6 +835,86 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 fg(DIM),
             );
         }
+        Dialog::Recovery => {
+            let Some(row) = b.recovery.get(b.draft_index) else {
+                return;
+            };
+            let space = rows(&b.state["spaces"])
+                .iter()
+                .find(|s| s["id"] == row["space"])
+                .map(|s| clean(text(&s["name"])))
+                .unwrap_or_else(|| tr("未知空间").into());
+            let path = row["path"]
+                .as_str()
+                .map(clean)
+                .unwrap_or_else(|| tr("未知路径").into());
+            let title = format!(
+                "{}   {}/{}",
+                tr("待恢复的修改"),
+                b.draft_index + 1,
+                b.recovery.len()
+            );
+            put(f, x, y, width, &title, strong(MINT));
+            let meta = format!(
+                "{space}   {}   {}",
+                date(&row["created"]),
+                bytes(num(&row["size"]))
+            );
+            put(f, x, y + 1, width, &meta, fg(DIM));
+            for (i, line) in wrapped(&path, width)
+                .iter()
+                .take(usize::from(h.saturating_sub(9)).max(1))
+                .enumerate()
+            {
+                put(f, x, y + 2 + i as u16, width, line, fg(INK));
+            }
+            let status = match text(&row["result"]) {
+                "same" => tr("内容一致"),
+                "changed" => tr("远端已更改"),
+                "replaced" => tr("远端文件已替换"),
+                "missing" => tr("未找到远端文件"),
+                "different" => tr("内容不同"),
+                _ => match text(&row["phase"]) {
+                    "unknown" => tr("缺少文件信息"),
+                    "conflict" => tr("远端已更改"),
+                    "interrupted" => tr("保存中断"),
+                    _ => tr("保存结果待核对"),
+                },
+            };
+            let cmd = if row["result"] == "same" {
+                format!("a {}", tr("归档草稿"))
+            } else {
+                format!("b {}", tr("另存并归档"))
+            };
+            let verify = if yes(&row["comparable"]) {
+                format!("v {}   ", tr("核对远端"))
+            } else {
+                String::new()
+            };
+            let actions = format!("{}x {}   {}", verify, tr("另存草稿"), cmd);
+            let status = if b.message.is_empty() {
+                status
+            } else {
+                &b.message
+            };
+            put(
+                f,
+                x,
+                base - 2,
+                width,
+                status,
+                fg(if b.error { AMBER } else { SKY }),
+            );
+            put(f, x, base - 1, width, &actions, fg(MINT));
+            put(
+                f,
+                x,
+                base,
+                width,
+                &format!("↑ ↓   r {}   Esc", tr("刷新")),
+                fg(DIM),
+            );
+        }
         Dialog::Folders => {
             use crate::folders::{destination, title};
             let draft = &b.draft;
@@ -1013,6 +1096,14 @@ fn dialog(f: &mut Frame, b: &mut Browser) {
                 Purpose::Sync => (tr("双向同步当前目录"), tr("本地目录绝对路径")),
                 Purpose::Upload => (tr("上传到当前目录"), tr("本地文件绝对路径")),
                 Purpose::Limit => (tr("缓存总上限"), tr("所有空间共享")),
+                Purpose::SaveDraft(keep) => (
+                    if keep {
+                        tr("另存并归档")
+                    } else {
+                        tr("另存草稿")
+                    },
+                    tr("新文件的绝对路径"),
+                ),
                 Purpose::Export => (tr("另存副本"), tr("新文件的绝对路径")),
                 Purpose::Filter => (tr("筛选当前列表"), tr("输入文件名的一部分，按 Esc 取消。")),
             };
