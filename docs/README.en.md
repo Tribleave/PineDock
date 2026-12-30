@@ -32,7 +32,7 @@ Run `./packaging/install.sh --upgrade` from the new build as the same user. This
 
 After installation, turn on **Start at login** in [Preferences → General](autostart.en.png). PineDock will run in the background when you sign in to your Linux desktop. Turning it off leaves the current mounts running. Use `pinedock --autostart on`, `off` or `status` from a terminal.
 
-Select [**Stay signed in**](stay-signed-in.en.png) to let PineDock store its session in your Linux Secret Service keyring via `/usr/bin/secret-tool`. Passwords and verification codes are never saved. Toggle this in Preferences or press `Shift+K` in the terminal. Restarting restores eligible on-demand mounts. Expired sessions require a fresh sign-in. Full sync jobs require separate approval.
+Select [**Stay signed in**](stay-signed-in.en.png) to let PineDock store its session in your Linux Secret Service keyring via `/usr/bin/secret-tool`. Passwords and verification codes are never saved. Toggle this in Preferences or press `Shift+K` in the terminal. Restarting restores only the on-demand mounts that were active. If the network is unavailable, PineDock retries in the background. Use **Retry now** or press `r` in the terminal to reconnect sooner. Unlock a locked keyring before retrying. Expired sessions require a fresh sign-in. Full sync jobs require separate approval.
 
 ### Connect to your NAS
 
@@ -75,9 +75,22 @@ The cache has a shared 2 GiB soft limit by default. Pinned versions can exceed i
 
 For everyday editing, choose **On-demand sync** on a writable folder. Mount it at an empty local directory. In an existing session, use **Folder settings → Edit**, save your changes, then mount the folder. Open this same location in a file manager, terminal or editor. Listing and opening an existing file without reading or editing it transfers no file content. The first read downloads that file. PineDock writes back a modified file at `fsync` or close.
 
-PineDock checks the file identity and revision before an update. It keeps a copy of the prior version under `history/`. An interrupted save, a conflict or a lost receipt can leave local edits under `pending/`. Open **Folder settings** to find these directories, normally under `~/.local/share/pinedock-v2/`. Each edit contains `data` and an `info.json` with its original path. Save a copy outside the mount and compare it to the latest NAS version before retrying. Cache eviction leaves both directories alone. These copies take extra space and are retained until you remove them.
+PineDock checks the file identity and revision before an update. It keeps a copy of the prior version under `history/`. An interrupted save, a conflict or a lost receipt can leave local edits under `pending/`. Both directories normally live in `~/.local/share/pinedock-v2/`. Each edit contains `data` and an `info.json` with its original path. Cache eviction leaves both directories alone. These copies take extra space and are retained until you remove them.
 
-The writable mount supports file creation, in-place edits, append, truncation, directory creation and renaming to an unused name. GTK's same-directory `.goutputstream-…` saves are staged locally and checked before replacement. Use Ctrl+Shift+N to create a folder, F2 to rename, or Delete to open a move-to-trash confirmation. Open the original parent folder and click the trash icon to restore an item. Existing names cannot be overwritten. Arbitrary rename-over, offline writeback and some editors' save patterns are unsupported.
+The writable mount supports file creation, in-place edits, append, truncation, directory creation and renaming to an unused name. PineDock stages same-directory saves from GIO and GNU `sed -i`. New `.tmp` and `.part` files also stay local until renamed. Replacing the original requires the same parent, file identity and revision observed at creation. Use Ctrl+Shift+N to create a folder, F2 to rename, or Delete to open a move-to-trash confirmation. Open the original parent folder and click the trash icon to restore an item. Restoring to an occupied name is blocked. Arbitrary rename-over, offline writeback and some editors' save patterns are unsupported.
+
+### Recover an interrupted save in 0.10
+
+Open [**Folder settings → Edits to recover**](recovery.en.png), or press `Shift+D` in the terminal. Select the edit by space, path, time and size. An interrupted draft may contain only part of the file.
+
+| Action | Key | Result |
+| --- | --- | --- |
+| Save draft as… | `x` | Save a new local copy outside managed folders, even when offline. The draft stays pending. |
+| Compare with NAS | `v` | Check the selected file. For matching sizes, fetch and verify the remote content. |
+| Archive draft | `a` | Available after a match. Recheck the remote identity and version before archiving. |
+| Keep both / Save and archive | `b` | Keep the remote file unchanged. Export a new local copy before archiving. |
+
+PineDock never resends a pending write automatically. Archived drafts stay under `history/recovered-…/`. A known pending edit pauses only its affected writable mount on restart. PineDock tries to resume that mount after its last draft has been resolved. If the record cannot be attributed, read-only mounts can still resume.
 
 Trash moves the NAS object to a hidden sibling name. It stays on the NAS, occupies space and affects other users of that folder. It does not use the DSM recycle bin. Names over 184 UTF-8 bytes may be shortened. KDE KIO and GIO can use the local trash index on an active mount. Emptying desktop trash cannot purge the remote objects.
 
