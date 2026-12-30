@@ -631,8 +631,14 @@ impl Source {
     }
 
     pub fn members(&self, space: &str, path: &str) -> Result<Vec<Member>> {
+        self.write_target(space)?;
+        self.inventory(space, path)
+    }
+    pub(super) fn inventory(&self, space: &str, path: &str) -> Result<Vec<Member>> {
         check_path(path)?;
-        let (d, _) = self.write_target(space)?;
+        let Self::Drive(d) = self else {
+            return Err(tr("请先连接 NAS。").into());
+        };
         let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
         d.runtime
             .block_on(d.session.members_at(view, path))

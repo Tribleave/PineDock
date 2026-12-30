@@ -5,6 +5,7 @@ import { t } from './i18n';
 import { spaceTitle, type Link, type State, type Mapping } from './drive';
 import { initialMappings, issue, modeTitle, isMount } from './folders';
 import LocalFolder from './LocalFolder.vue';
+import DraftRecovery from './DraftRecovery.vue';
 import FolderEditor from './FolderEditor.vue';
 const props = defineProps<{ state: State; busy: boolean }>();
 const emit = defineEmits<{
@@ -13,6 +14,7 @@ const emit = defineEmits<{
   sync: [folder: number];
   close: [];
   connect: [];
+  refreshed: [state: State];
 }>();
 const rows = ref<Mapping[]>([]),
   editing = ref(false),
@@ -65,6 +67,7 @@ watch(
     </template>
     <template v-else>
       <div class="mounted-folders">
+        <DraftRecovery v-if="state.pendingEdits" :state="state" @refreshed="emit('refreshed', $event)" />
         <div class="mounted-location" v-for="(link, index) in state.links" :key="index">
           <div class="map-head">
             <bdi>{{ spaceTitle(byId(link.space)) }}{{ link.path === '/' ? '' : ' · ' + link.path }}</bdi>
@@ -108,10 +111,6 @@ watch(
             />
             <bdi class="path" v-else>{{ location(index)?.local }}</bdi>
           </template>
-        </div>
-        <div class="mounted-location" v-if="state.recoveryFolder">
-          <strong>{{ t('待恢复的改动 · {0}', state.pendingEdits || 0) }}</strong>
-          <LocalFolder :path="state.recoveryFolder" area="pending" />
         </div>
         <div class="mounted-location" v-if="state.historyFolder">
           <strong>{{ t('覆盖前的版本') }}</strong>

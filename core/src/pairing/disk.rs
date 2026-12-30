@@ -104,7 +104,7 @@ fn digest_progress(
 
 // renameat2(RENAME_EXCHANGE) leaves the previous file safely in the history
 // directory, even if an editor writes to the target during the final swap.
-fn rename_checked(a: &Path, b: &Path, flags: u32) -> Result<()> {
+pub(crate) fn rename_checked(a: &Path, b: &Path, flags: u32) -> Result<()> {
     let cstr = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| CHANGED);
     let (a, b) = (cstr(a)?, cstr(b)?);
     // SAFETY: both byte strings are NUL terminated and live throughout the call.

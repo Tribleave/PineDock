@@ -118,14 +118,16 @@ struct Stage {
     file: File,
 }
 impl Stage {
-    fn new(root: &Path, scope: &str, path: &str, base: Option<&Node>) -> Fs<Self> {
+    fn new(root: &Path, scope: &str, database: &str, path: &str, base: Option<&Node>) -> Fs<Self> {
         cache::private(root).map_err(|_| EIO)?;
         sync_dir(root.parent().ok_or(EINVAL)?)?;
         let dir = io(tempfile::Builder::new().prefix("edit-").tempdir_in(root))?;
         let file = create(&dir.path().join("data"))?;
+        // Recovery must never move or copy a live writer, even if an fsync
+        // failed and the application kept the descriptor open.
+        io(fs2::FileExt::try_lock_exclusive(&file))?;
         let info = create(&dir.path().join("info.json"))?;
-        let metadata =
-            json!({"scope":scope,"path":path,"base":base,"created":chrono::Utc::now().timestamp()});
+        let metadata = json!({"scope":scope,"database":database,"path":path,"base":base,"phase":"editing","created":chrono::Utc::now().timestamp()});
         serde_json::to_writer(&info, &metadata).map_err(|_| EIO)?;
         io(info.sync_all())?;
         io(file.sync_all())?;
@@ -149,10 +151,16 @@ impl Stage {
         }
     }
     fn retarget(&self, path: &str, base: Option<&Node>) -> Fs<()> {
+        self.update(|meta| {
+            meta["path"] = json!(path);
+            meta["base"] = json!(base);
+            meta["phase"] = json!("editing");
+        })
+    }
+    fn update(&self, change: impl FnOnce(&mut Value)) -> Fs<()> {
         let dest = self.dir.join("info.json");
         let mut meta: Value = serde_json::from_reader(io(File::open(&dest))?).map_err(|_| EIO)?;
-        meta["path"] = json!(path);
-        meta["base"] = json!(base);
+        change(&mut meta);
         let tmp = io(NamedTempFile::new_in(&self.dir))?;
         serde_json::to_writer(tmp.as_file(), &meta).map_err(|_| EIO)?;
         io(tmp.as_file().sync_all())?;
@@ -184,6 +192,7 @@ pub(crate) struct Editor {
     shared: Shared,
     link: links::Link,
     scope: String,
+    database: String,
     generation: u64,
     root: PathBuf,
     anchor: Option<String>,
@@ -229,6 +238,7 @@ impl Editor {
             link: link.clone(),
             trash: trash::DesktopTrash::new(&root, &scope, link),
             scope,
+            database: recovery::database(&source),
             generation,
             root,
             anchor: None,
@@ -359,11 +369,15 @@ impl Editor {
         }
     }
     fn report(&self, draft: &Draft) {
-        if let Some(stage) = &draft.stage
-            && let Ok(mut e) = self.shared.lock()
-        {
-            e.recoveries.insert(stage.data());
-            e.log(&trf!("未提交的改动保存在 {}", stage.data().display()));
+        if let Some(stage) = &draft.stage {
+            if draft.failed == Some(ESTALE) {
+                let _ = stage.update(|m| m["phase"] = json!("conflict"));
+            }
+            if let Ok(mut e) = self.shared.lock()
+                && e.recoveries.insert(stage.data())
+            {
+                e.log(&trf!("未提交的改动保存在 {}", stage.data().display()));
+            }
         }
     }
 
@@ -478,6 +492,7 @@ impl Editor {
             let stage = Stage::new(
                 &self.root.join("pending"),
                 &self.scope,
+                &self.database,
                 &draft.remote,
                 draft.base.as_ref(),
             )?;
@@ -603,6 +618,7 @@ impl Editor {
         let history = Stage::new(
             &self.root.join("history"),
             &self.scope,
+            &self.database,
             &draft.remote,
             draft.base.as_ref(),
         )?;
@@ -673,6 +689,13 @@ impl Editor {
             .map_err(|_| EIO)?;
         // upload() re-lists the parent under the protocol's gate, validates
         // id/revision or absence, and checks the final transfer receipt.
+        // Persist intent before the first byte can leave this process. A
+        // missing reply is not evidence that a write is safe to repeat.
+        draft
+            .stage
+            .as_ref()
+            .ok_or(EIO)?
+            .update(|m| m["phase"] = json!("unconfirmed"))?;
         let result = source.upload(
             &self.link.space,
             &draft.remote,

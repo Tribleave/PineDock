@@ -343,6 +343,56 @@ def recovery():
         info.write_bytes(meta)
         assert peer.auths == 1 and peer.uploads == 1 and peer.transfers == [("create", 9)]
         print("OK an uncertain write only blocks its own mount. Unknown metadata preserves read-only mounts.")
+        with tests["service"](env) as call:
+            state = settled(call)
+            assert mounts(state) == [False, True, True]
+            draft, = call("recovery_list")
+            assert draft["space"] == "9" and draft["path"] == "/note.txt"
+            assert draft["size"] == 9 and draft["created"] > 0 and draft["phase"] == "unconfirmed"
+            assert draft["comparable"] and "scope" not in draft
+            key = dict(id=draft["id"])
+            call("recovery_compare", id="../pending", error=True)
+            call("recovery_resolve", **key, error=True)
+            local = home/"note.txt"
+            local.write_bytes(b"already here")
+            for bad in [local, home/"PineDock/Studio/note.txt", home/"PineDock/Personal/note.txt",
+                        data/"history/alias", home/"missing"/"note.txt"]:
+                call("recovery_keep", **key, dest=str(bad), error=True)
+            assert local.read_bytes() == b"already here" and call("recovery_list") == [draft]
+            assert peer.transfers == [("create", 9)] and peer.uploads == 1
+
+            def compare():
+                return call("recovery_compare", **key)["result"]
+
+            remote = peer.nodes.pop("/note.txt")
+            assert compare() == "missing"
+            peer.nodes["/note.txt"] = remote
+            remote.update(b"not equal")
+            assert compare() == "different"
+            call("recovery_resolve", **key, error=True)
+            remote.update(b"only once")
+            peer.deny_download = True
+            call("recovery_compare", **key, error=True)
+            peer.deny_download = False
+            peer.race = True
+            call("recovery_compare", **key, error=True)
+            assert remote.data == b"replaced!" and call("recovery_list") == [draft]
+            remote.update(b"only once")
+            assert compare() == "same"
+            # An old comparison cannot settle a changed file.
+            remote.update(b"document updated elsewhere")
+            call("recovery_resolve", **key, error=True)
+            assert info.with_name("data").read_bytes() == b"only once"
+            remote.update(b"only once")
+            assert compare() == "same"
+            observed = list(peer.transfers)
+            call("recovery_resolve", **key)
+            assert call("recovery_list") == [] and not info.exists()
+            assert mounts(call("state")) == [True, True, True]
+            assert peer.transfers == observed and peer.uploads == 1
+            assert [p.read_bytes() for p in data.glob("history/recovered-*/data")] == [b"only once"]
+            call("recovery_resolve", **key, error=True)
+        print("OK verify one receipt without re-upload. Deletion, conflicts, revoked access and races preserve drafts.")
 
 
 def upgrade():

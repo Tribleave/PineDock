@@ -1301,6 +1301,7 @@ onBeforeUnmount(() => {
             :state="state"
             :busy="!!busy"
             @connect="dialog('login')"
+            @refreshed="drive.recoveryUpdated"
             @save="drive.saveLinks"
             @toggle="drive.toggleFolder"
             @sync="syncFolder"

@@ -47,6 +47,14 @@ fn local_path(path: &Path) -> Result<&str, String> {
 // renderer tries to supply a local path with a valid plan identifier.
 fn transfer_args(action: &str, kw: &Value, picked: Option<&Path>) -> Response {
     match action {
+        "recovery_export" | "recovery_keep" => {
+            let id = kw["id"]
+                .as_str()
+                .filter(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+                .ok_or(tr("操作参数不完整。"))?;
+            let dest = local_path(picked.ok_or(tr("没有选择本地文件或目录。"))?)?;
+            Ok(json!({"id":id,"dest":dest}))
+        }
         "upload_plan" | "sync_plan" => {
             let remote = kw["path"].as_str().ok_or(tr("缺少远端目录。"))?;
             let local = local_path(picked.ok_or(tr("没有选择本地文件或目录。"))?)?;
@@ -142,6 +150,29 @@ async fn perform(
             &action
         }
         "notification_settings" | "autostart" => &action,
+        "recovery_compare" | "recovery_resolve" => {
+            kw = json!({"id":kw["id"]});
+            &action
+        }
+        "recovery_list" if kw == json!({}) => &action,
+        "recovery_keep" | "recovery_export" => {
+            let name = kw["path"]
+                .as_str()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.chars().any(char::is_control))
+                .unwrap_or("draft");
+            let Some(dest) = rfd::AsyncFileDialog::new()
+                .set_title(tr("另存草稿"))
+                .set_file_name(name)
+                .save_file()
+                .await
+            else {
+                return Ok(json!({"cancelled":true}));
+            };
+            kw = transfer_args(&action, &kw, Some(dest.path()))?;
+            &action
+        }
         "save" => {
             let file = kw["path"]
                 .as_str()
@@ -414,6 +445,23 @@ mod tests {
         }
         for valid in [json!({}), json!({"enabled":false}), json!({"enabled":true})] {
             assert_eq!(autostart(&valid, true).unwrap(), json!({"backend":"demo"}));
+        }
+    }
+
+    #[test]
+    fn recovery_paths_are_selected_natively() {
+        let id = "a".repeat(64);
+        let kw = json!({"id":id,"dest":"/wrong","path":"/injected"});
+        for action in ["recovery_export", "recovery_keep"] {
+            assert!(transfer_args(action, &kw, None).is_err());
+            assert!(transfer_args(action, &kw, Some(Path::new("wrong"))).is_err());
+            assert!(
+                transfer_args(action, &json!({"id":"../bad"}), Some(Path::new("/chosen"))).is_err()
+            );
+            assert_eq!(
+                transfer_args(action, &kw, Some(Path::new("/chosen"))).unwrap(),
+                json!({"id":id,"dest":"/chosen"})
+            );
         }
     }
 

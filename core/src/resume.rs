@@ -507,6 +507,53 @@ impl App {
         }
     }
 
+    pub(super) fn resume_deferred(&mut self) -> Result<()> {
+        if self.resume.deferred.is_empty() {
+            return Ok(());
+        }
+        let (prefs, source, counts) = {
+            let e = self.lock()?;
+            (e.settings.clone(), e.source.clone(), e.pending_by_link())
+        };
+        let Some(saved) = prefs.remember.as_ref() else {
+            return Ok(());
+        };
+        let mut failed = false;
+        for (link, count) in prefs.links.iter().zip(counts) {
+            if count != 0 || !link.lazy() {
+                continue;
+            }
+            let key = mount_key(link, &self.mountpoint)?;
+            if !self.resume.deferred.contains(&key) || !saved.mounts.contains(&key) {
+                continue;
+            }
+            let verified = link.path == "/"
+                || saved
+                    .folders
+                    .get(&folder_key(link)?)
+                    .is_some_and(|id| identify(&source, link).as_ref().ok() == Some(id));
+            if verified
+                && self
+                    .mount
+                    .start_at(link, &self.mountpoint, &self.root, &self.shared)
+                    .is_ok()
+            {
+                self.resume.deferred.remove(&key);
+                source.observe();
+            } else {
+                failed = true;
+            }
+        }
+        if failed {
+            self.resume.notice = Some(MOUNT);
+            return Err(tr(MOUNT).into());
+        }
+        if self.resume.deferred.is_empty() && self.resume.notice == Some(PENDING) {
+            self.resume.notice = None;
+        }
+        Ok(())
+    }
+
     fn reactivate(&mut self, ready: Ready) -> std::result::Result<(), &'static str> {
         let (prefs, pending) = {
             let mut e = self.lock().map_err(|_| LOGIN)?;

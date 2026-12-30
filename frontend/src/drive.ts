@@ -233,6 +233,14 @@ export function useDrive() {
       busy.value = '';
     }
   }
+  function recoveryUpdated(next: State) {
+    const previous = state.value;
+    state.value = next;
+    if ((previous?.pendingEdits || 0) > (next.pendingEdits || 0)) {
+      if (next.loginNotice && !next.pendingEdits) error.value = next.loginNotice;
+      else notify(t('草稿已归档'));
+    }
+  }
   async function update() {
     state.value = await command<State>('state');
     configure(state.value.language, state.value.systemLanguage);
@@ -564,6 +572,7 @@ export function useDrive() {
     connected,
     waiting,
     checkRestore,
+    recoveryUpdated,
     saveLinks,
     limit,
     active,
