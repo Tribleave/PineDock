@@ -890,5 +890,8 @@
   "安装 PineDock 后可用": "Available after installing PineDock",
   "演示模式下不可用": "Unavailable in demo mode",
   "自启动设置未完成，请重试": "Couldn’t verify startup settings. Try again.",
-  "无法更改自启动，请检查安装位置和已有的启动项。": "Could not change startup settings. Check the installation and existing startup entries."
+  "无法更改自启动，请检查安装位置和已有的启动项。": "Could not change startup settings. Check the installation and existing startup entries.",
+  "等待网络连接": "Waiting for network",
+  "立即重连": "Retry now",
+  "{0} 秒后重试": "Retrying in {0}s"
 }

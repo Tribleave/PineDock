@@ -209,9 +209,10 @@ async fn perform(
         }
         "setup_folders" | "folders" | "open_location" | "item_change" | "language" | "channels"
         | "general_settings" | "links_save" | "drive_profiles" | "connection_check"
-        | "authorize" | "choose_spaces" | "remember_session" | "cancel_login" | "state"
-        | "space" | "demo" | "offline" | "list" | "cached" | "pin" | "unpin" | "evict"
-        | "preview" | "limit" | "release" | "mount" | "unmount" => &action,
+        | "authorize" | "choose_spaces" | "retry_restore" | "cancel_restore"
+        | "remember_session" | "cancel_login" | "state" | "space" | "demo" | "offline" | "list"
+        | "cached" | "pin" | "unpin" | "evict" | "preview" | "limit" | "release" | "mount"
+        | "unmount" => &action,
         _ => return Err(tr("不支持的操作").into()),
     };
     let (tx, rx) = oneshot::channel();

@@ -20,6 +20,10 @@ pub fn text(v: &Value) -> &str {
 pub fn yes(v: &Value) -> bool {
     v.as_bool().unwrap_or(false)
 }
+fn waiting(s: &Value) -> bool {
+    !yes(&s["online"])
+        && (yes(&s["restoring"]) || matches!(text(&s["restoreIssue"]), "network" | "keyring"))
+}
 pub fn num(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
@@ -119,6 +123,7 @@ impl Job {
             }
             "sync_review" => tr("正在核对同步任务"),
             "sync_apply" => tr("正在执行传输计划"),
+            "check_restore" | "retry_restore" => tr("正在恢复连接"),
             "sync_status" => tr("正在查询同步状态"),
             "sync_stop" => tr("正在关闭自动同步"),
             "notification_settings" => tr("正在保存通知偏好"),
@@ -138,6 +143,26 @@ impl Job {
         mut self,
         mut call: impl FnMut(&str, Value) -> Result<Value, String>,
     ) -> Result<Reply, String> {
+        if matches!(self.action, "check_restore" | "retry_restore") {
+            if self.action == "retry_restore" {
+                // An automatic reconnect may have just won the race.
+                let _ = call("retry_restore", json!({}));
+            }
+            let state = call("state", json!({}))?;
+            if !yes(&state["online"]) {
+                return Ok(Reply {
+                    action: self.action,
+                    state: Some(state),
+                    result: Value::Null,
+                    listing: Ok(Listing::Keep),
+                    path: self.path,
+                    view: self.view,
+                    operation_error: None,
+                });
+            }
+            self.action = "";
+            self.refresh = true;
+        }
         if matches!(self.action, "connect" | "verify_otp") {
             let mut kw = self.kw;
             if self.action == "connect" {
@@ -716,6 +741,10 @@ impl Browser {
             if std::mem::take(&mut self.mount_after_login) {
                 return Some(self.job("mount", json!({})));
             }
+            if waiting(&self.state) && self.next_signal.is_some_and(|due| due <= now) {
+                self.next_signal = Some(now + Duration::from_secs(2));
+                return Some(self.job("check_restore", json!({})));
+            }
             if self.view == View::Files && self.next_signal.is_some_and(|due| due <= now) {
                 self.next_signal = Some(now + Duration::from_secs(2));
                 return Some(self.job("folder_changes",json!({"revision":self.revision,
@@ -925,7 +954,13 @@ impl Browser {
             self.mount_after_login = false;
             self.revision = 0;
         }
-        if !yes(&self.state["online"]) || yes(&self.state["demo"]) || !yes(&self.state["perFolder"])
+        if waiting(&self.state) {
+            self.next_signal = (yes(&self.state["restoring"])
+                || self.state["restoreIssue"] == "network")
+                .then(|| Instant::now() + Duration::from_secs(2));
+        } else if !yes(&self.state["online"])
+            || yes(&self.state["demo"])
+            || !yes(&self.state["perFolder"])
         {
             self.next_signal = None;
         } else if self.next_signal.is_none() || reset {
@@ -1197,8 +1232,23 @@ impl Browser {
             }
             _ => String::new(),
         };
-        if startup
-            && (self.state["hasSaved"] == false || yes(&self.state["needsConnection"]))
+        if waiting(&self.state) {
+            self.message = if yes(&self.state["restoring"]) {
+                tr("正在恢复连接").to_owned()
+            } else {
+                format!(
+                    "{}  ·  r  {}",
+                    clean(text(&self.state["loginNotice"])),
+                    tr("立即重连")
+                )
+            };
+            if yes(&self.state["needsConnection"]) || yes(&self.state["restoring"]) {
+                warn = None;
+            }
+        } else if (startup || matches!(r.action, "check_restore" | "retry_restore"))
+            && (self.state["hasSaved"] == false
+                || yes(&self.state["needsConnection"])
+                || self.state["restoreIssue"].is_string())
             && self.state["demo"] == false
             && self.state["online"] == false
         {
@@ -1773,6 +1823,9 @@ impl Browser {
                 } else {
                     self.message = tr("暂无任务。在目标目录按 y 添加双向同步。").into();
                 }
+            }
+            Char('r') if waiting(&self.state) => {
+                return Some(self.job("retry_restore", json!({})));
             }
             Char('r') => {
                 return Some(Job {

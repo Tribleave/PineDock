@@ -139,6 +139,60 @@ fn directory_error(error: Error) -> &'static str {
     }
 }
 
+// The UI receives only translated errors. Session restoration additionally
+// needs a typed decision before converting any transport error into text.
+#[derive(Debug)]
+pub(super) enum OpenError {
+    Network(&'static str),
+    Identity(&'static str),
+    Other(String),
+}
+impl OpenError {
+    fn transport(error: Error) -> Self {
+        use io::ErrorKind::*;
+        match &error {
+            Error::Io(e)
+                if matches!(
+                    e.kind(),
+                    ConnectionRefused
+                        | ConnectionReset
+                        | ConnectionAborted
+                        | NotConnected
+                        | BrokenPipe
+                        | TimedOut
+                        | UnexpectedEof
+                        | NetworkDown
+                        | NetworkUnreachable
+                        | HostUnreachable
+                        | AddrNotAvailable
+                ) =>
+            {
+                Self::Network(safe(error))
+            }
+            Error::Timeout(_) | Error::ConnectionClosed => Self::Network(safe(error)),
+            Error::Io(e) if e.kind() == InvalidData => Self::Identity(safe(error)),
+            Error::IdentityChanged | Error::Tls(_) => Self::Identity(safe(error)),
+            _ => Self::Other(safe(error).into()),
+        }
+    }
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Network(s) | Self::Identity(s) => s.into(),
+            Self::Other(s) => s,
+        }
+    }
+}
+impl From<String> for OpenError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+impl From<&str> for OpenError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
 impl Drive {
     pub(crate) fn restrict(&mut self, allowed: &[Space], read_only: bool) {
         self.observer.restrict(allowed);
@@ -149,12 +203,36 @@ impl Drive {
         self.writes.contains_key(id)
     }
     pub(crate) fn listing(&self, space: &str, path: &str) -> Result<Vec<Node>> {
+        self.opening_listing(space, path, true)
+            .map_err(OpenError::message)
+    }
+
+    pub(super) fn opening_listing(
+        &self,
+        space: &str,
+        path: &str,
+        retry_stale: bool,
+    ) -> std::result::Result<Vec<Node>, OpenError> {
         let view = space.parse().map_err(|_| tr("空间标识无效。"))?;
-        let nodes = self
-            .runtime
-            .block_on(self.session.list_dir(view, path))
-            .map_err(directory_error)?;
-        nodes.into_iter().map(|n| self.node(view, n)).collect()
+        let list = || self.runtime.block_on(self.session.list_dir(view, path));
+        // The first directory read after suspend can find a dead pooled
+        // channel. Retry only that read, once, on a fresh channel.
+        let mut result = list();
+        if retry_stale && matches!(&result, Err(Error::ConnectionClosed))
+            || retry_stale
+                && matches!(&result, Err(Error::Io(e)) if matches!(e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof))
+        {
+            result = list();
+        }
+        let nodes = result.map_err(|error| match error {
+            Error::Server { .. } => OpenError::from(directory_error(error)),
+            other => OpenError::transport(other),
+        })?;
+        Ok(nodes
+            .into_iter()
+            .map(|n| self.node(view, n))
+            .collect::<Result<_>>()?)
     }
     fn node(&self, view: u64, n: NodeInfo) -> Result<Node> {
         Ok(Node {
@@ -183,7 +261,7 @@ impl Drive {
             password,
             otp: (!otp.is_empty()).then_some(otp),
         };
-        Self::open(p, channels, credentials, None, expected, auth_code)
+        Self::open(p, channels, credentials, None, expected, auth_code).map_err(OpenError::message)
     }
 
     pub(super) fn open(
@@ -193,7 +271,8 @@ impl Drive {
         device_uuid: Option<String>,
         expected: Option<&sproto::client::KnownServer>,
         auth_code: &mut Option<u32>,
-    ) -> Result<Option<(Self, Vec<Space>)>> {
+    ) -> std::result::Result<Option<(Self, Vec<Space>)>, OpenError> {
+        let resuming = matches!(&credentials, Credentials::Session { .. });
         let runtime = local(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -225,14 +304,20 @@ impl Drive {
                 } else {
                     tr("登录被拒绝")
                 };
-                return Err(format!("{message} (Drive {code:#06x})"));
+                return Err(format!("{message} (Drive {code:#06x})").into());
             }
-            Err(error) => return Err(safe(error).into()),
+            Err(error) => return Err(OpenError::transport(error)),
         };
         let mut observer = Observer::new(client.clone());
         let mut spaces = Vec::new();
         let mut writes = HashMap::new();
         let home = runtime.block_on(client.personal_root());
+        let home = match home {
+            Err(error) if resuming && !matches!(error, Error::InvalidConfig(_)) => {
+                return Err(OpenError::transport(error));
+            }
+            other => other,
+        };
         if let Ok(root) = &home
             && root.download_allowed
         {
@@ -247,6 +332,10 @@ impl Drive {
             })
         }
         let teams = runtime.block_on(client.list_shares());
+        let teams = match teams {
+            Err(error) if resuming => return Err(OpenError::transport(error)),
+            other => other,
+        };
         if let Ok(shares) = &teams {
             for share in shares {
                 let id = share.view_id.to_string();

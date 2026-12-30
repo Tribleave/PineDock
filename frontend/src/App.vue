@@ -312,6 +312,10 @@ async function checkFolders(reason?: Event | 'signal' | 'timer') {
 // re-reads the open tree. Leave the counter pending when a dialog intervenes.
 async function readSignal() {
   const current = state.value;
+  if (current && drive.waiting(current)) {
+    if (!document.hidden) await drive.checkRestore();
+    return;
+  }
   if (readingSignal || !current || !visibleLibrary()) return;
   readingSignal = true;
   try {
@@ -844,7 +848,7 @@ onBeforeUnmount(() => {
                 <Upload /><span>{{ t('上传文件') }}</span>
               </button>
               <button v-else-if="!state.online" class="btn primary" @click="dialog('login')">
-                <Plus />{{ t('重新连接') }}
+                <Plus />{{ drive.waiting(state) ? t('切换连接') : t('重新连接') }}
               </button>
             </template>
             <template v-else-if="writable && tab === 'all'">
@@ -872,11 +876,28 @@ onBeforeUnmount(() => {
                 <HardDrive /><span>{{ t('文件夹设置') }}</span>
               </button>
               <button class="btn primary" @click="dialog('login')">
-                <Plus />{{ state.demo ? t('连接 NAS') : state.online ? t('切换连接') : t('重新连接') }}
+                <Plus />{{
+                  state.demo
+                    ? t('连接 NAS')
+                    : state.online || drive.waiting(state)
+                      ? t('切换连接')
+                      : t('重新连接')
+                }}
               </button>
             </template>
           </div>
-          <div class="info" v-if="!state.online"><WifiOff />{{ t('离线模式') }}</div>
+          <div class="info reconnect" v-if="!state.online">
+            <WifiOff />
+            <span>{{ state.restoring ? t('正在恢复连接') : state.loginNotice || t('离线模式') }}</span>
+            <span v-if="state.retryIn">{{ t('{0} 秒后重试', state.retryIn) }}</span>
+            <button
+              v-if="drive.waiting(state)"
+              :disabled="state.restoring"
+              @click="drive.checkRestore(true)"
+            >
+              {{ t('立即重连') }}
+            </button>
+          </div>
           <div class="info" v-if="tab === 'cache'">
             <Database />{{
               t(

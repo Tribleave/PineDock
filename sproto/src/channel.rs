@@ -139,9 +139,23 @@ impl Channel {
         expected_signature: Option<&[u8]>,
     ) -> Result<Self> {
         tracing::debug!(?tls, "tcp connect");
-        let tcp = tokio::time::timeout(Duration::from_secs(12), TcpStream::connect((host, port)))
-            .await
-            .map_err(|_| Error::Timeout("TCP connect"))??;
+        // Keep DNS in the same deadline as TCP. getaddrinfo failures often
+        // have an uncategorized ErrorKind. Distinguish an unavailable resolver
+        // from a subsequent TLS or protocol failure without parsing OS text.
+        let tcp = tokio::time::timeout(Duration::from_secs(12), async {
+            let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+                .await
+                .map_err(|error| match error.kind() {
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied => {
+                        error
+                    }
+                    _ => std::io::Error::new(std::io::ErrorKind::NetworkUnreachable, error),
+                })?
+                .collect();
+            TcpStream::connect(addresses.as_slice()).await
+        })
+        .await
+        .map_err(|_| Error::Timeout("TCP connect"))??;
         tcp.set_nodelay(true)?;
 
         match tls {

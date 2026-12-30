@@ -3,6 +3,7 @@
 //! opaque keyring locator and the exact set of active mount identities.
 //! Credentials never enter the app protocol or the preferences file.
 use super::*;
+use source::OpenError;
 use sproto::client::{Credentials, KnownServer};
 use std::{
     io::{Read, Write},
@@ -134,7 +135,7 @@ impl Ticket {
         })
     }
 
-    fn reopen(mut self, prefs: &Settings) -> Result<Ready> {
+    fn reopen(mut self, prefs: &Settings) -> std::result::Result<Ready, OpenError> {
         let profile = prefs.last.as_ref().ok_or(tr(LOGIN))?;
         if self.account != fingerprint(&prefs.last)?
             || self.device.is_empty()
@@ -173,7 +174,7 @@ impl Ticket {
         if prefs.scoped() {
             links::validate_modes(&prefs.links, &prefs.spaces, |id| drive.granted(id))?;
         }
-        let roots = drive.listing(&prefs.space, "/")?;
+        let roots = drive.opening_listing(&prefs.space, "/", false)?;
         let source = Source::Drive(Arc::new(drive));
         let saved = prefs.remember.as_ref().ok_or(tr(LOGIN))?;
         let mut changed = HashSet::new();
@@ -183,8 +184,12 @@ impl Ticket {
             }
             let key = folder_key(link)?;
             if let Some(original) = saved.folders.get(&key) {
-                if identify(&source, link).as_ref().ok() != Some(original) {
-                    changed.insert(key);
+                match identify(&source, link) {
+                    Ok(id) if &id == original => {}
+                    Err(e @ (OpenError::Network(_) | OpenError::Identity(_))) => return Err(e),
+                    _ => {
+                        changed.insert(key);
+                    }
                 }
             } else {
                 // A non-root mapping without an identity cannot be restored.
@@ -205,9 +210,31 @@ struct Ready {
     changed: HashSet<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Issue {
+    Network,
+    Login,
+    Identity,
+    Keyring,
+}
+impl Issue {
+    fn notice(self) -> &'static str {
+        match self {
+            Self::Network => "等待网络连接",
+            Self::Login => LOGIN,
+            Self::Identity => "服务器身份或证书与记录不符。请核对地址和证书。",
+            Self::Keyring => KEYRING,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Restore {
-    worker: Option<(Receiver<std::result::Result<Ready, &'static str>>, Instant)>,
+    worker: Option<(Receiver<std::result::Result<Ready, Issue>>, Instant)>,
+    retry_at: Option<Instant>,
+    failures: usize,
+    pub(super) issue: Option<Issue>,
     pub(super) notice: Option<&'static str>,
 }
 impl Restore {
@@ -215,8 +242,21 @@ impl Restore {
         self.worker.is_some()
     }
     pub(super) fn cancel(&mut self) {
-        self.worker = None;
-        self.notice = None;
+        *self = Self::default();
+    }
+    pub(super) fn retry_in(&self) -> Option<u64> {
+        self.retry_at
+            .map(|t| t.saturating_duration_since(Instant::now()).as_secs() + 1)
+    }
+    fn failed(&mut self, issue: Issue) {
+        self.notice = Some(issue.notice());
+        self.issue = Some(issue);
+        self.retry_at = None;
+        if issue == Issue::Network {
+            let seconds = [2, 5, 10, 20, 40].get(self.failures).copied().unwrap_or(60);
+            self.failures = self.failures.saturating_add(1);
+            self.retry_at = Some(Instant::now() + Duration::from_secs(seconds));
+        }
     }
 }
 
@@ -224,9 +264,14 @@ fn folder_key(link: &links::Link) -> Result<String> {
     fingerprint(&(&link.space, &link.path))
 }
 
-fn identify(source: &Source, link: &links::Link) -> Result<String> {
+fn identify(source: &Source, link: &links::Link) -> std::result::Result<String, OpenError> {
     let (parent, name) = link.path.rsplit_once('/').ok_or(tr(MOUNT))?;
-    let rows = source.listing(&link.space, if parent.is_empty() { "/" } else { parent })?;
+    let parent = if parent.is_empty() { "/" } else { parent };
+    check_path(parent)?;
+    let Source::Drive(drive) = source else {
+        return Err(tr(MOUNT).into());
+    };
+    let rows = drive.opening_listing(&link.space, parent, false)?;
     let mut matches = rows.iter().filter(|row| row.name == name);
     let row = matches
         .next()
@@ -235,7 +280,7 @@ fn identify(source: &Source, link: &links::Link) -> Result<String> {
     if matches.next().is_some() {
         return Err(tr(MOUNT).into());
     }
-    fingerprint(&row.id)
+    Ok(fingerprint(&row.id)?)
 }
 
 fn mount_key(link: &links::Link, point: &Path) -> Result<String> {
@@ -276,7 +321,7 @@ impl App {
                 let old = settings.remember.as_ref().and_then(|b| b.folders.get(&id));
                 let verified = match old {
                     Some(value) => value.clone(),
-                    None => identify(&source, link)?,
+                    None => identify(&source, link).map_err(OpenError::message)?,
                 };
                 folders.insert(id, verified);
             }
@@ -389,34 +434,68 @@ impl App {
         let Some(saved) = prefs.remember.clone() else {
             return Ok(());
         };
+        self.resume.retry_at = None;
         let (tx, rx) = mpsc::channel();
         self.resume.worker = Some((rx, Instant::now()));
         thread::spawn(move || {
             let attempt = || {
-                let bytes = keyring("lookup", &saved.key, None).map_err(|_| KEYRING)?;
-                let secret: Ticket = serde_json::from_slice(&bytes).map_err(|_| LOGIN)?;
-                secret.reopen(&prefs).map_err(|_| LOGIN)
+                let bytes = keyring("lookup", &saved.key, None).map_err(|_| Issue::Keyring)?;
+                let secret: Ticket = serde_json::from_slice(&bytes).map_err(|_| Issue::Login)?;
+                secret.reopen(&prefs).map_err(|error| match error {
+                    OpenError::Network(_) => Issue::Network,
+                    OpenError::Identity(_) => Issue::Identity,
+                    OpenError::Other(_) => Issue::Login,
+                })
             };
             let _ = tx.send(attempt());
         });
         Ok(())
     }
 
+    pub(super) fn retry_restore(&mut self) -> Result<()> {
+        let eligible = {
+            let e = self.lock()?;
+            matches!(e.source, Source::Offline) && e.settings.remember.is_some()
+        };
+        if !matches!(self.resume.issue, Some(Issue::Network | Issue::Keyring))
+            || self.resume.busy()
+            || self.mount.running()
+            || !eligible
+        {
+            return Err(tr(LOGIN).into());
+        }
+        self.begin_restore()
+    }
+
     pub(super) fn finish_restore(&mut self) {
         let Some((rx, started)) = &self.resume.worker else {
+            if self
+                .resume
+                .retry_at
+                .is_some_and(|when| Instant::now() >= when)
+                && self.retry_restore().is_err()
+            {
+                self.resume.cancel();
+            }
             return;
         };
         let result = match rx.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) if started.elapsed() < Duration::from_secs(45) => return,
-            Err(_) => Err(LOGIN),
+            Err(TryRecvError::Empty) => Err(Issue::Network),
+            Err(TryRecvError::Disconnected) => Err(Issue::Login),
         };
-        self.resume.cancel();
-        self.resume.notice = match result {
-            Err(message) => Some(message),
-            Ok(ready) => self.reactivate(ready).err(),
-        };
-        if let Some(message) = self.resume.notice
+        self.resume.worker = None;
+        let previous = self.resume.notice;
+        match result {
+            Err(issue) => self.resume.failed(issue),
+            Ok(ready) => {
+                self.resume.cancel();
+                self.resume.notice = self.reactivate(ready).err();
+            }
+        }
+        if self.resume.notice != previous
+            && let Some(message) = self.resume.notice
             && let Ok(mut e) = self.lock()
         {
             e.log(tr(message));

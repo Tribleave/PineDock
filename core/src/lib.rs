@@ -827,6 +827,10 @@ impl App {
     }
 
     pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
+        if action == "cancel_restore" {
+            self.resume.cancel();
+            return Ok(json!({}));
+        }
         self.finish_restore();
         if matches!(
             action,
@@ -871,6 +875,10 @@ impl App {
             return Err(tr("请先卸载当前空间，再切换连接。").into());
         }
         match action {
+            "retry_restore" => {
+                self.retry_restore()?;
+                Ok(json!({}))
+            }
             "remember_session" => {
                 self.remember_session(kw["enabled"].as_bool().ok_or(tr("操作参数不完整。"))?)?;
                 Ok(json!({}))
@@ -1055,6 +1063,8 @@ impl App {
                     value["remembered"] =
                         json!(engine.settings.remember.is_some() && !engine.demo());
                     value["restoring"] = json!(self.resume.busy());
+                    value["restoreIssue"] = json!(self.resume.issue);
+                    value["retryIn"] = json!(self.resume.retry_in());
                     value["loginNotice"] = json!(self.resume.notice.map(i18n::tr));
                     let (watching, received) = engine.source.observation_status();
                     value["folderWatch"] = json!({"watching":watching,"received":received});

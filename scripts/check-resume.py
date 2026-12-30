@@ -7,6 +7,7 @@ from pathlib import Path
 import runpy
 import subprocess as sp
 import tempfile
+import time
 
 tests = runpy.run_path(str(Path(__file__).with_name("check-connect.py")))
 TOKEN = "test-session-continuation-only"
@@ -23,8 +24,20 @@ class Peer(tests["Peer"]):
         self.device = None
         self.replaced = False
         self.list_error = None
+        self.reject = False
+        self.rejected = 0
+        self.drop_listing = False
+
+    def verify_request(self, request, addr):
+        if self.reject:
+            self.rejected += 1
+            return False
+        return True
 
     def serve(self, command, request):
+        if self.drop_listing and request.get("action") == "list":
+            self.drop_listing = False
+            return None
         if self.list_error and request.get("action") == "list":
             return dict(error=dict(code=self.list_error, reason="private details"))
         if command == 0x19 and request.get("session"):
@@ -132,6 +145,8 @@ def check():
             s = settled(call)
             assert not s["online"] and not s["mounted"] and s["loginNotice"]
             assert peer.reused == before
+            assert s["restoreIssue"] == "identity" and s["retryIn"] is None
+            call("retry_restore", error=True)
         peer.identity = old
         for problem in ["moved", "restricted", "revoked"]:
             setattr(peer, problem, True)
@@ -140,6 +155,8 @@ def check():
                     s = settled(call)
                     check_clean(s)
                     assert not s["online"] and not s["mounted"] and s["loginNotice"]
+                    assert s["restoreIssue"] == "login" and s["retryIn"] is None
+                    call("retry_restore", error=True)
             finally:
                 setattr(peer, problem, False)
         print("OK changed server, remapped space, revoked grant and expired session stay offline.")
@@ -158,6 +175,70 @@ def check():
             assert len(peer.commands) == before
         print("OK explicit forget leaves configuration intact and makes no request on restart.")
 
+
+
+def reconnect():
+    wait = tests["fx"]["wait_for"]
+    with tests["setup"](True, Peer) as (peer, env, _, home):
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        with tests["service"](env) as call:
+            tests["authenticate"](call, peer)
+            links = [dict(space="9", path="/", mode="lazy", name="Personal"),
+                     dict(space="10", path="/", mode="mount", name="Studio")]
+            call("choose_spaces", ids=["9", "10"], folders=links, readOnly=False, remember=True)
+            call("mount", folder=0)
+        # No GUI or terminal is connected while Wi-Fi comes back.
+        peer.reject = True
+        root = home / "data/pinedock-v2"
+        daemon = sp.Popen([APP, "--daemon"], env=env)
+        def status():
+            return json.loads(sp.check_output([APP, "--status"], env=env, timeout=10))
+        try:
+            wait((root / "service.sock").is_socket)
+            wait(lambda: peer.rejected > 0 and not status()["restoring"], timeout=25)
+            s = status()
+            assert not s["online"] and s["remembered"] and not s["attached"]
+            assert s["restoreIssue"] == "network" and 0 < s["retryIn"] <= 3
+            wait(lambda: peer.rejected >= 2 and not status()["restoring"], timeout=8)
+            assert 2 < status()["retryIn"] <= 6
+            peer.reject = False
+            wait(lambda: (home/"PineDock/Personal").is_mount(), timeout=12)
+            s = status()
+            assert s["online"] and not s["attached"] and s["retryIn"] is None
+            assert [x["mounted"] for x in s["locations"]] == [True, False]
+        finally:
+            peer.reject = False
+            if (root/"service.sock").is_socket():
+                sp.run([APP, "--stop-daemon"], env=env, check=True, timeout=12)
+            daemon.wait(timeout=12)
+        with tests["service"](env) as call:
+            s = settled(call)
+            assert s["online"]
+            # Model a half-open channel after sleep. Only a read may be retried.
+            peer.drop_listing = True
+            call("list", path="/", refresh=True)
+            assert not peer.drop_listing and call("state")["online"]
+            call("retry_restore", error=True)
+        for stage in ["reject", "list_team_folder", "list"]:
+            peer.reject = stage == "reject"
+            peer.unavailable = {stage}
+            with tests["service"](env) as call:
+                s = settled(call)
+                assert not s["online"] and s["restoreIssue"] == "network" and s["retryIn"]
+                peer.reject = False
+                peer.unavailable.clear()
+                call("retry_restore")
+                assert settled(call)["online"]
+        peer.reject = True
+        with tests["service"](env) as call:
+            assert settled(call)["retryIn"]
+            call("offline")
+            peer.reject = False
+            time.sleep(2.5)
+            s = call("state")
+            assert not s["online"] and not s["retryIn"] and not s["mounted"]
+        assert peer.auths == 1 and not peer.transfers
+        print("OK network backoff, wake-up read, manual retry, offline override and exact mounts.")
 
 
 def subfolders():
@@ -294,7 +375,7 @@ def main():
         sp.run(["dbus-run-session", "--", "bash", "-eu", "-c", r"""
             printf %s ephemeral-test | gnome-keyring-daemon --unlock --components=secrets \
                 --control-directory="$GNOME_KEYRING_CONTROL" >/dev/null
-            exec python3 -I -B -c 'import runpy,sys;ctx=runpy.run_path(sys.argv[1]);ctx["check"]();ctx["subfolders"]();ctx["upgrade"]()' "$1"
+            exec python3 -I -B -c 'import runpy,sys;ctx=runpy.run_path(sys.argv[1]);ctx["reconnect"]();ctx["check"]();ctx["subfolders"]();ctx["upgrade"]()' "$1"
         """, "pinedock-test", str(Path(__file__).resolve())], env=env, check=True, timeout=180)
 
 

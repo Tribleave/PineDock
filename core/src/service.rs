@@ -405,6 +405,8 @@ fn accept(
                     "online",
                     "remembered",
                     "restoring",
+                    "restoreIssue",
+                    "retryIn",
                     "demo",
                     "mounted",
                     "notifications",

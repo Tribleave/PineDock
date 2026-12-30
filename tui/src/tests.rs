@@ -53,6 +53,34 @@ fn saved_server_without_offline_index_opens_login_once() {
 }
 
 #[test]
+fn temporary_failure_waits_for_network_without_password_form() {
+    let mut b = Browser::default();
+    let start = b.job("", json!({})).execute(|action, _| match action {
+        "list" => Err("no index".into()),
+        "state" => Ok(
+            json!({"hasSaved":true,"needsConnection":true,"online":false,"demo":false,
+            "remembered":true,"restoreIssue":"network","loginNotice":"Waiting"}),
+        ),
+        _ => panic!("unexpected {action}"),
+    });
+    b.complete(start);
+    assert!(b.dialog.is_none() && !b.error && b.message.contains("Waiting"));
+    let retry = key(&mut b, Char('r')).unwrap();
+    assert_eq!(retry.action, "retry_restore");
+    let job = b
+        .automatic_job(std::time::Instant::now() + std::time::Duration::from_secs(3))
+        .unwrap();
+    assert_eq!(job.action, "check_restore");
+    b.complete(job.execute(|action, _| match action {
+        "list" => Ok(json!({"entries":[{"name":"test","path":"/test"}]})),
+        "state" => Ok(json!({"online":true,"demo":false})),
+        _ => panic!("unexpected {action}"),
+    }));
+    assert!(b.dialog.is_none() && b.state["online"] == true);
+    assert_eq!(b.entries.len(), 1);
+}
+
+#[test]
 fn hidden_login_both_secrets_are_masked() {
     let mut b = browser();
     key(&mut b, Char('c'));

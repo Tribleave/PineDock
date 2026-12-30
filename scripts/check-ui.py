@@ -48,6 +48,8 @@ cases = [
     ("ui-start.js", 780, 700),
     ("ui-start.js", 800, 700),
     ("ui-start.js", 810, 700),
+    ("ui-start.js", 500, 600),
+    ("ui-start.js", 480, 660),
     ("ui-connect.js", 212, 480),
     ("ui-connect.js", 225, 921),
     ("ui-connect.js", 375, 720),
