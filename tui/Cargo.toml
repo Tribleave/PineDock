@@ -12,7 +12,7 @@ serde={version="1",features=["derive"]}
 pinedock-core={path="../core"}
 ratatui="0.29"
 crossterm="0.28"
-base64="0.22"
+base64="0.23"
 chrono="0.4"
 ksni={version="0.4", features=["blocking"]}
 unicode-width="0.2"
