@@ -1,6 +1,8 @@
-# Optional systemd user unit for the default per-user installation.
+# Optional user unit for a graphical login.
 [Unit]
 Description=PineDock sync service
+PartOf=graphical-session.target
+After=graphical-session-pre.target
 
 [Service]
 Type=simple
@@ -9,4 +11,4 @@ UMask=0077
 TimeoutStopSec=35min
 
 [Install]
-WantedBy=default.target
+WantedBy=graphical-session.target

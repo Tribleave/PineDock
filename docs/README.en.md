@@ -30,6 +30,8 @@ To add a desktop entry and `~/.local/bin/pinedock`, run `./packaging/install.sh`
 
 Run `./packaging/install.sh --upgrade` from the new build as the same user. This requires Python 3 and, for mounted folders, `fuser` from psmisc. Close open files and finish sync jobs first. The installer checks the current installation, keeps the previous files and a preferences backup, and restarts the service if it was running. Mounts briefly disconnect. When upgrading from 0.9.2, sign in once more.
 
+After installation, turn on **Start at login** in [Preferences → General](autostart.en.png). PineDock will run in the background when you sign in to your Linux desktop. Turning it off leaves the current mounts running. Use `pinedock --autostart on`, `off` or `status` from a terminal.
+
 Select [**Stay signed in**](stay-signed-in.en.png) to let PineDock store its session in your Linux Secret Service keyring via `/usr/bin/secret-tool`. Passwords and verification codes are never saved. Toggle this in Preferences or press `Shift+K` in the terminal. Restarting restores eligible on-demand mounts. Expired sessions require a fresh sign-in. Full sync jobs require separate approval.
 
 ### Connect to your NAS

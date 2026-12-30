@@ -21,6 +21,22 @@ type Response = Result<Value, String>;
 struct Job(String, Value, oneshot::Sender<Response>);
 struct Client(Sender<Job>);
 
+fn autostart(args: &Value, demo: bool) -> Response {
+    let change = if args == &json!({}) {
+        None
+    } else {
+        let enabled = args["enabled"].as_bool().ok_or(tr("请求格式无效"))?;
+        if args != &json!({"enabled": enabled}) {
+            return Err(tr("请求格式无效").into());
+        }
+        Some(enabled)
+    };
+    if demo {
+        return Ok(json!({"backend":"demo"}));
+    }
+    pinedock_core::autostart::configure(change)
+}
+
 fn local_path(path: &Path) -> Result<&str, String> {
     path.to_str()
         .filter(|_| path.is_absolute())
@@ -125,7 +141,7 @@ async fn perform(
         {
             &action
         }
-        "notification_settings" => &action,
+        "notification_settings" | "autostart" => &action,
         "save" => {
             let file = kw["path"]
                 .as_str()
@@ -295,6 +311,8 @@ fn run() -> Result<(), String> {
             }
             let mut result = if action == "quit_background" && !demo {
                 service::stop(&root).map(|()| json!({}))
+            } else if action == "autostart" {
+                autostart(&kw, demo)
             } else if action == "remember_folder" {
                 selection.remember(kw)
             } else if matches!(action.as_str(), "choose_spaces" | "links_save") {
@@ -380,6 +398,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_startup_accepts_only_a_boolean_or_query_and_leaves_demo_unchanged() {
+        for invalid in [
+            json!({"enabled":"on"}),
+            json!({"enabled":1}),
+            json!({"enabled":null}),
+            json!({"enabled":true,"path":"/tmp/other"}),
+            json!({"exec":"other"}),
+            json!([]),
+        ] {
+            assert!(autostart(&invalid, true).is_err());
+        }
+        for valid in [json!({}), json!({"enabled":false}), json!({"enabled":true})] {
+            assert_eq!(autostart(&valid, true).unwrap(), json!({"backend":"demo"}));
+        }
+    }
 
     #[test]
     fn local_transfer_paths_only_come_from_the_native_picker() {

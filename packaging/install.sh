@@ -18,7 +18,7 @@ case "$launcher" in
     *[$'\n\r\t"\\`$%=']*) die "主目录中含桌面启动器无法安全识别的字符，请直接运行程序。" "The desktop launcher cannot safely use this home path. Run the program directly." ;;
 esac
 for file in pinedock-linux bin/pinedock-desktop bin/pinedock-tui assets/pinedock.svg \
-            packaging/pinedock.desktop LICENSE sproto/LICENSE sproto/LICENSE-drive-native; do
+            packaging/pinedock.desktop packaging/pinedock.service LICENSE sproto/LICENSE sproto/LICENSE-drive-native; do
     [[ -f $file && ! -L $file ]] || die "缺少 $file，请使用完整的发行包或先构建。" "Missing $file. Download a complete release or build the project first."
 done
 mkdir -p -- "$local_base/lib"
@@ -48,6 +48,17 @@ while IFS= read -r line; do
         printf '%s\n' "$line"
     fi
 done < "$tree/packaging/pinedock.desktop" > "$tree/pinedock.desktop"
+# Kept inside the replaceable installation. Opting in links this file from
+# XDG_CONFIG_HOME on desktops without a systemd graphical session.
+cat > "$tree/pinedock-autostart.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=PineDock
+Exec="$launcher" --daemon
+Icon=$app/assets/pinedock.svg
+Terminal=false
+StartupNotify=false
+EOF
 (
     cd -- "$tree"
     # This identifies the manifest format shared by 0.9 and newer clients.

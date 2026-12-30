@@ -37,6 +37,23 @@ if (( ${#candidates[@]} )); then
     done < <(printf '%s\0' "${candidates[@]}" | xargs -0 -r sha256sum --zero --)
     (( index == ${#candidates[@]} )) || die "文件读取不完整，未卸载。" "Could not read all files. Uninstall cancelled."
 fi
+# Registration is opt-in. Keep regular files, other destinations and manual units.
+config=${XDG_CONFIG_HOME:-$HOME/.config}
+[[ $config == /* ]] || config=$HOME/.config
+reload_unit=0
+remove_registration() {
+    if [[ -L $1 && $(readlink -- "$1") == "$2" ]]; then
+        unlink -- "$1"
+        if [[ $2 == "$app/packaging/pinedock.service" ]]; then reload_unit=1; fi
+    fi
+}
+remove_registration "$config/autostart/pinedock.desktop" "$app/pinedock-autostart.desktop"
+for relative in graphical-session.target.wants/pinedock.service pinedock.service; do
+    remove_registration "$config/systemd/user/$relative" "$app/packaging/pinedock.service"
+done
+if (( reload_unit )) && [[ -n ${XDG_RUNTIME_DIR:-} ]]; then
+    timeout 4 systemctl --user daemon-reload >/dev/null 2>&1 || true
+fi
 for i in "${!links[@]}"; do
     link=${links[i]}
     if [[ -L $link && $(readlink -- "$link") == "${targets[i]}" ]]; then

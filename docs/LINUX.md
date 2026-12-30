@@ -52,6 +52,8 @@ PineDock 通过用户会话 D-Bus 的 [freedesktop 通知接口](https://specifi
 
 桌面启动时自动运行用户后台。关窗后，支持 StatusNotifierItem 的面板会继续显示松树图标。在 Caelestia 的侧栏将指针停在图标上即可选目录。其他桌面的菜单手势取决于面板。点目录时使用 `xdg-open`，未安装该命令时尝试 `gio open`。文件管理器使用系统对 `inode/directory` 的默认关联，可用 `xdg-mime query default inode/directory` 检查。
 
+**开机自启动（0.10 开发版）**　安装后在「偏好设置 → 常规」开启。登录图形桌面时，PineDock 在后台启动。若需同时恢复选中的按需挂载，请开启「保持登录」。[终端命令与启动项位置](SYNC.md#登录桌面时启动)
+
 没有托盘也能从应用菜单再次打开客户端。登录页点 PineDock 标志，文件库点当前空间，均可选择「退出 PineDock」。升级前先保存并关闭正在编辑的文件。桌面端与同一目录的终端程序共同提供后台，请保留完整安装。
 
 ### 独立验证

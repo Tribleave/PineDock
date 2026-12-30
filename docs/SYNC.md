@@ -68,15 +68,19 @@ nohup ./pinedock-linux --daemon </dev/null >/dev/null 2>&1 &
 ./pinedock-linux --stop-daemon
 ```
 
-如果已经通过 `make install` 安装到用户默认目录，也可选用 [systemd 用户单元](../packaging/pinedock.service)。以下命令在用户登录时启动本地服务。0.10 开发版可用系统密钥环恢复登录和原有按需挂载。全量任务仍需手动启动。
+### 登录桌面时启动
+
+0.10 开发版安装到当前用户后，可在「偏好设置 → 常规」开启「开机自启动」。默认关闭。登录 Linux 图形桌面时只启动后台，主窗口保持关闭。关闭开关保留当前会话和挂载。
 
 ```sh
-install -Dm644 packaging/pinedock.service ~/.config/systemd/user/pinedock.service
-systemctl --user daemon-reload
-systemctl --user enable --now pinedock.service
+pinedock --autostart status
+pinedock --autostart on
+pinedock --autostart off
 ```
 
-卸载前先用 `systemctl --user disable --now pinedock.service` 停止该单元。服务持有登录会话和已确认的任务，退出界面本身不会注销。[原地升级](LINUX.md#原地升级)会尝试重新启动原来的用户服务。密码和全量任务的自动执行许可不会保存。重新配对相同目录时可继续使用先前的基准、冲突记录和事件检查点。
+在运行 `graphical-session.target` 的桌面上，PineDock 注册 [systemd 用户服务](../packaging/pinedock.service)。其他桌面使用 `$XDG_CONFIG_HOME/autostart/pinedock.desktop`。未设置 `XDG_CONFIG_HOME` 时使用 `~/.config`。已有同名手动配置时，开关显示「由其他启动项管理」。[原地升级](LINUX.md#原地升级)保留选择，卸载仅移除 PineDock 创建的链接。
+
+「保持登录」单独控制密钥环会话和按需挂载恢复。全量任务仍需手动启动。重新配对相同目录时可继续使用先前的基准、冲突记录和事件检查点。
 
 ## 如何判断变更
 

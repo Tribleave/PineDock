@@ -203,6 +203,8 @@ def upgrade():
         version = sp.check_output([app, "--version"], env=env, text=True).split()[-1]
         def status():
             return json.loads(sp.check_output([app, "--status"], env=env, timeout=15))
+        def autostart(action):
+            return json.loads(sp.check_output([app, "--autostart", action], env=env, timeout=15))
         def update(ok):
             result = sp.run([install, "--upgrade"], env=env, capture_output=True, text=True, timeout=80)
             assert (result.returncode == 0) == ok, (result.stdout, result.stderr)
@@ -226,6 +228,11 @@ def upgrade():
             wait(lambda: not status()["attached"])
             assert mounted() and status()["remembered"]
             prefs = (data/"preferences.json").read_bytes()
+            # This private bus has no graphical systemd target. Enable XDG
+            # without restarting or writing anything to the NAS or keyring.
+            assert autostart("on") == {"backend": "xdg", "enabled": True}
+            assert mounted() and daemon.poll() is None
+            assert prefs == (data/"preferences.json").read_bytes()
             inode = (app.resolve()).stat().st_ino
             pending = data/"pending"/"edit-sample"
             pending.mkdir(parents=True, exist_ok=False)
@@ -248,7 +255,10 @@ def upgrade():
             assert prefs == (data/"preferences.json").read_bytes()
             assert app.resolve().stat().st_ino != inode
             assert peer.auths == 1 and len(peer.transfers) == prior
-            print("OK managed package exchange, draft and open-handle guards, both mounts resumed.")
+            assert autostart("status") == {"backend": "xdg", "enabled": True}
+            assert autostart("off") == {"backend": "off", "enabled": False}
+            assert mounted() and status()["remembered"]
+            print("OK managed package exchange, opt-in login startup, draft and open-handle guards, both mounts resumed.")
             # Build a temporary release that passes version checks but fails
             # during daemon startup. The real build and personal HOME stay intact.
             previous = app.resolve().stat().st_ino

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t, locale } from './i18n';
-import { onBeforeUnmount, ref, computed } from 'vue';
+import { onBeforeUnmount, onMounted, ref, computed } from 'vue';
 import {
   Bell,
   BellRing,
@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Moon,
   Palette,
+  Power,
   RefreshCw,
   Settings2,
   KeyRound,
@@ -39,6 +40,57 @@ const night = defineModel<boolean>('night', { required: true });
 const limit = defineModel<number>('limit', { required: true });
 const channels = defineModel<number>('channels', { required: true });
 const alerts = ref(false);
+type Startup = {
+  backend: 'off' | 'systemd' | 'xdg' | 'external' | 'portable' | 'demo';
+  enabled?: boolean;
+};
+const startup = ref<Startup>();
+const changing = ref(false);
+const startupError = ref(false);
+const startupDetail = computed(() => {
+  if (startupError.value) return t('自启动设置未完成，请重试');
+  switch (startup.value?.backend) {
+    case 'external':
+      return t('由其他启动项管理');
+    case 'portable':
+      return t('安装 PineDock 后可用');
+    case 'demo':
+      return t('演示模式下不可用');
+    default:
+      return t('登录桌面后在后台运行');
+  }
+});
+async function loadStartup(enabled?: boolean) {
+  if (changing.value) return;
+  changing.value = true;
+  startupError.value = false;
+  try {
+    startup.value = await command<Startup>('autostart', enabled === undefined ? {} : { enabled });
+  } catch {
+    // Re-read the registration after a failed change. The preference belongs
+    // to the desktop session and can be modified outside this process.
+    startupError.value = true;
+    if (enabled === undefined) {
+      startup.value = undefined;
+    } else {
+      try {
+        startup.value = await command<Startup>('autostart');
+      } catch {
+        startup.value = undefined;
+      }
+    }
+  } finally {
+    changing.value = false;
+  }
+}
+function readStartup() {
+  if (!alerts.value) void loadStartup();
+}
+onMounted(() => {
+  readStartup();
+  window.addEventListener('focus', readStartup);
+});
+onBeforeUnmount(() => window.removeEventListener('focus', readStartup));
 const draft = ref({ ...props.notifications });
 const rows = computed(
   () =>
@@ -84,6 +136,7 @@ function select(show: boolean) {
   cancel();
   alerts.value = show;
   if (show) void refresh();
+  else readStartup();
 }
 function checkNow() {
   cancel();
@@ -99,57 +152,85 @@ function checkNow() {
       <button :aria-pressed="alerts" @click="select(true)"><Bell />{{ t('通知与更新') }}</button>
     </div>
     <form v-show="!alerts" @submit.prevent="emit('general')">
-      <label
-        >{{ t('缓存上限（GiB）')
-        }}<input
+      <div class="number-option">
+        <label for="cache-limit">{{ t('缓存上限（GiB）') }}</label>
+        <input
+          id="cache-limit"
+          aria-describedby="cache-usage"
           v-model.number="limit"
           type="number"
           step="any"
           :min="1 / 1024 ** 3"
           max="1048576"
           required
-      /></label>
-      <p>
-        {{ t('所有空间') }} {{ bytes(stats.total ?? stats.used) }} {{ t('· 当前空间') }}
-        {{ bytes(stats.used) }} {{ t('· 已固定') }}
-        {{ bytes(stats.pinned) }}
-      </p>
-      <div class="channel-title">
-        <label for="channel-count">{{ t('常规连接数') }} · {{ policy.min }}–{{ policy.max }}</label>
-        <button
-          type="button"
-          class="reset-pool"
-          @click="channels = policy.default"
-          :disabled="channels === policy.default"
-        >
-          {{ t('恢复默认值 {0}', policy.default) }}
-        </button>
+        />
+        <p id="cache-usage">
+          {{ t('所有空间') }} {{ bytes(stats.total ?? stats.used) }} {{ t('· 当前空间') }}
+          {{ bytes(stats.used) }} {{ t('· 已固定') }}
+          {{ bytes(stats.pinned) }}
+        </p>
       </div>
-      <input
-        id="channel-count"
-        type="number"
-        step="1"
-        :min="policy.min"
-        :max="policy.max"
-        required
-        v-model.number="channels"
-        aria-describedby="pool-help"
-      />
-      <p id="pool-help" aria-live="polite">
-        <template v-if="Number.isInteger(channels) && channels >= policy.min && channels <= policy.max">
-          {{
-            t(
-              '共享上限 · 并发传输 {0} 个文件 · 目录预留 {1} 个连接',
-              channels - policy.reserved,
-              policy.reserved,
-            )
-          }}
-          <span class="pool-status" v-if="activeChannels && activeChannels !== channels">{{
-            t('当前 {0} · 重连后生效', activeChannels)
-          }}</span>
-        </template>
-        <span v-else class="pool-status">{{ t('常规连接数应在 3 到 16 之间。') }}</span>
-      </p>
+      <div class="number-option">
+        <div class="channel-title">
+          <label for="channel-count">{{ t('常规连接数') }} · {{ policy.min }}–{{ policy.max }}</label>
+          <button
+            type="button"
+            class="reset-pool"
+            @click="channels = policy.default"
+            :disabled="channels === policy.default"
+          >
+            {{ t('恢复默认值 {0}', policy.default) }}
+          </button>
+        </div>
+        <input
+          id="channel-count"
+          type="number"
+          step="1"
+          :min="policy.min"
+          :max="policy.max"
+          required
+          v-model.number="channels"
+          aria-describedby="pool-help"
+        />
+        <p id="pool-help" aria-live="polite">
+          <template
+            v-if="Number.isInteger(channels) && channels >= policy.min && channels <= policy.max"
+          >
+            {{
+              t(
+                '共享上限 · 并发传输 {0} 个文件 · 目录预留 {1} 个连接',
+                channels - policy.reserved,
+                policy.reserved,
+              )
+            }}
+            <span class="pool-status" v-if="activeChannels && activeChannels !== channels">{{
+              t('当前 {0} · 重连后生效', activeChannels)
+            }}</span>
+          </template>
+          <span v-else class="pool-status">{{ t('常规连接数应在 3 到 16 之间。') }}</span>
+        </p>
+      </div>
+      <button
+        type="button"
+        class="notice-option startup-option"
+        role="switch"
+        :aria-label="t('开机自启动')"
+        :aria-checked="!!startup?.enabled"
+        :aria-busy="changing"
+        aria-describedby="startup-detail"
+        :disabled="!!busy || changing || (startup?.enabled === undefined && !startupError)"
+        @click="loadStartup(startup?.enabled === undefined ? undefined : !startup.enabled)"
+      >
+        <Power />
+        <span>
+          <b>{{ t('开机自启动') }}</b>
+          <small id="startup-detail" aria-live="polite" :class="{ warn: startupError }">{{
+            startupDetail
+          }}</small>
+        </span>
+        <i v-if="startup?.enabled !== undefined" aria-hidden="true"></i>
+        <RefreshCw v-else-if="startupError" aria-hidden="true" />
+      </button>
       <button
         v-if="online || remembered"
         type="button"
@@ -239,8 +320,32 @@ function checkNow() {
   justify-content: space-between;
   gap: 8px;
 }
-.channel-title label {
+.number-option {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 106px;
+  align-items: center;
+  gap: 3px 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.number-option label {
   margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.number-option input {
+  grid-area: 1 / 2 / 3;
+  min-width: 0;
+  margin: 0;
+}
+.number-option p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.preferences .pref {
+  margin: 14px 0;
 }
 .reset-pool {
   color: var(--accent);
@@ -292,7 +397,7 @@ function checkNow() {
   border-bottom: 1px solid var(--line);
   border-radius: 0;
 }
-.notice-option:nth-child(3) {
+form:last-child .notice-option:nth-child(3) {
   border: 0;
 }
 .notice-option svg {
@@ -348,7 +453,8 @@ function checkNow() {
 .release-info .newer {
   color: var(--good);
 }
-.release-info .warn {
+.release-info .warn,
+.startup-option .warn {
   color: var(--warn);
 }
 .notice-tools button {
@@ -378,6 +484,17 @@ function checkNow() {
   }
 }
 @media (max-width: 440px) {
+  .number-option {
+    grid-template-columns: minmax(0, 1fr) 94px;
+    gap: 6px 10px;
+  }
+  .number-option input {
+    grid-row: 1;
+    padding-inline: 8px;
+  }
+  .number-option p {
+    grid-column: 1 / -1;
+  }
   .setting-tabs,
   .notice-tools,
   .release-info,
