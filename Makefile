@@ -52,6 +52,7 @@ check-mount:
 	python3 scripts/check-connect.py --mount
 	python3 scripts/check-mount.py
 	python3 scripts/check-lazy.py
+	python3 scripts/check-editors.py
 
 check-kio:
 	cmake -S scripts/kio -B "$(CARGO_TARGET_DIR)/kio"

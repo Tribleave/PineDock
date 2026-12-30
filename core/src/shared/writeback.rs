@@ -84,6 +84,24 @@ fn scratch(name: &str) -> bool {
                 && (name.ends_with(".swp") || name.ends_with(".swx") || name.ends_with(".tmp"))))
 }
 
+// Only *new* siblings can be save candidates. A real NAS file named
+// notes.part or report.tmp keeps ordinary open/rename semantics. sed uses
+// mkstemp("sedXXXXXX"); do not reserve that common shape for other programs.
+fn save_candidate(name: &str, creator: i32, flags: i32) -> bool {
+    if creator <= 0 {
+        return false;
+    }
+    if name.ends_with(".tmp") || name.ends_with(".part") {
+        return true;
+    }
+    creator > 1
+        && flags & libc::O_EXCL != 0
+        && name
+            .strip_prefix("sed")
+            .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && fs::read_link(format!("/proc/{creator}/exe"))
+            .is_ok_and(|p| p.file_name().is_some_and(|n| n == "sed"))
+}
 fn sync_dir(dir: &Path) -> Fs<()> {
     io(io(File::open(dir))?.sync_all())
 }
@@ -272,6 +290,18 @@ impl Editor {
     }
     pub(crate) fn seal(&self) {
         self.sealed.store(true, Ordering::Release);
+        // Closed temporary files which were never renamed still belong to
+        // the user. Surface them before the in-memory namespace disappears.
+        if let Ok(files) = lock(&self.files) {
+            for w in files.values() {
+                if let Ok(d) = lock(&w.draft)
+                    && d.siblings.is_some()
+                    && d.dirty
+                {
+                    self.report(&d);
+                }
+            }
+        }
     }
     fn source(&self) -> Fs<Source> {
         if self.sealed.load(Ordering::Acquire) {
@@ -333,6 +363,48 @@ impl Editor {
         }
         Ok(Some(id))
     }
+    fn check_unresolved(&self, remote: &str) -> Fs<()> {
+        if self
+            .shared
+            .lock()
+            .map_err(|_| EIO)?
+            .unresolved(&self.scope, remote)
+        {
+            return Err(EBUSY);
+        }
+        Ok(())
+    }
+
+    fn staged(&self, path: &str) -> Fs<bool> {
+        let Some(slot) = self.known(path)? else {
+            return Ok(false);
+        };
+        Ok(lock(&slot)?.siblings.is_some())
+    }
+
+    // LibreOffice closes a newly created empty sibling, reopens it for
+    // writing and fsyncs it before the final rename. Reuse the exact same
+    // draft and the original snapshot of sibling identities.
+    fn reopen_staged(&self, path: &str, id: u64, flags: i32) -> Fs<bool> {
+        let mut files = lock(&self.files)?;
+        let Some(writer) = files.get_mut(path) else {
+            return Ok(false);
+        };
+        if writer.id.is_some() {
+            return Err(EBUSY);
+        }
+        let mut d = lock(&writer.draft)?;
+        if d.siblings.is_none() || d.failed.is_some() {
+            return Err(EBUSY);
+        }
+        if flags & libc::O_TRUNC != 0 {
+            io(d.stage.as_ref().ok_or(EIO)?.file.set_len(0))?;
+            d.dirty = true;
+        }
+        d.append = flags & libc::O_APPEND != 0;
+        writer.id = Some(id);
+        Ok(true)
+    }
     fn known(&self, path: &str) -> Fs<Option<DraftRef>> {
         Ok(lock(&self.files)?.get(path).map(|w| w.draft.clone()))
     }
@@ -382,7 +454,8 @@ impl Editor {
     }
 
     // The FUSE namespace gate serializes open-for-write, rename and mkdir.
-    pub(crate) fn begin(&self, path: &str, id: u64, flags: i32, create: bool) -> Fs<()> {
+    pub(crate) fn begin(&self, path: &str, id: u64, flags: i32, creator: i32) -> Fs<()> {
+        let create = creator != 0;
         if let Some(rel) = self.trash.relative(path) {
             self.source()?;
             return self.trash.begin(rel, id, flags, create);
@@ -392,6 +465,10 @@ impl Editor {
             return Err(EPERM);
         }
         let source = self.source()?;
+        self.check_unresolved(&remote)?;
+        if !create && self.reopen_staged(path, id, flags)? {
+            return Ok(());
+        }
         if self.busy(path)? {
             return Err(if create { EEXIST } else { EBUSY });
         }
@@ -415,7 +492,7 @@ impl Editor {
         if create || flags & libc::O_TRUNC != 0 {
             self.check_seen(&remote, base.as_ref())?;
         }
-        let siblings = if scratch(leaf) {
+        let siblings = if scratch(leaf) || save_candidate(leaf, creator, flags) {
             if base.is_some() {
                 return Err(EPERM);
             }
@@ -663,6 +740,7 @@ impl Editor {
         if draft.siblings.is_some() {
             return Ok(());
         }
+        self.check_unresolved(&draft.remote)?;
         self.check_seen(&draft.remote, draft.base.as_ref())?;
         let data = stage.data();
         let size = io(stage.file.metadata())?.len();
@@ -749,7 +827,7 @@ impl Editor {
             .ok_or(EBADF)?;
         let slot = files.get(&name).ok_or(EBADF)?.draft.clone();
         let mut draft = lock(&slot)?;
-        if draft.siblings.is_some() {
+        if draft.siblings.is_some() && draft.failed.is_none() {
             files.get_mut(&name).ok_or(EBADF)?.id = None;
             return Ok(());
         }

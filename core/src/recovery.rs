@@ -67,6 +67,19 @@ impl Record {
 }
 
 impl Engine {
+    // After a rejected rename some editors fall back to truncating the
+    // target. A failed save must never grant that second write.
+    pub(super) fn unresolved(&self, scope: &str, remote: &str) -> bool {
+        self.recoveries.iter().filter(|p| p.is_file()).any(|p| {
+            record(p).is_none_or(|r| {
+                r.scope == scope
+                    && links::overlaps(
+                        Path::new(&remote.to_lowercase()),
+                        Path::new(&r.path.to_lowercase()),
+                    )
+            })
+        })
+    }
     // Unknown metadata can never authorize a write. A read-only mapping
     // cannot publish an edit, even when it shares the same remote prefix.
     pub(super) fn pending_by_link(&self) -> Vec<usize> {
@@ -79,7 +92,11 @@ impl Engine {
             for (link, count) in self.settings.links.iter().zip(&mut counts) {
                 if link.lazy()
                     && known.is_none_or(|(space, path)| {
-                        space.id == link.space && links::overlaps(path, Path::new(&link.path))
+                        space.id == link.space
+                            && links::overlaps(
+                                Path::new(&path.to_string_lossy().to_lowercase()),
+                                Path::new(&link.path.to_lowercase()),
+                            )
                     })
                 {
                     *count += 1;
