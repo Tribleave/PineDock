@@ -13,7 +13,7 @@ serde={version="1",features=["derive"]}
 sproto={path="../sproto"}
 sha2="0.10"
 tokio={version="1",features=["rt-multi-thread","time"]}
-rusqlite={version="0.37",features=["bundled"]}
+rusqlite={version="0.44",features=["bundled"]}
 base64="0.22"
 tempfile="3"
 libc="0.2"
