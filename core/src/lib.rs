@@ -839,17 +839,22 @@ impl App {
     }
 
     pub fn call(&mut self, action: &str, kw: Value) -> Result<Value> {
+        // An explicit offline/login choice wins over a completed background
+        // attempt, including a result queued during the last UI event.
         if action == "cancel_restore" {
-            self.resume.cancel();
+            self.resume.cancel_pending();
             return Ok(json!({}));
         }
-        self.finish_restore();
         if matches!(
             action,
             "connection_check" | "authorize" | "connect" | "demo" | "offline"
-        ) {
-            self.resume.cancel();
-        } else if self.resume.busy()
+        ) || (action == "remember_session" && kw["enabled"] == false)
+        {
+            self.resume.cancel_pending();
+        } else {
+            self.finish_restore();
+        }
+        if self.resume.busy()
             && !matches!(
                 action,
                 "state"
@@ -857,6 +862,8 @@ impl App {
                     | "language"
                     | "drive_profiles"
                     | "update_status"
+                    | "recovery_list"
+                    | "recovery_export"
                     | "remember_session"
             )
         {
@@ -993,6 +1000,7 @@ impl App {
                         }
                     }
                 }
+                self.resume.cancel();
                 self.setup = connection::Setup::default();
                 self.reader.clear();
                 self.pairing.stop();

@@ -218,11 +218,10 @@ impl Drive {
         // The first directory read after suspend can find a dead pooled
         // channel. Retry only that read, once, on a fresh channel.
         let mut result = list();
-        if retry_stale && matches!(&result, Err(Error::ConnectionClosed))
-            || retry_stale
-                && matches!(&result, Err(Error::Io(e)) if matches!(e.kind(),
-                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof))
-        {
+        let stale = matches!(&result, Err(Error::ConnectionClosed))
+            || matches!(&result, Err(Error::Io(e)) if matches!(e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof));
+        if retry_stale && stale {
             result = list();
         }
         let nodes = result.map_err(|error| match error {
@@ -261,7 +260,8 @@ impl Drive {
             password,
             otp: (!otp.is_empty()).then_some(otp),
         };
-        Self::open(p, channels, credentials, None, expected, auth_code).map_err(OpenError::message)
+        Self::open(p, channels, credentials, None, expected, auth_code, None)
+            .map_err(OpenError::message)
     }
 
     pub(super) fn open(
@@ -271,8 +271,12 @@ impl Drive {
         device_uuid: Option<String>,
         expected: Option<&sproto::client::KnownServer>,
         auth_code: &mut Option<u32>,
+        required: Option<&[Space]>,
     ) -> std::result::Result<Option<(Self, Vec<Space>)>, OpenError> {
-        let resuming = matches!(&credentials, Credentials::Session { .. });
+        // Interactive login discovers all spaces. A remembered session
+        // validates only the categories it actually uses.
+        let discover =
+            |personal| required.is_none_or(|spaces| spaces.iter().any(|s| s.personal == personal));
         let runtime = local(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -311,14 +315,16 @@ impl Drive {
         let mut observer = Observer::new(client.clone());
         let mut spaces = Vec::new();
         let mut writes = HashMap::new();
-        let home = runtime.block_on(client.personal_root());
+        let home = discover(true)
+            .then(|| runtime.block_on(client.personal_root()))
+            .transpose();
         let home = match home {
-            Err(error) if resuming && !matches!(error, Error::InvalidConfig(_)) => {
+            Err(error) if required.is_some() => {
                 return Err(OpenError::transport(error));
             }
             other => other,
         };
-        if let Ok(root) = &home
+        if let Ok(Some(root)) = &home
             && root.download_allowed
         {
             observer.add(root.view_id, root.node_id);
@@ -331,9 +337,13 @@ impl Drive {
                 personal: true,
             })
         }
-        let teams = runtime.block_on(client.list_shares());
+        let teams = if discover(false) {
+            runtime.block_on(client.list_shares())
+        } else {
+            Ok(Vec::new())
+        };
         let teams = match teams {
-            Err(error) if resuming => return Err(OpenError::transport(error)),
+            Err(error) if required.is_some() => return Err(OpenError::transport(error)),
             other => other,
         };
         if let Ok(shares) = &teams {
@@ -731,6 +741,38 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_transport_failures_can_schedule_reconnects() {
+        use io::ErrorKind::*;
+        for kind in [
+            ConnectionRefused,
+            NetworkUnreachable,
+            HostUnreachable,
+            NetworkDown,
+            TimedOut,
+            UnexpectedEof,
+        ] {
+            assert!(matches!(
+                OpenError::transport(Error::Io(kind.into())),
+                OpenError::Network(_)
+            ));
+        }
+        for error in [
+            Error::SessionInvalid,
+            Error::WriteUnconfirmed,
+            Error::Io(StorageFull.into()),
+            Error::Io(PermissionDenied.into()),
+        ] {
+            assert!(matches!(OpenError::transport(error), OpenError::Other(_)));
+        }
+        for error in [Error::IdentityChanged, Error::Io(InvalidData.into())] {
+            assert!(matches!(
+                OpenError::transport(error),
+                OpenError::Identity(_)
+            ));
+        }
+    }
 
     #[test]
     fn non_network_sources_never_write() {

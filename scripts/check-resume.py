@@ -27,6 +27,7 @@ class Peer(tests["Peer"]):
         self.list_error = None
         self.reject = False
         self.rejected = 0
+        self.unreachable_folder = None
         self.drop_listing = False
 
     def verify_request(self, request, addr):
@@ -36,6 +37,8 @@ class Peer(tests["Peer"]):
         return True
 
     def serve(self, command, request):
+        if request.get("action") == "list" and (request["view_id"], request["path"]) == self.unreachable_folder:
+            return None
         if self.drop_listing and request.get("action") == "list":
             self.drop_listing = False
             return None
@@ -216,10 +219,22 @@ def reconnect():
             s = settled(call)
             assert s["online"]
             # Model a half-open channel after sleep. Only a read may be retried.
+            before = list(peer.views)
             peer.drop_listing = True
-            call("list", path="/", refresh=True)
+            assert call("list", path="/", refresh=True)["entries"]
             assert not peer.drop_listing and call("state")["online"]
+            assert peer.views == before + [9], "a cached response masked a dead connection"
             call("retry_restore", error=True)
+        # A locked/unavailable Secret Service must not cause a network retry loop.
+        unavailable = dict(env, DBUS_SESSION_BUS_ADDRESS="unix:path=" + str(home/"missing-bus"))
+        before = peer.reused
+        with tests["service"](unavailable) as call:
+            s = settled(call)
+            assert s["restoreIssue"] == "keyring" and s["retryIn"] is None
+            assert not s["mounted"] and not s["online"] and s["remembered"]
+            call("retry_restore")
+            assert settled(call)["restoreIssue"] == "keyring"
+            assert peer.reused == before
         for stage in ["reject", "list_team_folder", "list"]:
             peer.reject = stage == "reject"
             peer.unavailable = {stage}
@@ -239,7 +254,24 @@ def reconnect():
             s = call("state")
             assert not s["online"] and not s["retryIn"] and not s["mounted"]
         assert peer.auths == 1 and not peer.transfers
-        print("OK network backoff, wake-up read, manual retry, offline override and exact mounts.")
+        print("OK network backoff, wake-up read, keyring, manual retry, offline override and exact mounts.")
+    # A personal-only account can sign in when team discovery is unsupported.
+    # Restoring the same selection must not make that endpoint a dependency.
+    with tests["setup"](True, Peer) as (peer, env, _, home):
+        env["DBUS_SESSION_BUS_ADDRESS"] = os.environ["DBUS_SESSION_BUS_ADDRESS"]
+        with tests["service"](env) as call:
+            tests["authenticate"](call, peer)
+            links = [dict(space="9", path="/", mode="mount", name="Personal")]
+            call("choose_spaces", ids=["9"], folders=links, readOnly=True, remember=True)
+            call("mount")
+        peer.unavailable.add("list_team_folder")
+        peer.commands.clear()
+        with tests["service"](env) as call:
+            s = settled(call)
+            assert s["online"] and s["mounted"] and not s["retryIn"], s["restoreIssue"]
+            assert "list_team_folder" not in peer.commands
+            assert peer.auths == 1 and not peer.transfers
+        print("OK optional discovery cannot prevent personal-only recovery.")
 
 
 def subfolders():
@@ -252,6 +284,15 @@ def subfolders():
                      dict(space="11", path="/Reports", mode="mount", name="Reports")]
             call("choose_spaces", ids=["9", "11"], folders=links, readOnly=False, remember=True)
             call("mount")
+        # Lose the network after login and root identity checks, while
+        # opening just the second mount. No partial result should get stuck.
+        peer.unreachable_folder = (11, "/Reports")
+        with tests["service"](env) as call:
+            s = settled(call)
+            assert not s["online"] and not s["mounted"] and s["restoreIssue"] == "network"
+            peer.unreachable_folder = None
+            call("retry_restore")
+            assert all(row["mounted"] for row in settled(call)["locations"])
         for replaced, occupied in [(True, False), (False, True), (False, False)]:
             peer.replaced = replaced
             local = home/"PineDock/Reports/keep"
